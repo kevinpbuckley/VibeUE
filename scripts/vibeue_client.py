@@ -11,11 +11,12 @@ For sessions whose MCP tools never connected, for shell scripts, and for any cal
     python vibeue_client.py [options] job KEY              vibeue.job_status(KEY) (a vibeue.start_job job)
     python vibeue_client.py [options] tools                tools/list
     python vibeue_client.py [options] health               the editor's VibeUE health signal (needs --project)
+    python vibeue_client.py [options] build                the build lease (needs --project; no editor needed)
 
 Options:
     --url URL            endpoint (default http://127.0.0.1:<port>/mcp)
     --port N             port when --url is not given (default 8000)
-    --project DIR        the project folder: enables the health-signal checks below
+    --project DIR        the project folder: enables the health-signal checks below and `build`
     --timeout S          seconds to wait for one HTTP reply (default 120)
     --busy-wait S        how long to keep retrying while the editor runs a slow task (default 900)
     --json               print the raw tool result JSON instead of its text
@@ -93,6 +94,50 @@ class HealthSignal(object):
             data["_path"] = path
             return data
         return None
+
+
+def _process_alive(pid):
+    """Whether process `pid` exists. Never os.kill(pid, 0) on Windows: there 0 is CTRL_C_EVENT."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259   # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_build_lease(project):
+    """<project>/Saved/VibeUE/Signals/build.json, the lease BuildAndLaunchGame holds while it builds (#721), or None.
+
+    status: running | succeeded | failed | refused | cancelled, plus "abandoned" here when it says running but its
+    process (pid) is gone. Readable with no editor running, which is the normal state during a build.
+    """
+    if not project:
+        return None
+    path = os.path.join(project, "Saved", "VibeUE", "Signals", "build.json")
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:   # Windows PowerShell may write a BOM
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if data.get("status") == "running" and not _process_alive(int(data.get("pid") or 0)):
+        data["status"] = "abandoned"
+    data["_path"] = path
+    return data
 
 
 class Client(object):
@@ -305,6 +350,7 @@ def main(argv=None):
     p_job.add_argument("key")
     sub.add_parser("tools")
     sub.add_parser("health")
+    sub.add_parser("build")
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help()
@@ -313,6 +359,14 @@ def main(argv=None):
     url = args.url or "http://127.0.0.1:{}/mcp".format(args.port)
     client = Client(url, timeout=args.timeout, busy_wait=args.busy_wait, project=args.project)
     try:
+        if args.command == "build":
+            lease = read_build_lease(args.project)
+            if lease is None:
+                _log("no build lease found (pass --project <project folder>; BuildAndLaunchGame writes "
+                     "Saved/VibeUE/Signals/build.json when it builds)")
+                return EXIT_FAILED
+            print(json.dumps(lease, indent=1))
+            return EXIT_OK
         if args.command == "health":
             signal = client.health.read()
             if signal is None:

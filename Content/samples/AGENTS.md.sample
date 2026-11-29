@@ -98,6 +98,13 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   them** - save or discard them, or pass `-Force` (they are lost). Old logs move to `Saved/Logs/Previous`.
   `-Port <n>` for a second editor, `-Muted` for a silent run, `-WaitForReady` / `-WaitForIdle` to block until the
   editor is ready / has compiled its shaders and assets.
+- **Compile check without an editor: `-NoLaunch`** (`-BuildOnly`, `--no-launch`), never `Build.bat` / UBT directly. It
+  closes this project's editor only if one runs (exit 5 rule above), builds, prints
+  `BUILD-RESULT: status=<succeeded|failed> exit=<n> ... reused=<bool> ...` plus `BUILD-ERROR: <error>` lines, and exits
+  0 / 1 without launching. Every build holds the lease `Saved/VibeUE/Signals/build.json` (`status` running / succeeded /
+  failed / refused / cancelled, `pid`, `startedUtc`, `result`, `errorsTail`): a second invocation waits for it (exit 7
+  after `-LeaseTimeoutSec`) and reports that build's result when nothing changed since it started. Read the lease, do
+  not ask other agents whether they are building; the editor's health file carries it as `build`.
 - C++ work is not done until a real build succeeded: `unreal.WorkflowService.get_environment()` reports
   the engine version and source path, the toolchain and `lastBuild.status`. Call it before claiming
   engine source or a compiler is missing.
