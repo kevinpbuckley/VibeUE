@@ -1,7 +1,6 @@
-> [!WARNING]
-> **Unreal Engine 5.9 build: not fully tested yet.** This `5-9` branch builds and loads in UE 5.9, and
-> its tool surface was verified against the live 5.9 registry, but it has not been tested end to end.
-> Expect rough edges and report problems as issues. For production work, use the stable `master` branch.
+> [!NOTE]
+> **This branch targets Unreal Engine 5.9** (`master` and `5-9`). UE 5.9 is still in preview, so expect rough
+> edges and report problems as issues. **For Unreal Engine 5.8, use the [`5-8`](https://github.com/kevinpbuckley/VibeUE/tree/5-8) branch.**
 
 <div align="center">
 
