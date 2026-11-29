@@ -23,6 +23,14 @@ A bare toolset name (`"EditorAppToolset"`, `"AutomationTestToolset"`) is not fou
 `search_symbols` (`kinds=["TOOL"]`) or `get_symbol(name="<toolset or full tool name>")` rather than
 `describe_toolsets`, which dumps every schema in the toolset.
 
+**No editor attached, or reviewing code offline?** The same reference is on disk in the plugin:
+`docs/api/index.md` (`Plugins/VibeUE/docs/api/` in a project). One page per service (`<Name>Service.md`: every
+Python method's signature, description, return shape, whether it is also an MCP tool and under which toolset and
+tool name, and any demotion or replacement, including the Python-only helpers such as
+`EngineSettingsService.set_pie_settings`) and `vibeue-module.md` for the `vibeue` helpers (`pie_session`,
+`gate_session`, `safe_load_level`, `capture_game`, `start_job`, ...). Search it: `rg set_pie_settings docs/api`.
+Do not grep the plugin's C++ for a signature.
+
 **Python** runs through the engine's `editor_toolset.toolsets.python_scripting.PythonScriptingTools`
 (VibeUE's own `execute_python_code` is gone). Call `read_me` once per conversation, then `execute_python`
 with ONE argument, `script`, a code block:
