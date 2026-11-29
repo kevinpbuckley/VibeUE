@@ -122,7 +122,14 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   wedged, relaunch.
 - A second, headless editor (`UnrealEditor-Cmd.exe <project> -ExecCmds="py <script>"`) can write assets
   beside the GUI editor if it gets its own `-ModelContextProtocolPort` and the two never write the same
-  package.
+  package. `python Plugins/VibeUE/scripts/run_isolated_editor.py --project <uproject> --script <file>` does it
+  for you: private UserDir, free port, no pip install per run, one JSON result line (`vibeue.report(obj)` in
+  the script), the editor killed at `--timeout` with its log kept.
+- **No MCP tools in this session** (the editor was down when it started, or you want another port):
+  `python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"`
+  (standard library only; also `py <file>`, `call <toolset> <tool> '<json>'`, `tools <pattern>`, `quit`). It
+  waits out slow tasks, stops on a modal, resolves short toolset names and prints UTF-8; do not hand-write
+  an HTTP client.
 
 ## Critical rules
 

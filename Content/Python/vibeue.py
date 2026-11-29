@@ -70,6 +70,10 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
 - mapping_context_priority() / canvas_slot() / set_canvas_slot() — small API-trap wrappers.
+- run_args() / report() / report_path() / quit_editor() — for scripts run by
+  scripts/run_isolated_editor.py: its --args as a dict, a JSON report written atomically (temp file, then
+  rename), and a quit that answers its caller first and quits a tick later, refusing while packages are
+  unsaved unless discard=True. (#720, #722)
 """
 
 import asyncio
@@ -1041,6 +1045,207 @@ async def wait_idle(timeout_s: float = 60.0, *, settle_s: float = 0.5, poll_s: f
         if now >= deadline:
             return {"idle": False, "timed_out": True, "waited_s": round(now - t0, 2), "state": state}
         await asyncio.sleep(poll_s)
+
+
+# --- Isolated runs: arguments in, a report out, and a quit that answers first (#720, #722) -----
+#
+# scripts/run_isolated_editor.py starts a private editor, runs one script in it and reads the script's
+# result back. It hands the script its --args and the report path through environment variables, which
+# the editor process inherits; outside such a run the defaults below apply, so the same script also runs
+# in a GUI editor.
+
+_RUN_ARGS_ENV = "VIBEUE_RUN_ARGS"
+_RUN_REPORT_ENV = "VIBEUE_REPORT_PATH"
+_RUN_DIR_ENV = "VIBEUE_RUN_DIR"
+
+
+def run_args() -> dict:
+    """The --args k=v pairs of run_isolated_editor.py as a dict of strings ({} outside such a run)."""
+    raw = os.environ.get(_RUN_ARGS_ENV, "")
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def report_path() -> str:
+    """Where report() writes: the isolated run's report file, else Saved/VibeUE/Reports/report.json."""
+    path = os.environ.get(_RUN_REPORT_ENV, "")
+    if path:
+        return os.path.normpath(path)
+    saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+    return os.path.normpath(os.path.join(saved, "VibeUE", "Reports", "report.json"))
+
+
+def report(obj, path: Optional[str] = None) -> str:
+    """Write obj as JSON for whoever runs this script, atomically, and return the file's path.
+
+    The file is written beside its final name and then renamed over it (os.replace), so a reader never
+    sees a half-written report (a fixture once read `latest.json` while the editor was still writing it:
+    "[WinError 32] ... being used by another process"). Unreal objects become their path, structs their
+    text, as in job results. Call it as often as you like: the last report wins.
+
+        import vibeue
+        args = vibeue.run_args()                    # {"asset": "/Game/X"} from --args asset=/Game/X
+        vibeue.report({"ok": True, "count": 12})    # run_isolated_editor.py prints this as "report"
+    """
+    target = os.path.normpath(path) if path else report_path()
+    folder = os.path.dirname(target)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    temp = "{}.{}.tmp".format(target, os.getpid())
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(_json_safe(obj), handle, indent=1)
+        handle.flush()
+        os.fsync(handle.fileno())
+    # A reader that has the old report open without FILE_SHARE_DELETE blocks the rename on Windows for a
+    # moment; retry briefly instead of failing the script.
+    for attempt in range(40):
+        try:
+            os.replace(temp, target)
+            return target
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
+    return target
+
+
+def _quit_state():
+    state = getattr(unreal, "_vibeue_quit_state", None)
+    if state is None:
+        state = {"handle": None, "requested": None}
+        unreal._vibeue_quit_state = state
+    return state
+
+
+def quit_editor(*, discard: bool = False, delay_s: float = 0.5, expected_pid: Optional[int] = None) -> dict:
+    """Quit the editor on a LATER tick, so the call that asks for it gets its answer first.
+
+    `unreal.SystemLibrary.quit_editor()` inside an execute_python script ends the engine loop before
+    the reply leaves: the caller gets `isError: true, "Canceled"` although the work succeeded and the
+    editor exited. This returns at once and quits delay_s (at least two ticks) later. The editor's quit
+    path (UUnrealEdEngine::CloseEditor) never prompts to save: unsaved packages are simply lost. So it
+    refuses while any package is dirty, unless discard=True. expected_pid guards a caller that found the
+    editor by port: a different pid refuses.
+
+    Returns {"pid", "project", "dirty", "quitting", "discarded", "reason"}; "quitting" False means nothing
+    was scheduled ("reason" says why). A second call while a quit is pending answers the same way.
+
+        vibeue.quit_editor()                 # from a shell: python scripts/vibeue_client.py quit
+    """
+    pid = os.getpid()
+    try:
+        dirty = sorted(str(p) for p in unreal.PythonTools.get_dirty_packages())
+    except AttributeError:
+        dirty = sorted(dirty_snapshot())
+    result = {"pid": pid,
+              "project": unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path()),
+              "dirty": dirty, "quitting": False, "discarded": [], "reason": ""}
+    if expected_pid is not None and int(expected_pid) != pid:
+        result["reason"] = "this editor is pid {}, not {}".format(pid, expected_pid)
+        return result
+    if dirty and not discard:
+        result["reason"] = ("{} unsaved package(s) would be lost: save them "
+                            "(unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)) or pass "
+                            "discard=True".format(len(dirty)))
+        return result
+    result["discarded"] = dirty if discard else []
+    result["quitting"] = True
+    state = _quit_state()
+    if state["requested"] is not None:
+        result["reason"] = "a quit was already requested"
+        return result
+    state["requested"] = time.monotonic()
+    delay = max(0.0, float(delay_s))
+    unreal.log("vibeue.quit_editor: quitting in {:.1f} s (discarded {} dirty package(s))".format(
+        delay, len(result["discarded"])))
+    if not _slate_running():
+        # No Slate, no post-tick callbacks: quit now (the caller sees the cancellation instead of an answer).
+        unreal.SystemLibrary.quit_editor()
+        return result
+    ticks = [0]
+
+    def _tick(_delta_seconds):
+        ticks[0] += 1
+        if ticks[0] < 2 or time.monotonic() - state["requested"] < delay:
+            return
+        _unregister_handle(state["handle"])
+        state["handle"] = None
+        unreal.SystemLibrary.quit_editor()
+
+    state["handle"] = unreal.register_slate_post_tick_callback(_tick)
+    return result
+
+
+async def capture_scene_warm(location, rotation, path: str, width: int = 1280, height: int = 720, *,
+                             fov: float = 90.0, warmup_frames: int = 16, ev100: Optional[float] = None,
+                             timeout_s: float = 30.0, world=None) -> dict:
+    """A scene capture of the editor world that has rendered warmup_frames frames before the shot.
+
+    A one-shot capture (ViewportService.capture_scene, SceneCaptureToolset.Capture) renders one frame
+    with no history: no temporal anti-aliasing history, eye adaptation at its starting value, Lumen
+    not converged. In an offscreen editor (an isolated run with -RenderOffscreen) such shots came back
+    nearly black. This spawns a transient SceneCapture2D that captures every frame with a persistent
+    view state, awaits warmup_frames rendered frames (the editor ticks while it awaits), writes the
+    last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
+    automatic one, as capture_scene's does (higher is darker).
+
+    Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
+    sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
+    """
+    world = world or unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    if world is None:
+        raise RuntimeError("capture_scene_warm: no editor world")
+    path = os.path.normpath(os.path.abspath(path if path.lower().endswith(".png") else path + ".png"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    t0 = time.monotonic()
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actor = actors.spawn_actor_from_class(unreal.SceneCapture2D, location, rotation, True)
+    if actor is None:
+        raise RuntimeError("capture_scene_warm: could not spawn a SceneCapture2D")
+    try:
+        target = unreal.RenderingLibrary.create_render_target2d(
+            world, int(width), int(height), unreal.TextureRenderTargetFormat.RTF_RGBA8)
+        comp = actor.capture_component2d
+        comp.set_editor_property("texture_target", target)
+        comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
+        comp.set_editor_property("fov_angle", float(fov))
+        comp.set_editor_property("always_persist_rendering_state", True)
+        comp.set_editor_property("capture_every_frame", True)
+        if ev100 is not None:
+            settings = comp.get_editor_property("post_process_settings")
+            settings.set_editor_property("override_auto_exposure_method", True)
+            settings.set_editor_property("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL)
+            settings.set_editor_property("override_auto_exposure_apply_physical_camera_exposure", True)
+            settings.set_editor_property("auto_exposure_apply_physical_camera_exposure", False)
+            settings.set_editor_property("override_auto_exposure_bias", True)
+            settings.set_editor_property("auto_exposure_bias", float(ev100))
+            comp.set_editor_property("post_process_settings", settings)
+        start = unreal.SystemLibrary.get_frame_count()
+        deadline = time.monotonic() + float(timeout_s)
+        while unreal.SystemLibrary.get_frame_count() - start < max(1, int(warmup_frames)):
+            if time.monotonic() > deadline:
+                raise RuntimeError("capture_scene_warm: only {} of {} frames in {} s".format(
+                    unreal.SystemLibrary.get_frame_count() - start, warmup_frames, timeout_s))
+            await asyncio.sleep(0.01)
+        frames = unreal.SystemLibrary.get_frame_count() - start
+        comp.set_editor_property("capture_every_frame", False)
+        comp.capture_scene()
+        unreal.RenderingLibrary.export_render_target(world, target, os.path.dirname(path), os.path.basename(path))
+        mean = None
+        samples = unreal.RenderingLibrary.read_render_target(world, target, False)
+        if samples:
+            step = max(1, len(samples) // 4096)
+            picked = [samples[i] for i in range(0, len(samples), step)]   # unreal.Array slices take no step
+            mean = round(sum(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b for c in picked) / len(picked), 2)
+    finally:
+        actors.destroy_actor(actor)
+    return {"path": path, "width": int(width), "height": int(height), "frames": int(frames),
+            "seconds": round(time.monotonic() - t0, 2), "mean_luma": mean}
 
 
 # --- Editor state in one call, and putting the user's editor back (issue #701) ----------------

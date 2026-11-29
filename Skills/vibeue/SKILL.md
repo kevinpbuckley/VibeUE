@@ -265,6 +265,27 @@ with exit code 3 and the dialog's title on a modal instead of looping. Pass `--p
 it reads the health file above. Exit codes: 0 ok, 1 the call failed, 2 still busy, 3 modal, 4 no
 connection, 5 no reply within `--timeout` (do not resend: check `job_status` or the Output Log).
 
+```
+python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"
+python Plugins/VibeUE/scripts/vibeue_client.py call PythonScriptingTools read_me      # short names resolved
+python Plugins/VibeUE/scripts/vibeue_client.py tools capture       # only the toolsets and tools named like it
+python Plugins/VibeUE/scripts/vibeue_client.py quit                # refused (exit 1) while packages are unsaved
+```
+
+Since #722 it writes UTF-8 whatever the console code page (a cp1252 console raised `UnicodeEncodeError` on an
+arrow in a result, which looked like a failed call); resolves a short toolset name that one toolset ends with,
+`Toolset.Tool` in one argument, a tool name in the wrong case, and the 5.8 `execute_python_code` (printing one
+notice per correction, and the candidates when a name is ambiguous); `tools <pattern>` searches toolset and
+tool names (`--descriptions` the descriptions too) instead of the whole 90k-character catalogue; and `quit`
+runs `vibeue.quit_editor()`, which answers first and quits a tick later, then waits for the process to end
+(exit 0, `{"quit": true}`; `--discard` drops unsaved packages). `unreal.SystemLibrary.quit_editor()` called
+inside a script makes the call answer `isError: true, "Canceled"` although the editor quit as asked: use
+`vibeue.quit_editor()` in scripts too.
+
+**A script in a private editor:** `scripts/run_isolated_editor.py --project <uproject> --script <file>` starts a
+headless editor of its own (own UserDir, own free port, no pip install), runs the script, prints one JSON line
+with its result, `vibeue.report()` and traceback, and stops the editor. Details in `pie-testing`.
+
 ## 4. Levels: resident maps and unsaved changes
 
 A map loaded as an **asset** (`unreal.load_asset` on a map, a Save-As, a Level Instance) stays resident,
@@ -352,6 +373,10 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
 
 - `pie_session` / `capture_game` / `game_world` / `pie_worlds`: PIE setup, capture to PNG, the PIE world(s)
   by role. Details in `pie-testing`.
+- `run_args` / `report` / `quit_editor` / `capture_scene_warm`: for scripts in a private editor
+  (`scripts/run_isolated_editor.py`): its `--args`, an atomic JSON report, a quit that answers before the
+  editor goes (refused while packages are unsaved unless `discard=True`), and a scene capture warmed for N
+  frames so an offscreen shot has history. Details in `pie-testing`.
 - `capture_poses` / `contact_sheet` / `PoseCamera`: the running game from named camera poses at a fixed
   size (1920x1080 from any window), buffer views, one labelled sheet; view target, HUD and cvars
   restored. Details in `pie-testing`.
@@ -385,7 +410,8 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
   fight runs with no MCP), never start it while the GUI editor is still starting, and never let both
   editors write the same package: each keeps its own in-memory copy and the last save wins. A C++ build
   in a second checkout of the project needs `-NoHotReloadFromIDE`, or it tries to hot-reload into the
-  running editor. Use `-ExecCmds="py ..."` with a script that ends with
+  running editor. `scripts/run_isolated_editor.py` does all of this (own port, own UserDir, no per-run pip
+  install, timeout, crash log); by hand, use `-ExecCmds="py ..."` with a script that ends with
   `unreal.SystemLibrary.quit_editor()`; `-ExecutePythonScript` quits as soon as the script returns.
 - **Wasm (web) cooks and the editor AI plugins.** Give every editor-only AI plugin (VibeUE, the
   toolsets, `ModelContextProtocol`, `ToolsetRegistry`) `"PlatformDenyList": ["Wasm"]` in the `.uproject`.
