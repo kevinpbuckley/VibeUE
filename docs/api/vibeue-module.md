@@ -32,6 +32,11 @@ this page is rendered from the file itself. Back to the [API index](index.md).
 - [`wait_job`](#wait_job)
 - [`editor_busy`](#editor_busy)
 - [`wait_idle`](#wait_idle)
+- [`run_args`](#run_args)
+- [`report_path`](#report_path)
+- [`report`](#report)
+- [`quit_editor`](#quit_editor)
+- [`capture_scene_warm`](#capture_scene_warm)
 - [`recent_transactions`](#recent_transactions)
 - [`editor_state`](#editor_state)
 - class [`PreserveEditor`](#preserveeditor)
@@ -145,6 +150,10 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
 - mapping_context_priority() / canvas_slot() / set_canvas_slot() — small API-trap wrappers.
+- run_args() / report() / report_path() / quit_editor() — for scripts run by
+  scripts/run_isolated_editor.py: its --args as a dict, a JSON report written atomically (temp file, then
+  rename), and a quit that answers its caller first and quits a tick later, refusing while packages are
+  unsaved unless discard=True. (#720, #722)
 ```
 
 ## Reference
@@ -573,6 +582,88 @@ bursts). Gives up after timeout_s. Returns {"idle": bool, "timed_out": bool, "wa
 
 The editor ticks while this awaits, which is what lets the compiles finish. Keep timeout_s under the
 client's limit (about 50 s per call), or run the wait inside a start_job() job.
+```
+
+### run_args
+
+```python
+def run_args() -> dict
+```
+
+```text
+The --args k=v pairs of run_isolated_editor.py as a dict of strings ({} outside such a run).
+```
+
+### report_path
+
+```python
+def report_path() -> str
+```
+
+```text
+Where report() writes: the isolated run's report file, else Saved/VibeUE/Reports/report.json.
+```
+
+### report
+
+```python
+def report(obj, path: Optional[str] = None) -> str
+```
+
+```text
+Write obj as JSON for whoever runs this script, atomically, and return the file's path.
+
+The file is written beside its final name and then renamed over it (os.replace), so a reader never
+sees a half-written report (a fixture once read `latest.json` while the editor was still writing it:
+"[WinError 32] ... being used by another process"). Unreal objects become their path, structs their
+text, as in job results. Call it as often as you like: the last report wins.
+
+    import vibeue
+    args = vibeue.run_args()                    # {"asset": "/Game/X"} from --args asset=/Game/X
+    vibeue.report({"ok": True, "count": 12})    # run_isolated_editor.py prints this as "report"
+```
+
+### quit_editor
+
+```python
+def quit_editor(*, discard: bool = False, delay_s: float = 0.5, expected_pid: Optional[int] = None) -> dict
+```
+
+```text
+Quit the editor on a LATER tick, so the call that asks for it gets its answer first.
+
+`unreal.SystemLibrary.quit_editor()` inside an execute_python script ends the engine loop before
+the reply leaves: the caller gets `isError: true, "Canceled"` although the work succeeded and the
+editor exited. This returns at once and quits delay_s (at least two ticks) later. The editor's quit
+path (UUnrealEdEngine::CloseEditor) never prompts to save: unsaved packages are simply lost. So it
+refuses while any package is dirty, unless discard=True. expected_pid guards a caller that found the
+editor by port: a different pid refuses.
+
+Returns {"pid", "project", "dirty", "quitting", "discarded", "reason"}; "quitting" False means nothing
+was scheduled ("reason" says why). A second call while a quit is pending answers the same way.
+
+    vibeue.quit_editor()                 # from a shell: python scripts/vibeue_client.py quit
+```
+
+### capture_scene_warm
+
+```python
+async def capture_scene_warm(location, rotation, path: str, width: int = 1280, height: int = 720, *, fov: float = 90.0, warmup_frames: int = 16, ev100: Optional[float] = None, timeout_s: float = 30.0, world=None) -> dict
+```
+
+```text
+A scene capture of the editor world that has rendered warmup_frames frames before the shot.
+
+A one-shot capture (ViewportService.capture_scene, SceneCaptureToolset.Capture) renders one frame
+with no history: no temporal anti-aliasing history, eye adaptation at its starting value, Lumen
+not converged. In an offscreen editor (an isolated run with -RenderOffscreen) such shots came back
+nearly black. This spawns a transient SceneCapture2D that captures every frame with a persistent
+view state, awaits warmup_frames rendered frames (the editor ticks while it awaits), writes the
+last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
+automatic one, as capture_scene's does (higher is darker).
+
+Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
+sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
 ```
 
 ### recent_transactions
