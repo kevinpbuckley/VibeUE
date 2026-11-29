@@ -210,8 +210,10 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   after a day of agents). UE 5.9 has no `-NoPipInstall` switch: the runner passes
   `-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup=False` and points
   `UE_PIPINSTALL_PATH` at the project's own `Intermediate/PipInstall` (the packages the GUI editor installed), or
-  at one shared `<runs>/_pip`. If a script needs packages nothing installed yet, one run with `--pip-install` fills
-  that folder. `--gc 24` deletes finished run folders older than 24 hours.
+  at one shared `<runs>/_pip`. Each start still rewrites that folder's few listing files (`pyreqs_plugins.list`,
+  `merged_requirements.in`, ...) with the same content; nothing is installed. If a script needs packages nothing
+  installed yet, one run with `--pip-install` fills that folder. `--gc 24` deletes finished run folders older than
+  24 hours.
 - **Launch flags known to fail** (Codex review, 2026-11): `-ExecutePythonScript=` quits as soon as the script
   returns and exits 1 on any error (the runner, or `-ExecCmds="py <file>"`, instead); `-nullrhi` crashed one game
   project at startup (`Null assigned to TNotNull`, NotNull.cpp line 12; fine on others); `-RenderOffscreen

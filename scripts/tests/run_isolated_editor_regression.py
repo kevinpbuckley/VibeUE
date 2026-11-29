@@ -76,16 +76,18 @@ def run(project, script, extra, folder):
 
 
 def folder_state(path):
-    """(file count, newest mtime) of a folder tree, (0, 0) when it does not exist."""
-    count, newest = 0, 0.0
+    """(file count, total bytes) of a folder tree, (0, 0) when it does not exist. Not the mtimes: every editor
+    start rewrites the pip folder's few listing files (pyreqs_plugins.list, merged_requirements.in, ...) with
+    the same content; an install adds files and megabytes."""
+    count, size = 0, 0
     for root, _, files in os.walk(path):
         for name in files:
             count += 1
             try:
-                newest = max(newest, os.path.getmtime(os.path.join(root, name)))
+                size += os.path.getsize(os.path.join(root, name))
             except OSError:
                 pass
-    return count, newest
+    return count, size
 
 
 def main():
@@ -120,7 +122,7 @@ def main():
     check("second run: exit code", 0, code)
     check("second run: no PipInstall in its UserDir", False,
           os.path.isdir(os.path.join(userdir, "Intermediate", "PipInstall")))
-    check("second run: pip folder unchanged", pip_before, folder_state(pip_dir))
+    check("second run: pip folder the same files and bytes", pip_before, folder_state(pip_dir))
     print("     UserDir {} files after the run; pip folder {} files".format(folder_state(userdir)[0], pip_before[0]))
     shutil.rmtree(userdir, ignore_errors=True)
 
