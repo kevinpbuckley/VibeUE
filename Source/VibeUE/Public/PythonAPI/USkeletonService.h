@@ -315,109 +315,43 @@ struct FBoneValidationResult
 	FString Message;
 };
 
-/**
- * Information about a skeletal mesh asset
- */
-USTRUCT(BlueprintType)
-struct FSkeletalMeshData
-{
-	GENERATED_BODY()
 
-	/** Asset path */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString MeshPath;
-
-	/** Display name */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString MeshName;
-
-	/** Path to associated skeleton */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString SkeletonPath;
-
-	/** Number of bones */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	int32 BoneCount = 0;
-
-	/** Number of LOD levels */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	int32 LODCount = 0;
-
-	/** Number of sockets */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	int32 SocketCount = 0;
-
-	/** Number of morph targets */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	int32 MorphTargetCount = 0;
-
-	/** Number of materials */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	int32 MaterialCount = 0;
-
-	/** Physics asset path (if assigned) */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString PhysicsAssetPath;
-
-	/** Post-process anim blueprint path (if assigned) */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString PostProcessAnimBPPath;
-
-	/** Bounding box min */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FVector BoundsMin = FVector::ZeroVector;
-
-	/** Bounding box max */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FVector BoundsMax = FVector::ZeroVector;
-};
 
 /**
- * Parameters for adding a new bone
- */
-USTRUCT(BlueprintType)
-struct FAddBoneParams
-{
-	GENERATED_BODY()
-
-	/** Name for the new bone */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString BoneName;
-
-	/** Name of the parent bone */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FString ParentBoneName;
-
-	/** Local transform relative to parent */
-	UPROPERTY(BlueprintReadWrite, Category = "Skeleton")
-	FTransform LocalTransform;
-};
-
-/**
- * Skeleton and Skeletal Mesh service exposed directly to Python.
+ * Skeleton Service - writing the bone hierarchy, and the skeleton-side data nothing else owns.
  *
- * This service provides comprehensive CRUD operations for Skeleton and SkeletalMesh assets
- * including bone hierarchy management, retargeting configuration,
- * curve metadata, and blend profile management.
+ * Cut to the delta on the 5-9 branch. Use the engine for everything else:
+ *  - finding skeletons and meshes, saving them: `EditorToolset.AssetToolset` (FindAssets /
+ *    Exists / SaveAsset / Duplicate) -- FindAssets is what replaced VibeUE's own list call
+ *  - sockets, bone enumeration, materials, LODs, morph targets, physics asset, bounds, import:
+ *    `EditorToolset.SkeletalMeshToolset` (GetBoneNames / GetBoneParent / GetBoneChildren /
+ *    AddSocket / RemoveSocket / RenameSocket / GetSocketNames / GetSocketBone /
+ *    GetSocketTransform / SetSocketTransform / GetMaterialSlots / GetMaterial / SetMaterial /
+ *    GetPhysicsAsset / AssignPhysicsAsset / GetLodCount / GetVertexCount / GetSectionCount /
+ *    GetBounds / GetMorphTargetNames / GetSkeleton / ImportFile). Its AddSocket always adds to the
+ *    MESH, and there is no skeleton-wide socket flag any more.
+ *  - any other property on a skeleton or mesh: `EditorToolset.ObjectToolset`
+ *    (GetProperties / SetProperties / ListProperties)
+ *
+ * What is left is what none of those can do: write the bone hierarchy and reference transforms
+ * (through USkeletonModifier), and own the retargeting modes, curve metadata, blend profiles, and
+ * the bone-constraint / skeleton-profile data the animation services validate poses against.
+ *
+ * Two things to know before calling:
+ *  - add / remove / rename / reparent bone changes are staged and LOST unless commit_bone_changes()
+ *    runs on the same asset afterwards.
+ *  - reparent_bone is known-broken in the engine (UE 5.7+): the commit fails on a hierarchy
+ *    mismatch and can leave it stalled. Add a bone under the parent you want and remove the old one.
  *
  * Python Usage:
  *   import unreal
  *
- *   # Discover skeleton assets
- *   skeletons = unreal.SkeletonService.list_skeletons("/Game", True)
- *
- *   # Get skeleton info
  *   info = unreal.SkeletonService.get_skeleton_info("/Game/Characters/SK_Mannequin")
  *   print(f"Bones: {info.bone_count}, Blend Profiles: {info.blend_profile_count}")
  *
- * @note All methods are static and thread-safe
- * @note C++ out parameters become Python return values
- *
- * **C++ Source:**
- *
- * - **Plugin**: VibeUE
- * - **Module**: VibeUE
- * - **File**: USkeletonService.h
+ *   unreal.SkeletonService.add_bone("/Game/Characters/SKM_Mannequin", "twist_arm_l", "upperarm_l",
+ *                                   unreal.Transform())
+ *   unreal.SkeletonService.commit_bone_changes("/Game/Characters/SKM_Mannequin")
  */
 UCLASS(BlueprintType)
 class VIBEUE_API USkeletonService : public UToolsetDefinition
@@ -429,81 +363,26 @@ public:
 	// SKELETON DISCOVERY
 	// ============================================================================
 
-	/**
-	 * List all Skeleton assets in a path.
-	 *
-	 * @param SearchPath - Path to search for skeletons (default: "/Game")
-	 * @param bRecursive - Whether to search subdirectories
-	 * @return Array of skeleton asset paths
-	 *
-	 * Example:
-	 *   skeletons = unreal.SkeletonService.list_skeletons("/Game/Characters")
-	 *   for path in skeletons:
-	 *       print(path)
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Discovery")
-	static TArray<FString> ListSkeletons(
-		const FString& SearchPath = TEXT("/Game"),
-		bool bRecursive = true);
 
-	/**
-	 * List all Skeletal Mesh assets in a path.
-	 *
-	 * @param SearchPath - Path to search for meshes (default: "/Game")
-	 * @param bRecursive - Whether to search subdirectories
-	 * @return Array of skeletal mesh asset paths
-	 *
-	 * Example:
-	 *   meshes = unreal.SkeletonService.list_skeletal_meshes("/Game/Characters")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Discovery")
-	static TArray<FString> ListSkeletalMeshes(
-		const FString& SearchPath = TEXT("/Game"),
-		bool bRecursive = true);
 
 	/**
 	 * Get detailed information about a Skeleton asset.
 	 *
 	 * @param SkeletonPath - Full path to the Skeleton asset
-	 * @param OutInfo - Output skeleton info
-	 * @return True if skeleton was found
+	 * @return Skeleton info. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   info = unreal.SkeletonService.get_skeleton_info("/Game/SK_Mannequin")
 	 *   print(f"Bones: {info.bone_count}")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Discovery")
-	static bool GetSkeletonInfo(
-		const FString& SkeletonPath,
-		FSkeletonAssetInfo& OutInfo);
+	static FSkeletonAssetInfo GetSkeletonInfo(const FString& SkeletonPath);
 
-	/**
-	 * Get detailed information about a Skeletal Mesh asset.
-	 *
-	 * @param SkeletalMeshPath - Full path to the Skeletal Mesh asset
-	 * @param OutInfo - Output mesh info
-	 * @return True if mesh was found
-	 *
-	 * Example:
-	 *   info = unreal.SkeletonService.get_skeletal_mesh_info("/Game/SKM_Character")
-	 *   print(f"LODs: {info.lod_count}, Sockets: {info.socket_count}")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Discovery")
-	static bool GetSkeletalMeshInfo(
-		const FString& SkeletalMeshPath,
-		FSkeletalMeshData& OutInfo);
+	/** C++ form of GetSkeletonInfo: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool GetSkeletonInfo(const FString& SkeletonPath, FSkeletonAssetInfo& OutInfo);
 
-	/**
-	 * Get the Skeleton asset path used by a Skeletal Mesh.
-	 *
-	 * @param SkeletalMeshPath - Full path to the Skeletal Mesh
-	 * @return Skeleton asset path, or empty if not found
-	 *
-	 * Example:
-	 *   skeleton = unreal.SkeletonService.get_skeleton_for_mesh("/Game/SKM_Character")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Discovery")
-	static FString GetSkeletonForMesh(const FString& SkeletalMeshPath);
+
 
 	// ============================================================================
 	// BONE HIERARCHY
@@ -598,10 +477,13 @@ public:
 	 * Change the parent of a bone.
 	 * Note: Changes must be committed with CommitBoneChanges.
 	 *
-	 * IMPORTANT: Reparenting changes the skeleton hierarchy, which may require
-	 * user confirmation if the skeleton is shared by multiple assets. To avoid
-	 * the confirmation dialog, first call DuplicateSkeleton to create a unique
-	 * skeleton for this mesh.
+	 * KNOWN-BROKEN in the engine (UE 5.7+): commit_bone_changes then fails with a hierarchy-mismatch
+	 * validation error and can leave the commit stalled. Prefer add_bone under the parent you want
+	 * plus remove_bone on the old one. Reparenting also changes a hierarchy that other assets may
+	 * share, which can ask for user confirmation -- give the mesh its own skeleton first with the
+	 * engine's `EditorToolset.AssetToolset` Duplicate.
+	 *
+	 * Demoted (not an AI tool): reparenting is not reliable (see the skeleton skill); kept for Python callers.
 	 *
 	 * @param SkeletalMeshPath - Path to the Skeletal Mesh
 	 * @param BoneName - Name of the bone to reparent
@@ -609,40 +491,15 @@ public:
 	 * @return True if bone was reparented successfully
 	 *
 	 * Example:
-	 *   # For shared skeletons, duplicate first:
-	 *   unreal.SkeletonService.duplicate_skeleton("/Game/SKM_Mannequin", "/Game/SK_MyMannequin")
-	 *   
-	 *   # Then reparent:
 	 *   unreal.SkeletonService.reparent_bone("/Game/SKM_Mannequin", "weapon_bone", "hand_r")
 	 *   unreal.SkeletonService.commit_bone_changes("/Game/SKM_Mannequin")
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Modification")
+	UFUNCTION(BlueprintCallable, Category = "VibeUE|Skeleton|Modification")
 	static bool ReparentBone(
 		const FString& SkeletalMeshPath,
 		const FString& BoneName,
 		const FString& NewParentName);
 
-	/**
-	 * Duplicate the skeleton of a skeletal mesh to a new path.
-	 * This creates a unique skeleton copy that can be modified independently.
-	 *
-	 * NOTE: This only duplicates the skeleton asset. To use the new skeleton with
-	 * the mesh, you must assign it manually in the Skeletal Mesh Editor or use
-	 * the mesh's set_skeleton() method in Python.
-	 *
-	 * @param SkeletalMeshPath - Path to the Skeletal Mesh (to get its skeleton)
-	 * @param NewSkeletonPath - Path where the new skeleton should be saved
-	 * @return True if skeleton was duplicated successfully
-	 *
-	 * Example:
-	 *   # Duplicate the skeleton
-	 *   unreal.SkeletonService.duplicate_skeleton("/Game/SKM_Mannequin", "/Game/SK_MyMannequin")
-	 *   # Then manually assign the new skeleton to your mesh in the editor
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Modification")
-	static bool DuplicateSkeleton(
-		const FString& SkeletalMeshPath,
-		const FString& NewSkeletonPath);
 
 	/**
 	 * Set the transform of a bone.
@@ -689,73 +546,13 @@ public:
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Modification")
 	static bool CommitBoneChanges(const FString& SkeletalMeshPath, bool bForce = false);
 
-	/**
-	 * Check if a skeleton is shared by multiple skeletal meshes or other assets.
-	 * 
-	 * This is useful to determine if a reparent_bone operation will trigger a 
-	 * confirmation dialog. Hierarchy-breaking changes (like reparent) on shared 
-	 * skeletons require user confirmation because they affect all assets using 
-	 * that skeleton.
-	 *
-	 * @param SkeletalMeshPath - Path to a Skeletal Mesh
-	 * @return True if the skeleton is used by other assets besides this mesh
-	 *
-	 * Example:
-	 *   is_shared = unreal.SkeletonService.is_skeleton_shared("/Game/SKM_Mannequin")
-	 *   if is_shared:
-	 *       print("Warning: Reparent operations will require user confirmation")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Modification")
-	static bool IsSkeletonShared(const FString& SkeletalMeshPath);
 
 	// ============================================================================
 	// RETARGETING
 	// ============================================================================
 
-	/**
-	 * Get the list of compatible skeletons for animation sharing.
-	 *
-	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @return Array of compatible skeleton paths
-	 *
-	 * Example:
-	 *   compatible = unreal.SkeletonService.get_compatible_skeletons("/Game/SK_Mannequin")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Retargeting")
-	static TArray<FString> GetCompatibleSkeletons(const FString& SkeletonPath);
 
-	/**
-	 * Add a compatible skeleton for animation sharing.
-	 *
-	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @param CompatibleSkeletonPath - Path to the skeleton to add as compatible
-	 * @return True if skeleton was added successfully
-	 *
-	 * Example:
-	 *   unreal.SkeletonService.add_compatible_skeleton(
-	 *       "/Game/SK_Mannequin",
-	 *       "/Game/MetaHumans/SK_MetaHuman"
-	 *   )
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Retargeting")
-	static bool AddCompatibleSkeleton(
-		const FString& SkeletonPath,
-		const FString& CompatibleSkeletonPath);
 
-	/**
-	 * Get the retargeting mode for a bone.
-	 *
-	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @param BoneName - Name of the bone
-	 * @return Retargeting mode string: "Animation", "Skeleton", "AnimatedZeroLength", "OrientAndScale"
-	 *
-	 * Example:
-	 *   mode = unreal.SkeletonService.get_bone_retargeting_mode("/Game/SK_Mannequin", "pelvis")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Retargeting")
-	static FString GetBoneRetargetingMode(
-		const FString& SkeletonPath,
-		const FString& BoneName);
 
 	/**
 	 * Set the retargeting mode for a bone.
@@ -785,7 +582,7 @@ public:
 	 * @return Array of curve metadata information
 	 *
 	 * Example:
-	 *   curves = unreal.SkeletonService.list_curve_metadata("/Game/SK_Mannequin")
+	 *   curves = unreal.SkeletonService.list_curve_meta_data("/Game/SK_Mannequin")
 	 *   for c in curves:
 	 *       print(f"{c.curve_name} - Morph: {c.is_morph_target}, Material: {c.is_material}")
 	 */
@@ -800,7 +597,7 @@ public:
 	 * @return True if curve was added successfully
 	 *
 	 * Example:
-	 *   unreal.SkeletonService.add_curve_metadata("/Game/SK_Mannequin", "BrowsUp")
+	 *   unreal.SkeletonService.add_curve_meta_data("/Game/SK_Mannequin", "BrowsUp")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Curves")
 	static bool AddCurveMetaData(
@@ -815,7 +612,7 @@ public:
 	 * @return True if curve was removed successfully
 	 *
 	 * Example:
-	 *   unreal.SkeletonService.remove_curve_metadata("/Game/SK_Mannequin", "OldCurve")
+	 *   unreal.SkeletonService.remove_curve_meta_data("/Game/SK_Mannequin", "OldCurve")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Curves")
 	static bool RemoveCurveMetaData(
@@ -831,7 +628,7 @@ public:
 	 * @return True if curve was renamed successfully
 	 *
 	 * Example:
-	 *   unreal.SkeletonService.rename_curve_metadata("/Game/SK_Mannequin", "Old", "New")
+	 *   unreal.SkeletonService.rename_curve_meta_data("/Game/SK_Mannequin", "Old", "New")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Curves")
 	static bool RenameCurveMetaData(
@@ -894,17 +691,17 @@ public:
 	 *
 	 * @param SkeletonPath - Path to the Skeleton asset
 	 * @param ProfileName - Name of the blend profile
-	 * @param OutInfo - Output blend profile data
-	 * @return True if profile was found
+	 * @return Blend profile data. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   profile = unreal.SkeletonService.get_blend_profile("/Game/SK_Mannequin", "UpperBody")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|BlendProfiles")
-	static bool GetBlendProfile(
-		const FString& SkeletonPath,
-		const FString& ProfileName,
-		FBlendProfileData& OutInfo);
+	static FBlendProfileData GetBlendProfile(const FString& SkeletonPath, const FString& ProfileName);
+
+	/** C++ form of GetBlendProfile: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool GetBlendProfile(const FString& SkeletonPath, const FString& ProfileName, FBlendProfileData& OutInfo);
 
 	/**
 	 * Create a new blend profile.
@@ -945,63 +742,13 @@ public:
 	// SKELETAL MESH PROPERTIES
 	// ============================================================================
 
-	/**
-	 * Set the Post Process Animation Blueprint for a Skeletal Mesh.
-	 *
-	 * @param SkeletalMeshPath - Path to the Skeletal Mesh
-	 * @param AnimBlueprintPath - Path to the AnimBP (empty to clear)
-	 * @return True if AnimBP was set successfully
-	 *
-	 * Example:
-	 *   unreal.SkeletonService.set_post_process_anim_blueprint(
-	 *       "/Game/SKM_Character",
-	 *       "/Game/ABP_PostProcess"
-	 *   )
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Properties")
-	static bool SetPostProcessAnimBlueprint(
-		const FString& SkeletalMeshPath,
-		const FString& AnimBlueprintPath);
 
 	// ============================================================================
 	// EDITOR NAVIGATION
 	// ============================================================================
 
-	/**
-	 * Open a Skeleton in the Skeleton Editor.
-	 *
-	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @return True if editor was opened successfully
-	 *
-	 * Example:
-	 *   unreal.SkeletonService.open_skeleton_editor("/Game/SK_Mannequin")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Editor")
-	static bool OpenSkeletonEditor(const FString& SkeletonPath);
 
-	/**
-	 * Open a Skeletal Mesh in the Skeletal Mesh Editor.
-	 *
-	 * @param SkeletalMeshPath - Path to the Skeletal Mesh asset
-	 * @return True if editor was opened successfully
-	 *
-	 * Example:
-	 *   unreal.SkeletonService.open_skeletal_mesh_editor("/Game/SKM_Mannequin")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Editor")
-	static bool OpenSkeletalMeshEditor(const FString& SkeletalMeshPath);
 
-	/**
-	 * Save changes to a Skeleton or Skeletal Mesh.
-	 *
-	 * @param AssetPath - Path to the Skeleton or Skeletal Mesh
-	 * @return True if asset was saved successfully
-	 *
-	 * Example:
-	 *   unreal.SkeletonService.save_asset("/Game/SK_Mannequin")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Editor")
-	static bool SaveAsset(const FString& AssetPath);
 
 	// ============================================================================
 	// SKELETON PROFILES & CONSTRAINTS
@@ -1012,25 +759,25 @@ public:
 	 * Builds a comprehensive profile that can be cached for repeated use.
 	 *
 	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @param OutProfile - Output skeleton profile
-	 * @return True if profile was created successfully
+	 * @return Skeleton profile. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   profile = unreal.SkeletonService.create_skeleton_profile("/Game/SK_Mannequin")
 	 *   print(f"Bones: {profile.bone_count}, Constraints: {len(profile.constraints)}")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Profiles")
-	static bool CreateSkeletonProfile(
-		const FString& SkeletonPath,
-		FSkeletonProfile& OutProfile);
+	static FSkeletonProfile CreateSkeletonProfile(const FString& SkeletonPath);
+
+	/** C++ form of CreateSkeletonProfile: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool CreateSkeletonProfile(const FString& SkeletonPath, FSkeletonProfile& OutProfile);
 
 	/**
 	 * Get an existing skeleton profile from cache.
 	 * Returns an empty profile if not cached - use CreateSkeletonProfile first.
 	 *
 	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @param OutProfile - Output skeleton profile
-	 * @return True if profile was found in cache
+	 * @return Skeleton profile. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   profile = unreal.SkeletonService.get_skeleton_profile("/Game/SK_Mannequin")
@@ -1038,9 +785,11 @@ public:
 	 *       profile = unreal.SkeletonService.create_skeleton_profile("/Game/SK_Mannequin")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Profiles")
-	static bool GetSkeletonProfile(
-		const FString& SkeletonPath,
-		FSkeletonProfile& OutProfile);
+	static FSkeletonProfile GetSkeletonProfile(const FString& SkeletonPath);
+
+	/** C++ form of GetSkeletonProfile: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool GetSkeletonProfile(const FString& SkeletonPath, FSkeletonProfile& OutProfile);
 
 	/**
 	 * Learn bone rotation constraints from existing animations for this skeleton.
@@ -1049,8 +798,7 @@ public:
 	 * @param SkeletonPath - Path to the Skeleton asset
 	 * @param MaxAnimations - Maximum animations to analyze (0 = all)
 	 * @param SamplesPerAnimation - Frames to sample per animation (0 = all frames)
-	 * @param OutConstraints - Output learned constraints info
-	 * @return True if learning was successful
+	 * @return Learned constraints info. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   constraints = unreal.SkeletonService.learn_from_animations("/Game/SK_Mannequin", 50, 10)
@@ -1059,26 +807,34 @@ public:
 	 *       print(f"{bone_range.bone_name}: {bone_range.min_rotation} to {bone_range.max_rotation}")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Profiles")
-	static bool LearnFromAnimations(
+	static FLearnedConstraintsInfo LearnFromAnimations(
 		const FString& SkeletonPath,
 		int32 MaxAnimations,
-		int32 SamplesPerAnimation,
-		FLearnedConstraintsInfo& OutConstraints);
+		int32 SamplesPerAnimation);
+
+	/** C++ form of LearnFromAnimations: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool LearnFromAnimations(const FString& SkeletonPath, int32 MaxAnimations, int32 SamplesPerAnimation, FLearnedConstraintsInfo& OutConstraints);
 
 	/** Learn from an explicit corpus on this exact skeleton. Sort/deduplicate,
 	 * reject missing/mismatched references, retain observed extrema, and update
-	 * the cache atomically. No assets are modified. */
+	 * the cache atomically. No assets are modified.
+	 * @return Learned constraints info. Raises a script error (a Python exception, an MCP tool error) when it cannot be learned */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Profiles")
-	static bool LearnFromAnimationReferences(const FString& SkeletonPath,
-		const TArray<FString>& AnimationPaths, int32 SamplesPerAnimation,
-		FLearnedConstraintsInfo& OutConstraints);
+	static FLearnedConstraintsInfo LearnFromAnimationReferences(
+		const FString& SkeletonPath,
+		const TArray<FString>& AnimationPaths,
+		int32 SamplesPerAnimation);
+
+	/** C++ form of LearnFromAnimationReferences: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool LearnFromAnimationReferences(const FString& SkeletonPath, const TArray<FString>& AnimationPaths, int32 SamplesPerAnimation, FLearnedConstraintsInfo& OutConstraints);
 
 	/**
 	 * Get previously learned constraints for a skeleton.
 	 *
 	 * @param SkeletonPath - Path to the Skeleton asset
-	 * @param OutConstraints - Output learned constraints info
-	 * @return True if learned constraints exist
+	 * @return Learned constraints info. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   constraints = unreal.SkeletonService.get_learned_constraints("/Game/SK_Mannequin")
@@ -1087,9 +843,11 @@ public:
 	 *           print(f"{br.bone_name}: samples={br.sample_count}")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Profiles")
-	static bool GetLearnedConstraints(
-		const FString& SkeletonPath,
-		FLearnedConstraintsInfo& OutConstraints);
+	static FLearnedConstraintsInfo GetLearnedConstraints(const FString& SkeletonPath);
+
+	/** C++ form of GetLearnedConstraints: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool GetLearnedConstraints(const FString& SkeletonPath, FLearnedConstraintsInfo& OutConstraints);
 
 	/**
 	 * Set custom constraints for a bone.
@@ -1129,8 +887,7 @@ public:
 	 * @param BoneName - Name of the bone
 	 * @param Rotation - Rotation to validate (local space Euler degrees)
 	 * @param bUseLearnedConstraints - Whether to use learned ranges instead of manual constraints
-	 * @param OutResult - Validation result with clamped values if invalid
-	 * @return True if validation completed (check OutResult.bIsValid for pass/fail)
+	 * @return Validation result with clamped values if invalid. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 *
 	 * Example:
 	 *   result = unreal.SkeletonService.validate_bone_rotation(
@@ -1144,12 +901,15 @@ public:
 	 *       print(f"Use clamped value: {result.clamped_rotation}")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Skeleton|Profiles")
-	static bool ValidateBoneRotation(
+	static FBoneValidationResult ValidateBoneRotation(
 		const FString& SkeletonPath,
 		const FString& BoneName,
 		const FRotator& Rotation,
-		bool bUseLearnedConstraints,
-		FBoneValidationResult& OutResult);
+		bool bUseLearnedConstraints);
+
+	/** C++ form of ValidateBoneRotation: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool ValidateBoneRotation(const FString& SkeletonPath, const FString& BoneName, const FRotator& Rotation, bool bUseLearnedConstraints, FBoneValidationResult& OutResult);
 
 private:
 	// ============================================================================

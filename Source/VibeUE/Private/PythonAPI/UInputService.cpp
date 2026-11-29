@@ -1,6 +1,8 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/UInputService.h"
+#include "Utils/VibeUEPIEGuard.h"
+#include "Utils/VibeUEToolError.h"
 #include "EditorAssetLibrary.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -180,7 +182,7 @@ namespace VibeUEInputTriggers
 
 UInputAction* UInputService::LoadInputAction(const FString& ActionPath)
 {
-	UInputAction* Action = Cast<UInputAction>(UEditorAssetLibrary::LoadAsset(ActionPath));
+	UInputAction* Action = Cast<UInputAction>(VibeUE::LoadAssetAnyState(ActionPath));
 	if (!Action)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("UInputService: Failed to load Input Action: %s"), *ActionPath);
@@ -190,7 +192,7 @@ UInputAction* UInputService::LoadInputAction(const FString& ActionPath)
 
 UInputMappingContext* UInputService::LoadMappingContext(const FString& ContextPath)
 {
-	UInputMappingContext* Context = Cast<UInputMappingContext>(UEditorAssetLibrary::LoadAsset(ContextPath));
+	UInputMappingContext* Context = Cast<UInputMappingContext>(VibeUE::LoadAssetAnyState(ContextPath));
 	if (!Context)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("UInputService: Failed to load Mapping Context: %s"), *ContextPath);
@@ -323,6 +325,7 @@ FInputCreateResult UInputService::CreateAction(
 	const FString& AssetPath,
 	const FString& ValueType)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.create_action");
 	FInputCreateResult Result;
 
 	FString BasePath;
@@ -385,94 +388,6 @@ FInputCreateResult UInputService::CreateAction(
 	return Result;
 }
 
-TArray<FString> UInputService::ListInputActions()
-{
-	TArray<FString> ActionPaths;
-
-	IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
-
-	FARFilter Filter;
-	Filter.ClassPaths.Add(FTopLevelAssetPath(TEXT("/Script/EnhancedInput.InputAction")));
-
-	TArray<FAssetData> AssetDataList;
-	AssetRegistry.GetAssets(Filter, AssetDataList);
-
-	for (const FAssetData& AssetData : AssetDataList)
-	{
-		ActionPaths.Add(AssetData.GetObjectPathString());
-	}
-
-	return ActionPaths;
-}
-
-bool UInputService::GetInputActionInfo(const FString& ActionPath, FInputActionDetailedInfo& OutInfo)
-{
-	UInputAction* InputAction = LoadInputAction(ActionPath);
-	if (!InputAction)
-	{
-		return false;
-	}
-
-	OutInfo.ActionName = InputAction->GetName();
-	OutInfo.ActionPath = ActionPath;
-	OutInfo.bConsumeInput = InputAction->bConsumeInput;
-	OutInfo.bTriggerWhenPaused = InputAction->bTriggerWhenPaused;
-	OutInfo.Description = InputAction->ActionDescription.ToString();
-
-	// Get value type
-	switch (InputAction->ValueType)
-	{
-	case EInputActionValueType::Boolean:
-		OutInfo.ValueType = TEXT("Boolean");
-		break;
-	case EInputActionValueType::Axis1D:
-		OutInfo.ValueType = TEXT("Axis1D");
-		break;
-	case EInputActionValueType::Axis2D:
-		OutInfo.ValueType = TEXT("Axis2D");
-		break;
-	case EInputActionValueType::Axis3D:
-		OutInfo.ValueType = TEXT("Axis3D");
-		break;
-	default:
-		OutInfo.ValueType = TEXT("Unknown");
-		break;
-	}
-
-	return true;
-}
-
-bool UInputService::ConfigureAction(
-	const FString& ActionPath,
-	bool bConsumeInput,
-	bool bTriggerWhenPaused,
-	const FString& Description)
-{
-	UInputAction* InputAction = LoadInputAction(ActionPath);
-	if (!InputAction)
-	{
-		return false;
-	}
-
-	InputAction->Modify();
-	InputAction->bConsumeInput = bConsumeInput;
-	InputAction->bTriggerWhenPaused = bTriggerWhenPaused;
-	
-	if (!Description.IsEmpty())
-	{
-		InputAction->ActionDescription = FText::FromString(Description);
-	}
-
-	// Save the asset
-	UPackage* Package = InputAction->GetOutermost();
-	if (Package)
-	{
-		Package->MarkPackageDirty();
-	}
-
-	return true;
-}
-
 // =================================================================
 // Mapping Context Management
 // =================================================================
@@ -482,6 +397,7 @@ FInputCreateResult UInputService::CreateMappingContext(
 	const FString& AssetPath,
 	int32 Priority)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.create_mapping_context");
 	FInputCreateResult Result;
 
 	FString BasePath;
@@ -524,26 +440,6 @@ FInputCreateResult UInputService::CreateMappingContext(
 	Result.AssetPath = FullPath + TEXT(".") + ContextName;
 	
 	return Result;
-}
-
-TArray<FString> UInputService::ListMappingContexts()
-{
-	TArray<FString> ContextPaths;
-
-	IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
-
-	FARFilter Filter;
-	Filter.ClassPaths.Add(FTopLevelAssetPath(TEXT("/Script/EnhancedInput.InputMappingContext")));
-
-	TArray<FAssetData> AssetDataList;
-	AssetRegistry.GetAssets(Filter, AssetDataList);
-
-	for (const FAssetData& AssetData : AssetDataList)
-	{
-		ContextPaths.Add(AssetData.GetObjectPathString());
-	}
-
-	return ContextPaths;
 }
 
 bool UInputService::GetMappingContextInfo(const FString& ContextPath, FMappingContextDetailedInfo& OutInfo)
@@ -612,6 +508,7 @@ bool UInputService::AddKeyMapping(
 	const FString& ActionPath,
 	const FString& KeyName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.add_key_mapping");
 	UInputMappingContext* MappingContext = LoadMappingContext(ContextPath);
 	if (!MappingContext)
 	{
@@ -651,6 +548,7 @@ bool UInputService::AddKeyMapping(
 
 bool UInputService::RemoveMapping(const FString& ContextPath, int32 MappingIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.remove_mapping");
 	UInputMappingContext* MappingContext = LoadMappingContext(ContextPath);
 	if (!MappingContext)
 	{
@@ -708,6 +606,7 @@ bool UInputService::AddModifier(
 	int32 MappingIndex,
 	const FString& ModifierType)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.add_modifier");
 	UInputMappingContext* MappingContext = LoadMappingContext(ContextPath);
 	if (!MappingContext)
 	{
@@ -767,6 +666,7 @@ bool UInputService::RemoveModifier(
 	int32 MappingIndex,
 	int32 ModifierIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.remove_modifier");
 	UInputMappingContext* MappingContext = LoadMappingContext(ContextPath);
 	if (!MappingContext)
 	{
@@ -863,6 +763,7 @@ bool UInputService::AddTrigger(
 	const FString& TriggerType,
 	const FString& PropertiesJson)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.add_trigger");
 	UInputMappingContext* MappingContext = LoadMappingContext(ContextPath);
 	if (!MappingContext)
 	{
@@ -910,6 +811,7 @@ FString UInputService::AddActionTrigger(
 	const FString& TriggerType,
 	const FString& PropertiesJson)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.add_action_trigger");
 	// An Input Action's own triggers apply to every mapping of the action.
 	auto Fail = [](const TCHAR* Code, const FString& Message)
 	{
@@ -973,6 +875,7 @@ bool UInputService::RemoveTrigger(
 	int32 MappingIndex,
 	int32 TriggerIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("InputService.remove_trigger");
 	UInputMappingContext* MappingContext = LoadMappingContext(ContextPath);
 	if (!MappingContext)
 	{
@@ -1062,24 +965,6 @@ TArray<FString> UInputService::GetAvailableTriggerTypes()
 // =================================================================
 // Existence Checks
 // =================================================================
-
-bool UInputService::InputActionExists(const FString& ActionPath)
-{
-	if (ActionPath.IsEmpty())
-	{
-		return false;
-	}
-	return UEditorAssetLibrary::DoesAssetExist(ActionPath);
-}
-
-bool UInputService::MappingContextExists(const FString& ContextPath)
-{
-	if (ContextPath.IsEmpty())
-	{
-		return false;
-	}
-	return UEditorAssetLibrary::DoesAssetExist(ContextPath);
-}
 
 bool UInputService::KeyMappingExists(const FString& ContextPath, const FString& ActionPath)
 {
@@ -1475,29 +1360,6 @@ void UInputService::ShutdownInjectionHooks()
 	}
 }
 
-// =============================================================================
-// Test-only surface (no UFUNCTION) — reached through FInputServiceTestAccess
-// =============================================================================
-
-void UInputService::TrackKeyHoldForTest(const FName KeyName, float HoldSeconds)
-{
-	// The hold's bookkeeping only, with no key event: no PIE viewport is needed to exercise the hooks.
-	VibeUEInputInjection::TrackKeyHold(FKey(KeyName), HoldSeconds);
-}
-
-bool UInputService::ReleaseKeyHoldForTest(const FName KeyName)
-{
-	return VibeUEInputInjection::ReleaseHeldKey(FKey(KeyName), /*bSendKeyUp=*/false);
-}
-
-void UInputService::GetInjectionStateForTest(bool& bOutEndPieHooked, bool& bOutThrottleHooked, int32& OutHolds, bool& bOutReleaseGrace)
-{
-	using namespace VibeUEInputInjection;
-	bOutEndPieHooked = GEndPieHandle.IsValid();
-	bOutThrottleHooked = GThrottleHandle.IsValid();
-	OutHolds = GHeldInjections.Num() + GHeldKeys.Num();
-	bOutReleaseGrace = GReleaseGraceActive || GReleaseGraceTicker.IsValid();
-}
 
 FString UInputService::InjectAction(const FString& ActionPath, float X, float Y, float Z, int32 PieInstance)
 {
@@ -1527,17 +1389,14 @@ FString UInputService::InjectAction(const FString& ActionPath, float X, float Y,
 	Injected.Add(MakeShared<FJsonValueNumber>(Z));
 	R->SetArrayField(TEXT("injected"), Injected);
 	R->SetNumberField(TEXT("pie_instance"), UsedInstance);
-	R->SetStringField(TEXT("note"), TEXT("Queued for the next input tick and released on the tick after; nothing runs while this call blocks the game thread. Read the result in a later call, two or more frames on. To hold an action use inject_action_for."));
+	R->SetStringField(TEXT("note"), TEXT("Queued for the next input tick and released on the tick after; nothing runs while this call blocks the game thread. Read the result in a later call, two or more frames on. To hold an action for a known time use the engine's InputToolset ApplyInput; to hold it until you say otherwise use start_injection."));
 	return InjectionOkJson(R);
 }
 
-FString UInputService::InjectActionFor(const FString& ActionPath, float Seconds, float X, float Y, float Z, int32 PieInstance)
+FString UInputService::StartInjection(const FString& ActionPath, float X, float Y, float Z, int32 PieInstance)
 {
-	// Holds the value with Enhanced Input's continuous injection, then releases it.
-	if (!(Seconds >= 0.05f && Seconds <= 60.0f))
-	{
-		return InjectionErrorJson(TEXT("BAD_DURATION"), TEXT("seconds must be between 0.05 and 60."));
-	}
+	// An indefinite hold: continuous injection with no release ticker. ApplyInput covers every hold of
+	// known length, so the only thing left to add is one whose end the caller decides later.
 	FString Code, Message;
 	int32 UsedInstance = PieInstance;
 	UEnhancedInputLocalPlayerSubsystem* Subsystem = VibeUEInputInjection::ResolvePieSubsystem(PieInstance, UsedInstance, Code, Message);
@@ -1552,31 +1411,29 @@ FString UInputService::InjectActionFor(const FString& ActionPath, float Seconds,
 	}
 
 	const FString Id = VibeUEInputInjection::HoldId(Action, UsedInstance);
-	VibeUEInputInjection::ReleaseHeld(Id); // a second call restarts the hold
+	VibeUEInputInjection::ReleaseHeld(Id); // a second call restarts the hold rather than stacking
 
 	Subsystem->StartContinuousInputInjectionForAction(Action, VibeUEInputInjection::MakeValue(Action, X, Y, Z), TArray<UInputModifier*>(), TArray<UInputTrigger*>());
 
 	VibeUEInputInjection::FHeldInjection Held;
 	Held.Subsystem = Subsystem;
 	Held.Action = Action;
-	Held.Release = VibeUEInputInjection::AddWallClockRelease(Seconds, [Id]()
-	{
-		VibeUEInputInjection::ReleaseHeld(Id, /*bFromTicker=*/true);
-	});
+	// Release stays default-constructed: there is no timer. ReleaseHeld checks IsValid() before
+	// removing a ticker, so an untimed hold releases cleanly through the same path.
 	VibeUEInputInjection::GHeldInjections.Add(Id, Held);
 	VibeUEInputInjection::UpdateThrottleScope();
 
 	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("action"), Action->GetName());
-	R->SetNumberField(TEXT("seconds"), Seconds);
+	R->SetStringField(TEXT("value_type"), UEnum::GetValueAsString(Action->ValueType));
 	R->SetNumberField(TEXT("pie_instance"), UsedInstance);
-	R->SetStringField(TEXT("note"), TEXT("Held from the next input tick for the given real time, then released. Read game state in later calls; stop early with stop_injection. Ending PIE drops the hold."));
+	R->SetStringField(TEXT("note"), TEXT("Held from the next input tick until stop_injection releases it. Read game state in later calls. Ending PIE drops the hold."));
 	return InjectionOkJson(R);
 }
 
 FString UInputService::StopInjection(const FString& ActionPath, int32 PieInstance)
 {
-	// The hold is found the way inject_action_for filed it: by the action object and the PIE instance -1
+	// The hold is found the way start_injection filed it: by the action object and the PIE instance -1
 	// resolves to, so any spelling of the path that names the same action finds it.
 	bool bWasActive = false;
 	int32 UsedInstance = PieInstance;
@@ -1599,93 +1456,20 @@ FString UInputService::StopInjection(const FString& ActionPath, int32 PieInstanc
 	return InjectionOkJson(R);
 }
 
-FString UInputService::InjectKey(const FString& KeyName, const FString& EventType, float HoldSeconds)
+// =================================================================================================
+// Reflected forms (Python and MCP) of the functions that hand their result back through a reference.
+// Epic's ToolsetRegistry publishes an output reference parameter as a required INPUT of the MCP tool
+// and returns only the return value, so each of these returns its result instead, and fails the way
+// Epic's own toolsets do: with a script error (a Python exception, an MCP tool error). Issue #687.
+// =================================================================================================
+
+FMappingContextDetailedInfo UInputService::GetMappingContextInfo(const FString& ContextPath)
 {
-	if (!GEditor || !GEditor->PlayWorld)
+	FMappingContextDetailedInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetMappingContextInfo(ContextPath, Result))
 	{
-		return InjectionErrorJson(TEXT("PIE_NOT_RUNNING"), TEXT("PIE is not running — inject_key targets the PIE game viewport."));
+		VibeUE::RaiseToolError(TEXT("GetMappingContextInfo"), FString::Printf(TEXT("no Input Mapping Context could be loaded from '%s'"), *ContextPath), FailureLog);
 	}
-	// Simulate In Editor also sets PlayWorld, but it has no player game viewport for Slate to focus:
-	// the key events below would be dropped while this still reported success.
-	if (GEditor->IsSimulatingInEditor())
-	{
-		return InjectionErrorJson(TEXT("SIMULATE_NOT_PLAY"), TEXT("The session is Simulate In Editor, which has no player game viewport — inject_key needs Play In Editor. Stop the session and use StartPIE."));
-	}
-	if (!FSlateApplication::IsInitialized())
-	{
-		return InjectionErrorJson(TEXT("NO_SLATE"), TEXT("Slate is not initialized."));
-	}
-
-	const FKey Key = FindKeyByName(KeyName);
-	if (!Key.IsValid())
-	{
-		return InjectionErrorJson(TEXT("UNKNOWN_KEY"), FString::Printf(TEXT("Unknown key '%s' — see get_available_keys."), *KeyName));
-	}
-
-	// "hold" = down now, up after HoldSeconds (a ticker sends it; this call returns at once)
-	const bool bHold = EventType.Equals(TEXT("hold"), ESearchCase::IgnoreCase);
-	const bool bDown = bHold || EventType.Equals(TEXT("down"), ESearchCase::IgnoreCase) || EventType.Equals(TEXT("tap"), ESearchCase::IgnoreCase);
-	const bool bUp = EventType.Equals(TEXT("up"), ESearchCase::IgnoreCase) || EventType.Equals(TEXT("tap"), ESearchCase::IgnoreCase);
-	if (!bDown && !bUp)
-	{
-		return InjectionErrorJson(TEXT("BAD_EVENT"), FString::Printf(TEXT("Unknown event_type '%s' — use 'tap', 'down', 'up', or 'hold'."), *EventType));
-	}
-	if (bHold && !(HoldSeconds >= 0.05f && HoldSeconds <= 60.0f))
-	{
-		return InjectionErrorJson(TEXT("BAD_DURATION"), TEXT("hold_seconds must be between 0.05 and 60 for a hold."));
-	}
-
-	FSlateApplication& Slate = FSlateApplication::Get();
-	// Route the synthesized event to the game: Slate focus is app-internal, so this works even when
-	// the OS focus is elsewhere — the whole point versus SendKeys.
-	Slate.SetAllUserFocusToGameViewport();
-
-	// A hold of a key that is already held extends that hold: no second key-down (the game would see a
-	// second press), and its one pending release moves to HoldSeconds from now — two timers would let the
-	// first release the key early. An explicit "up" or "tap" ends a pending hold; this call sends the key-up.
-	bool bExtended = false;
-	if (bHold)
-	{
-		if (const FTSTicker::FDelegateHandle* Pending = VibeUEInputInjection::GHeldKeys.Find(Key))
-		{
-			FTSTicker::RemoveTicker(*Pending);
-			VibeUEInputInjection::GHeldKeys.Remove(Key);
-			bExtended = true;
-		}
-	}
-	else if (bUp)
-	{
-		VibeUEInputInjection::ReleaseHeldKey(Key, /*bSendKeyUp=*/false);
-	}
-
-	bool bHandledDown = false;
-	bool bHandledUp = false;
-	if (bDown && !bExtended)
-	{
-		const FKeyEvent DownEvent(Key, FModifierKeysState(), /*UserIndex=*/0, /*bIsRepeat=*/false, /*CharacterCode=*/0, /*KeyCode=*/0);
-		bHandledDown = Slate.ProcessKeyDownEvent(const_cast<FKeyEvent&>(DownEvent));
-	}
-	if (bUp)
-	{
-		const FKeyEvent UpEvent(Key, FModifierKeysState(), /*UserIndex=*/0, /*bIsRepeat=*/false, /*CharacterCode=*/0, /*KeyCode=*/0);
-		bHandledUp = Slate.ProcessKeyUpEvent(const_cast<FKeyEvent&>(UpEvent));
-	}
-	if (bHold)
-	{
-		// The release, later. The editor stays off its background frame rate meanwhile, and ending PIE first
-		// cancels it (see OnEndPie).
-		VibeUEInputInjection::TrackKeyHold(Key, HoldSeconds);
-	}
-
-	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
-	R->SetStringField(TEXT("key"), Key.GetFName().ToString());
-	R->SetStringField(TEXT("event"), EventType.ToLower());
-	R->SetBoolField(TEXT("handled_down"), bHandledDown);
-	R->SetBoolField(TEXT("handled_up"), bHandledUp);
-	if (bHold)
-	{
-		R->SetBoolField(TEXT("extended"), bExtended);
-		R->SetNumberField(TEXT("hold_seconds"), HoldSeconds);
-	}
-	return InjectionOkJson(R);
+	return Result;
 }

@@ -1,334 +1,170 @@
-# VibeUE — AI agent guide (Unreal Engine 5.8)
+# VibeUE: AI agent guide (Unreal Engine 5.9)
 
-VibeUE **extends Unreal 5.8's native AI toolset system** — its services, tools, and skills register
-into the engine's `ToolsetRegistry` and are reachable through the MCP tools you already have.
+VibeUE extends Unreal 5.9's native MCP endpoint: its services, two MCP tools and its skill packs register
+next to the engine's own toolsets. Use the MCP tools and the Python API for every Unreal operation;
+never read or edit `.uasset` files from disk.
 
-**ALWAYS use the MCP tools / Python API for Unreal operations — NEVER read `.uasset` files from disk.**
+## Two skill libraries: use both
 
-### Environment, evidence, and unattended work
+- **In-editor skills** (`ToolsetRegistry.AgentSkillToolset`): how to drive this editor's tools - VibeUE's
+  packs (`/Skills/VibeUE/<pack>`) and Epic's (`/Skills/Engine/...`, Python-registered ones such as
+  `/AnimationAssistantToolset/Python/animation_toolset/skills/sequencer_core_PY.SequencerCoreSkill`).
+  Not sure which applies? Load `/Skills/VibeUE/vibeue`, the index that routes every task to a pack.
+- **The Unreal Engine Skills MCP server** (tool `unreal-engine-skills-manager`), when it is connected:
+  engine knowledge - correct C++ APIs and signatures, architecture, gotchas, citations into engine
+  source. Call it `{action: "search", query: "<a few keywords>"}`, then `{action: "load", skill: "<id>"}`:
+  **before writing or reviewing engine C++**, **after an `unreal.` AttributeError or a wrong-signature
+  error** (before a second guess), and **for cook, packaging and platform work**. It never touches the
+  editor; the in-editor skills and tools do.
 
-- Call `unreal.WorkflowService.get_environment()` before claiming Unreal source, UBT, a compiler,
-  or an engine installation is missing. Prefer the reported `engineSource.path` over memory or web
-  guesses about engine behavior.
-- C++ work is not complete without `lastBuild.status == "succeeded"` from a real build. A skipped,
-  missing, running, failed, or stale result is not verification. Use the plugin's
-  `BuildAndLaunchGame.ps1`/`.sh` when Live Coding is unsafe.
-- Wrap unattended mutations with `start_run(name, metadata)` and `finish_run(run_id, outcome,
-  summary)`. Attach scenario, build, and bulk-report artifacts; affected UObject packages are
-  deduplicated automatically while the run is active.
-- Use `run_scenario(spec_json)` for repeatable PIE input/assert/evidence loops and poll
-  `get_scenario(id)` from separate calls. Use the `bulk-maintenance` skill for dry-run-first batches.
+## The call contract
 
----
+**`call_tool`** (over MCP) takes the toolset's FULL name, the tool name and the tool's camelCase
+arguments: `call_tool(toolset_name="EditorToolset.EditorAppToolset", tool_name="IsPIERunning",
+arguments={})`. A bare toolset name is not found.
 
-## 1. The efficient interaction model (read this first)
+**`execute_python`** (toolset `editor_toolset.toolsets.python_scripting.PythonScriptingTools`) is the
+workhorse: one round-trip runs a whole multi-step task on the game thread, with every VibeUE service
+(`unreal.<Name>Service`) and the full `unreal.*` API. Call its `read_me` once per conversation. It takes
+ONE argument:
 
-There are two ways to act on the editor. Pick the cheap one:
-
-- **`execute_python_code` — your workhorse.** Runs an arbitrary Python script in the editor in **one
-  round-trip**. Every VibeUE service is exposed to Python (`unreal.BlueprintService.build_graph(...)`)
-  and sits next to the whole native `unreal.*` API in the same script. **Batch aggressively** — do a
-  whole multi-step task (create + edit + compile + verify) in a single call, and `print()` only what
-  you need back.
-- **`call_tool` — one tool per round-trip.** Genuinely needed only for **skills**
-  (`AgentSkillToolset`). **Everything else from Epic's engine toolsets is also reachable from
-  inside `execute_python_code`** via `unreal.ToolsetRegistry.execute_tool(...)` (see §2), so batch
-  engine-toolset calls with your Python instead of spending a round-trip. Don't use `call_tool`
-  for work `execute_python_code` can batch.
-- **`capture_image` — screenshots you can actually SEE.** Returns a real MCP image block the
-  client renders (never a base64 text blob). `source="game"` captures the PIE viewport
-  **including the Slate/UMG HUD** — the thing `CaptureViewport` cannot see (see §6).
-
-**Speed + tokens:** **avoid `describe_toolset` as a habit** — it dumps the full JSON schema of every
-tool in a toolset (the most token-heavy thing here); reach for a **skill** plus a narrow
-`discover_python_class('unreal.BlueprintService', method_filter='variable')` instead.
-
----
-
-## 2. Tool roster — what's where
-
-**VibeUE MCP tools (call directly):**
-- `execute_python_code` — run Python (must start with `import unreal`). The workhorse.
-- `discover_python_module` / `discover_python_class` / `discover_python_function` — inspect the API
-  (use `unreal` lowercase; narrow with `name_filter` / `method_filter`).
-- `list_python_subsystems` — list editor subsystems.
-- `capture_image` — screenshot as a real MCP image (see §6): `source` = `game` (PIE incl. UMG HUD),
-  `window` (whole editor window), or `editor` (viewport scene); `pie_instance` picks one PIE
-  instance's game viewport in a multi-player session. Also saves a PNG under
-  `Saved/VibeUE/Captures` and returns the path.
-- `deep_research` — web search / page fetch / geocode (see §5).
-- `terrain_data` — real-world heightmaps + water splines (see §5).
-
-**VibeUE services (call from Python inside `execute_python_code`):** `unreal.<Name>Service.<method>()`
-— Blueprint, BlueprintGraph (via BlueprintService), Material(+Node), Widget, Skeleton, AnimSequence,
-AnimMontage, AnimGraph, Landscape(+Material), Foliage, MetaSound, SoundCue, Niagara(+Emitter,
-+ScratchPad), StateTree, BehaviorTree, Blackboard, Input, EnumStruct, UVMapping,
-RuntimeVirtualTexture, MapBlockout, GameplayTag, Viewport, Actor, Engine/ProjectSettings,
-**Performance** (`unreal.PerformanceService.frame_timing()`), **PIEActor**
-(`unreal.PIEActorService.spawn_actor(...)` — spawn/destroy transient actors in a running PIE world).
-These overlap-trimmed services keep only what the engine lacks — for plain asset/actor/blueprint
-basics the engine's own tools may be simpler (below).
-
-**Calling Epic's engine toolsets from Python (`execute_tool`).** Epic's engine toolset *classes*
-exist as `unreal.*` (e.g. `unreal.EditorAppToolset`) but their AICallable functions are **not**
-exposed as Python methods — `unreal.EditorAppToolset.get_selected_assets()` fails. Invoke them
-through the registry instead (same dispatch `call_tool` uses, but in-process and batchable):
-```python
-import unreal, vibeue   # vibeue ships in the plugin's Content/Python — always importable
-
-out = vibeue.exec_tool("EditorToolset.EditorAppToolset", "GetSelectedAssets")
-# exec_tool fills missing optional params from the tool's schema (so bare StartPIE/CaptureViewport
-# calls just work), reports ALL missing required params in ONE error, and returns fully-decoded
-# Python values (the raw execute_tool "returnValue" is sometimes double-encoded JSON).
 ```
-Discover schemas by NAME with `vibeue.get_toolset_schema("EditorToolset.EditorAppToolset")` /
-`vibeue.list_toolset_names()`. (The engine's own
-`unreal.ToolsetRegistry.get_toolset_json_schema(...)` takes a **class object** like
-`unreal.EditorAppToolset`, NOT a name string; `get_all_toolset_json_schemas()` dumps everything —
-token-heavy.) Names are namespaced — `EditorToolset.EditorAppToolset`,
-`NiagaraToolsets.NiagaraToolset_System`, etc. (a bare `"EditorAppToolset"` returns "Toolset not
-found"). Raw `unreal.ToolsetRegistry.execute_tool(name, tool, args_json)` remains available; it
-returns an **async** result — the editor tools above complete synchronously (`is_complete=True`),
-but for a long-running tool check `is_complete` / bind `on_completed` rather than assuming `value`
-is ready.
-
-**Use the engine's native tools for these (VibeUE intentionally doesn't duplicate them):**
-- **Assets** (find / save / move / delete / duplicate / metadata): native Python
-  `unreal.EditorAssetLibrary` / `EditorAssetSubsystem` inside `execute_python_code` (batchable), or
-  Epic's `AssetTools` toolset (via `execute_tool` in-Python, or `call_tool`).
-- **Screenshots / vision**: use VibeUE's **`capture_image` MCP tool** (see §6) — it is the only
-  path that returns a renderable image. Epic's `CaptureViewport`/`CaptureEditorImage`/
-  `CaptureAssetImage` return base64 **inside a text block** on every route (including `call_tool`),
-  which you cannot view and which can blow the client token limit; reach for `CaptureViewport` only
-  when you need its world-grid/actor-label annotations, via `vibeue.exec_tool` (which fills its
-  mandatory param shape for you).
-- **PIE**: `EditorAppToolset.StartPIE` / `StopPIE` / `IsPIERunning` — via `vibeue.exec_tool`
-  (bare `StartPIE` works; the raw path demands the full options shape), or `call_tool`.
-- **Logs**: `LogsToolset.GetLogEntries` — via `execute_tool` or `call_tool` (or read the `.log` file).
-- **DataTables / DataAssets / enum-struct basics**: Epic's `DataTableTools` / `DataAssetTools` /
-  `ObjectTools` (via `execute_tool` or `call_tool`). (VibeUE keeps only `EnumStructService` for
-  create/edit of user enums & structs.)
-
----
-
-## 3. Skills — native `AgentSkill` (lazy domain knowledge)
-
-VibeUE's ~88 skill packs are registered as Unreal **AgentSkills** and served by the engine's
-`AgentSkillToolset`. Skills tell you **what to do and why**; they do **not** replace discovery of exact
-signatures.
-
-**Discover + load (both are `call_tool` on `ToolsetRegistry.AgentSkillToolset`):**
+arguments={"script": {"language": "Python", "content": "<python source>"}}
 ```
-call_tool(tool_name="ListSkills", toolset_name="ToolsetRegistry.AgentSkillToolset")
-  → { "/VibeUE/Python/init_unreal_PY.VibeUE_blueprints": "Create and modify Blueprint assets…", … }
 
-call_tool(tool_name="GetSkills", toolset_name="ToolsetRegistry.AgentSkillToolset",
-          arguments={"skillPaths": ["/VibeUE/Python/init_unreal_PY.VibeUE_blueprints"]})
-  → full markdown for that pack
-```
-- `ListSkills` returns **summaries only** (cheap) — call it once per session to see what exists. VibeUE
-  packs are `/VibeUE/Python/init_unreal_PY.VibeUE_<name>`; the engine's own skills appear alongside.
-- `GetSkills` returns full instructions **lazily** — request only the packs you need.
-- **Sub-docs are their own skill entries** (e.g. `…VibeUE_blueprint_graphs__build_graph`,
-  `…VibeUE_state_trees__api_reference`) — load them by path the same way; no `skill/section` argument.
-
-**When to load a skill:** the user names a domain ("create a blueprint", "build a state tree"), or you
-hit a non-obvious workflow. Then: read the pack → `discover_python_class` the classes it names → write
-the Python. Don't reload a pack you already loaded this session.
-
----
-
-## 4. Python basics
+- The result is the value of the script's **final expression** (a string as is, anything else as JSON).
+  `print()` goes to the Output Log, not the result.
+- **Imports at the top level only**; no star imports. `time.sleep`, `subprocess.run`, `requests.*` and
+  `unreal.ToolsetRegistry.execute_tool` are rejected before anything runs.
+- Top-level `await` works and lets the editor tick (`await asyncio.sleep(0.1)` to wait). Keep each call
+  well under a minute.
+- **Each call has a fresh namespace**: repeat imports every time; only imported modules keep state.
+- Call any tool from Python with `await call_tool("<Toolset full name>.<Tool>", **camelCaseArgs)`. It
+  returns the value directly (no `returnValue` envelope); a field the tool does not declare raises a
+  KeyError listing the real ones.
+- **Nothing is saved for you.** Save on purpose with
+  `unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)`; see what a script left dirty
+  with `unreal.PythonTools.get_dirty_packages()`.
 
 ```python
-import unreal  # lowercase
-
-# Editor subsystems:
-sub = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
-
-# VibeUE services are static classes, called directly:
-info = unreal.BlueprintService.get_blueprint_info("/Game/MyBP")
-
-# Batch a whole task in ONE execute_python_code call, printing evidence as you go.
-# Blueprint create / variables are ENGINE-side (native libs + BlueprintTools toolset), NOT
-# BlueprintService (it owns graphs/components/timelines and compile — see discover_python_class):
-import json
-factory = unreal.BlueprintFactory(); factory.set_editor_property("ParentClass", unreal.Actor)
-bp = unreal.AssetToolsHelpers.get_asset_tools().create_asset("BP_Enemy", "/Game/Blueprints", unreal.Blueprint, factory); print("CREATED:", bp)
-unreal.ToolsetRegistry.execute_tool("editor_toolset.toolsets.blueprint.BlueprintTools", "add_variable",
-    json.dumps({"blueprint": {"refPath": "/Game/Blueprints/BP_Enemy.BP_Enemy"},   # refPath = full object path
-                "name": "Health", "type_name": "float"})); print("ADDED: Health")
-res = unreal.BlueprintService.compile_blueprint("/Game/Blueprints/BP_Enemy")      # FBlueprintCompileResult
-print("COMPILED: BP_Enemy", res.success, res.num_errors, res.errors)
+import unreal
+bp = unreal.load_asset("/Game/Blueprints/BP_Enemy")
+ref = {"refPath": bp.get_path_name()}
+await call_tool("BlueprintToolsets.BlueprintToolset.AddVariable", blueprint=ref, name="Health", typeName="float")
+await call_tool("BlueprintToolsets.BlueprintToolset.CompileBlueprint", blueprint=ref)   # raises on errors
+{"variables": await call_tool("BlueprintToolsets.BlueprintToolset.ListVariables", blueprint=ref)}
 ```
 
----
+**Discover before you call.** `search_symbols(pattern, kinds, accepts, returns)` searches the registered
+tools and this session's `unreal` module; `get_symbol(name=...)` documents one type, member
+(`"Class.member"`), toolset or tool. Skills say which class and why; discovery gives the exact call. Avoid
+`describe_toolsets` / `describe_tools` as a habit: they dump every schema in a toolset.
 
-## 5. When to use `deep_research` and `terrain_data`
+**No editor attached?** The same reference is on disk: `Plugins/VibeUE/docs/api/index.md`, one page per service
+(signature, description, return shape, MCP tool or Python only, demotions) plus `vibeue-module.md` for the
+`vibeue` helpers. `rg <name> Plugins/VibeUE/docs/api` instead of grepping the plugin's C++.
 
-**`deep_research`** — when you need information that isn't in the editor:
-- `action="search"` / `action="fetch_page"` — research a UE topic, API, or technique before writing code.
-- `action="geocode"` / `action="reverse_geocode"` — turn a place name into lat/lng (feeds `terrain_data`).
+## Load skills
 
-**`terrain_data`** — when the user wants terrain from a **real-world location**:
-- `preview_elevation` → use the suggested `base_level`/`height_scale` → `generate_heightmap`
-  (`resolution` MUST match the landscape) → import via `unreal.LandscapeService` → `get_water_features`
-  for rivers/lakes.
-
-**The real-world-terrain chain:** `deep_research(geocode "Mount Fuji")` → `terrain_data(generate_heightmap, lng/lat)`
-→ `LandscapeService` import → `terrain_data(get_water_features)` → landscape splines. Load the
-`terrain-data` and `landscape` skills for the resolution formulas and water workflow.
-
----
-
-## 6. See what you built (screenshots)
-
-After any **visible** change, capture and actually look before claiming success:
 ```
-capture_image                          # editor viewport scene (default when PIE is off)
-capture_image {"source": "game"}       # PIE game viewport INCLUDING the Slate/UMG HUD
-capture_image {"source": "window"}     # the whole editor window (any editor UI/panel)
-capture_image {"source": "game", "pie_instance": 1}   # one PIE instance in a multi-player session
+call_tool(toolset_name="ToolsetRegistry.AgentSkillToolset", tool_name="ListSkills", arguments={})
+call_tool(toolset_name="ToolsetRegistry.AgentSkillToolset", tool_name="GetSkills",
+          arguments={"skillPaths": ["/Skills/VibeUE/blueprints", "/Skills/VibeUE/blueprint-graphs"]})
 ```
-If it refuses with "window is minimized" (a minimized editor also freezes PIE), run
-`unreal.ViewportService.set_editor_window_state("restore")` in `execute_python_code` and retry.
-Scripts that change the viewport's FOV or exposure for a shot must restore them: those settings
-persist into the user's editor config. Snapshot with `info = unreal.ViewportService.get_viewport_info()`
-and finish with `unreal.ViewportService.restore_viewport_info(info)`, or use
-`unreal.ViewportService.capture_with_view(...)`, which restores by itself.
-`capture_image` returns a **real MCP image block** — you see the picture directly, no base64
-decoding, no token blowout — and saves a PNG under `Saved/VibeUE/Captures` (path in the result).
-`source="game"` is the ONLY way to screenshot the running game's HUD: Epic's `CaptureViewport`
-sees the editor camera scene, never PIE or Slate UI. For a running game, `StartPIE` first.
-**Look at the image, judge it against the request, fix, re-capture.** Reach for Epic's
-`CaptureViewport` (via `vibeue.exec_tool`) only when you need its world-grid/actor-label overlay.
 
----
+`ListSkills` returns summaries (cheap); copy paths from it, since a wrong path returns nothing and no
+error. A pack's deeper pages are linked files: open them with your file-reading tool. `CreateSkill` /
+`UpdateSkill` write skills: only on the user's explicit request. Route by task:
 
-## 7. Diagnose performance
+| Task | Packs (`/Skills/VibeUE/<pack>`) |
+|---|---|
+| Place and arrange level actors | `level-actors` |
+| Blueprints, Enhanced Input, gameplay tags, GAS | `blueprints`, `blueprint-graphs`, `enhanced-input`, `gas` |
+| StateTree, Behavior Trees, EQS | `state-trees`, `behavior-trees` |
+| AnimBPs, AnimSequences, montages, skeletons, retargeting | `animation-blueprint`, `animsequence`, `animation-editing`, `animation-montage`, `skeleton` |
+| Level Sequences, cameras, cutscene playback and capture | `cinematics` |
+| Materials; Niagara colour and scratch pad | `materials`; `niagara-emitters` |
+| UMG widgets and driving a live UI | `umg-widgets` |
+| Landscape, foliage, PCG, blockout, real-world terrain | `landscape`, `landscape-materials`, `landscape-auto-material`, `foliage`, `pcg`, `map-blockout`, `terrain-data` |
+| SoundCues | `sound-cues` |
+| Assets, UVs, PIE and engine settings | `asset-management`, `uv-mapping`, `engine-settings` |
+| PIE testing, profiling, frame rate | `pie-testing`, `profiling`, `frame-rate` |
+| Editor viewport camera and look | `viewport` |
+| Customizable Objects (Mutable) | `customizable-object` |
 
-`PerformanceService` is VibeUE's net-new capability (the engine has no perf tooling). **STEP 0 is
-always CPU-bound vs GPU-bound** — optimising the GPU does nothing on a CPU-bound frame:
-```python
-import unreal, json
-print(unreal.PerformanceService.frame_timing())            # game/render/gpu ms + bound verdict — RUN FIRST
-unreal.PerformanceService.start_trace("cap", "")           # Unreal Insights trace
-# … reproduce the workload (ideally under PIE / standalone) …
-unreal.PerformanceService.stop_trace()
-print(unreal.PerformanceService.analyse("both", ""))       # frame stats + worst frames + log hitches
-```
-Load the `profiling` and `frame-rate` skills for the full drill-down.
+## Launch, readiness, health
 
-**Unfocused editor = ~3 FPS.** Editor background throttling makes unattended PIE runs useless and
-is NOT controlled by `t.IdleWhenNotInForeground` or `Slate.bAllowThrottling`. Disable it for the
-session before automated verification — no window-focus (AppActivate) hacks needed:
-```python
-unreal.PerformanceService.set_background_throttling(False)   # full rate while unfocused/minimized
-# ... run your PIE verification ...
-unreal.PerformanceService.set_background_throttling(True)    # restore when done
-```
-To drive gameplay in PIE without OS focus or input-asset remapping:
-`unreal.InputService.inject_action("/Game/Input/IA_Fire")` (Enhanced Input, queued for the next input
-tick: read the result in a later call), `inject_action_for("/Game/Input/IA_Block", 1.5)` to hold an
-action (`stop_injection` releases early), and `unreal.InputService.inject_key("SpaceBar")` (raw key via
-Slate; `"hold"` with a duration holds it). Holds keep the editor off its background frame rate and end
-with PIE. The action calls take `pie_instance` to pick the PIE world (-1 = the first PIE world with a
-local player). Use them instead of a slate-tick loop around `inject_input_vector_for_action`.
-PIE net mode and client count: `unreal.EngineSettingsService.set_pie_settings("ListenServer", 3, True)`
-(net mode, clients 1-10, run under one process; it is saved to the user's ini), read back with
-`get_pie_settings()`.
+- Rebuild and relaunch with `Plugins/VibeUE/BuildAndLaunchGame.ps1` (`.sh` on Linux/macOS), not a manual
+  build. Pass **`-Map /Game/Maps/YourMap`** when the task targets a non-default level; without it the
+  editor opens the project default map. `-SkipBuild` relaunches only, `-StrictRebuild` recompiles the
+  plugin under warnings-as-errors, `-Clean` wipes build artifacts (`--skip-build` etc. on the `.sh`). A running
+  editor of this project is asked over MCP to quit; **with unsaved packages the script stops (exit 5) and lists
+  them** - save or discard them, or pass `-Force` (they are lost). Old logs move to `Saved/Logs/Previous`.
+  `-Port <n>` for a second editor, `-Muted` for a silent run, `-WaitForReady` / `-WaitForIdle` to block until the
+  editor is ready / has compiled its shaders and assets.
+- **Compile check without an editor: `-NoLaunch`** (`-BuildOnly`, `--no-launch`), never `Build.bat` / UBT directly. It
+  closes this project's editor only if one runs (exit 5 rule above), builds, prints
+  `BUILD-RESULT: status=<succeeded|failed> exit=<n> ... reused=<bool> ...` plus `BUILD-ERROR: <error>` lines, and exits
+  0 / 1 without launching. Every build holds the lease `Saved/VibeUE/Signals/build.json` (`status` running / succeeded /
+  failed / refused / cancelled, `pid`, `startedUtc`, `result`, `errorsTail`): a second invocation waits for it (exit 7
+  after `-LeaseTimeoutSec`) and reports that build's result when nothing changed since it started. Read the lease, do
+  not ask other agents whether they are building; the editor's health file carries it as `build`.
+- C++ work is not done until a real build succeeded: `unreal.WorkflowService.get_environment()` reports
+  the engine version and source path, the toolchain and `lastBuild.status`. Call it before claiming
+  engine source or a compiler is missing.
+- After launch, parse `Editor-PID=<pid>` and watch for
+  `<Project>/Saved/VibeUE/Signals/editor-<pid>-true.json` (up to 180 s; do not poll MCP). Gate world
+  edits on its `currentMap`, and check `mcpListening`.
+- `Saved/VibeUE/Signals/editor-<pid>-health.json` is rewritten every ~5 s. Missing or `updatedUtc` older
+  than ~15 s: the editor is gone, relaunch. **`slowTask` or `modal` true: the editor is busy and MCP
+  refuses calls ("running a slow task" / "showing a modal dialog"); wait until both are false, then call
+  again - do not retry in a loop or relaunch.** `gameThreadStallSeconds` above ~10 with both false:
+  wedged, relaunch.
+- A second, headless editor (`UnrealEditor-Cmd.exe <project> -ExecCmds="py <script>"`) can write assets
+  beside the GUI editor if it gets its own `-ModelContextProtocolPort` and the two never write the same
+  package. `python Plugins/VibeUE/scripts/run_isolated_editor.py --project <uproject> --script <file>` does it
+  for you: private UserDir, free port, no pip install per run, one JSON result line (`vibeue.report(obj)` in
+  the script), the editor killed at `--timeout` with its log kept.
+- **No MCP tools in this session** (the editor was down when it started, or you want another port):
+  `python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"`
+  (standard library only; also `py <file>`, `call <toolset> <tool> '<json>'`, `tools <pattern>`, `quit`). It
+  waits out slow tasks, stops on a modal, resolves short toolset names and prints UTF-8; do not hand-write
+  an HTTP client.
 
-For gate harnesses, `import vibeue` adds `wait_for` / `wait_for_players` (non-blocking waits: never
-`time.sleep()` on the game thread, it freezes every PIE net driver), `gate_session` (throttling + PIE
-settings, restored on exit), `viewport_state` (camera/FOV/exposure, restored on exit),
-`dirty_snapshot` / `dirty_delta`, `set_prop_pie` and `set_array_prop`. The `vibeue` skill has the details.
+## Critical rules
 
-To spawn a test actor (blocker, dummy, trigger) into a live PIE world — the one thing native/engine
-spawn can't do (they hit the editor world or refuse during PIE):
-`unreal.PIEActorService.spawn_actor("server", "/Script/Engine.StaticMeshActor", unreal.Transform())`
-(role selector `server`/`client`/`client:N`/`instance:N`; transient; `destroy_all()` to clean up;
-handles die with the PIE session). See the `pie-testing` skill.
-To call a UFUNCTION or RPC in PIE from Python with REAL net routing (plain Python calls run every RPC
-locally): `unreal.PIEActorService.call_function("client:1", "BP_Test_C_0", "Server_Foo", '{"Arg": 1}')`;
-its `callspace` field (`local`/`remote`/`local+remote`/`absorbed`) says whether an RPC was sent.
-`unreal.PIEActorService.console_command("server", "r.VSync 0")` runs a console command in one PIE world
-the same way.
+- **Levels:** change level with `vibeue.safe_load_level(path)`. A map loaded as an asset stays resident
+  and the next level load is fatal; `safe_load_level` refuses instead, and discards a dirty never-saved
+  `/Temp/` level (`unreal.LevelEditorUnsavedChangesPolicy.DISCARD`) but never a dirty real map. Never
+  `load_asset` a map to look at it.
+- **PIE:** `async with vibeue.pie_session(1280, 720) as s:` sets up and restores everything;
+  `await vibeue.capture_game(path)` saves a screenshot (UMG included) and returns the path. Drive a live UI
+  with `SlateInspectorToolset.SlateInspectorToolset` (`Click`, `Drag`, `Type`); see `pie-testing`.
+- **Verify with evidence.** A tool call that returned is not proof: re-read the asset, compile, or
+  capture and look at the image. After a visible change, capture (`SceneCaptureToolset.SceneCaptureToolset`)
+  and judge it before claiming success.
+- **Check before create; never remove-and-recreate** to change a value. Find the setter; if there is none,
+  report the gap.
+- **Loop prevention:** never repeat the same call with the same arguments more than twice when the output
+  is unchanged; after two failed attempts at a goal, stop and report.
+- **No blocking:** no modal dialogs, no `input()`, no `time.sleep` (await instead), no infinite loops.
+  Helper modules you import must do nothing at import time.
+- **Full asset paths** (`/Game/Blueprints/BP_Name`); colours are 0.0-1.0.
+- `unreal.EditorLevelLibrary` is deprecated: use `unreal.EditorActorSubsystem`.
+- Restore what you change for a shot (viewport FOV and exposure persist): `with vibeue.viewport_state():`.
 
----
+## The two VibeUE MCP tools
 
-## 8. Build & launch
+- `deep_research`: `search` / `fetch_page` for a UE topic before writing code; `geocode` /
+  `reverse_geocode` for a place's lat/lng.
+- `terrain_data` (needs the free VibeUE API key): real-world heightmaps and water. Chain: geocode ->
+  `preview_elevation` -> `generate_heightmap` (resolution must match the landscape) -> import with
+  `unreal.LandscapeService` -> `get_water_features`. Load `terrain-data` and `landscape`.
 
-When asked to rebuild / relaunch / test, use the project script — not manual `Build.bat`/editor commands:
-- `./Plugins/VibeUE/BuildAndLaunchGame.ps1` (stops the editor, builds, relaunches).
-- `-StrictRebuild` for a full plugin recompile under warnings-as-errors; `-Clean` to wipe artifacts;
-  `-SkipBuild` to relaunch only.
-- **`-Map /Game/Maps/YourMap`** — open a specific map. Without it the editor opens the project
-  DEFAULT map; after a mid-task relaunch that is usually the wrong level, and world-edit scripts
-  that grab "the current world" then modify the wrong map. Always pass `-Map` when your task
-  targets a non-default level, and verify `currentMap` from the readiness signal before editing.
-- On Linux or macOS: `./Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5`.
-  Use `--strict-rebuild`, `--clean`, `--skip-build`, or `--map` for the corresponding operations.
+## Working style
 
-**Readiness gate (required after launch, both platforms):**
-- Parse `Editor-PID=<pid>` from the launch script's output.
-- Check once, then watch `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` using filesystem events.
-- Wait at most 180 seconds; do not poll MCP. Fail if that Editor process exits or the timeout expires.
-- Ignore signal files for other or dead PIDs. The signal only means `RegisterToolsets()` reached its end;
-  Python, World, and level readiness remain separate checks.
-- The file is JSON (`signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`, `currentMap`)
-  and is written atomically, so it is complete as soon as it appears. It is re-published on every map
-  open, so `currentMap` (the loaded map's package name, e.g. `/Game/Maps/TrainingPool`) stays fresh —
-  gate world edits on it. PIDs get recycled: the launch scripts clear a stale same-PID signal on
-  start, but if you launch the Editor yourself, check that `sessionStartUtc` is later than your
-  launch time before trusting it.
-
-**Health heartbeat (is the editor alive?):** `Signals/editor-<pid>-health.json` is rewritten every
-~5s by a background thread and carries `updatedUtc` + `gameThreadStallSeconds`. Epic's MCP endpoint
-runs on the game thread with NO request timeout, so a dead or wedged editor hangs MCP calls for the
-client's full timeout (300s observed). Before waiting on a suspect call — or whenever results come
-back empty/strange — read the health file instead: file missing or `updatedUtc` older than ~15s →
-the process is gone (relaunch); `gameThreadStallSeconds` > ~10 → alive but wedged (modal dialog /
-crash handler — MCP will hang; relaunch); fresh and small → the editor is fine, look elsewhere.
-
----
-
-## 9. Critical rules (evergreen)
-
-- **Log every change for rollback.** Python has no auto-rollback — `print("CREATED:/ADDED:/MODIFIED:/DELETED:", path)`
-  after each op so a mid-script failure can be undone.
-- **Idempotent: check before create.** Use the service `*_exists()` (or `unreal.EditorAssetLibrary.does_asset_exist`)
-  before creating, to avoid duplicates.
-- **Compile after structure changes.** `unreal.BlueprintService.compile_blueprint(path)` after adding
-  variables/functions/components. It returns `success`, `num_errors`, `num_warnings`, `errors` and
-  `warnings`. `unreal.BlueprintEditorLibrary.compile_blueprint(loaded_bp)` also works but returns no
-  errors, and `build_graph`'s compile flag works for graph edits.
-- **Verify success with evidence.** For Blueprint/Widget/Material/AnimGraph/StateTree edits, a successful
-  tool call isn't proof — re-read the asset (`get_nodes_in_graph`, `get_connections`, compile result)
-  and report brief evidence.
-- **Non-destructive.** Never remove-and-recreate to change a value, clear data to make a write succeed,
-  or replace a whole object to change one field. Discover the supported setter; if none exists, report
-  the gap. (StateTree reparenting: `move_state`, never remove+add.)
-- **Loop prevention.** Track *outcomes*. Never repeat the same call with the same args >2× when output
-  is unchanged; after 2 failed attempts at a goal, stop and report — don't try a 3rd variation.
-- **Never** use modal dialogs, `input()`, blocking ops, long `time.sleep()`, or infinite loops.
-- **Full asset paths** (`/Game/Blueprints/BP_Name`). **Colors are 0.0–1.0** (`{"R":1.0,"G":0.5,"B":0.0,"A":1.0}`).
-- **Know what your script dirtied.** Every `execute_python_code` reply carries `dirtied_packages` /
-  `cleaned_packages` (what the SCRIPT left dirty / clean, also on an error) besides `auto_save`,
-  `saved_packages` and `resident_maps`. After a script that raised, check `dirtied_packages` before the next
-  `auto_save=true` call saves a half-finished edit. Mid-script: `unreal.PythonTools.get_dirty_packages()`.
-- **Change level with `vibeue.safe_load_level(path)`**, never a bare `load_level` while `resident_maps` is
-  non-empty: a resident map makes the next level load FATAL the editor. It refuses (raises) instead.
-- **`unreal.EditorLevelLibrary` is deprecated** — use `EditorActorSubsystem` (`get_all_level_actors()`
-  + `isinstance` filtering; `get_all_level_actors_of_class` does not exist).
-
----
-
-## 10. Communication & working style
-
-- **Be concise** — this is an IDE tool. Before each tool call, one sentence on what/why; after, 1–2 on
-  the result. Execute multi-step tasks straight through — don't pause for "continue".
-- **Discover before you call.** Method signatures come from `discover_python_class`, not memory or skill
-  prose. Skills say *which* class and *why*; discovery gives the exact call shape.
-- **Commit at milestones** if the project is a git repo, so a bad experiment reverts cleanly.
-- **Living gotchas:** when you solve a real problem, append a one-line gotcha+fix to this file so the
-  next session doesn't relearn it.
+- Be concise. Before each tool call, one sentence on what and why; after, one or two on the result.
+  Execute multi-step tasks straight through.
+- Commit at milestones in a git project, so a bad experiment reverts cleanly.
+- When you solve a real problem, add a one-line gotcha and fix outside this generated block, so the next
+  session does not relearn it.

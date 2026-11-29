@@ -2,6 +2,7 @@
 
 #include "Module.h"
 #include "Modules/ModuleManager.h"
+#include "IImageWrapperModule.h"
 #include "EditorSubsystem.h"
 #include "Editor.h"
 #include "Core/ToolRegistry.h"
@@ -10,7 +11,6 @@
 #include "HAL/PlatformFileManager.h"
 #include "HAL/FileManager.h"
 #include "Tools/PythonTools.h"
-#include "IPythonScriptPlugin.h"
 #include "ToolsetRegistry/UToolsetRegistry.h"
 #include "ToolsetRegistry/ToolsetDefinition.h"
 #include "Core/VibeUEMCPToolBridge.h"
@@ -27,6 +27,7 @@
 #include "PythonAPI/UPIEActorService.h"
 #include "PythonAPI/UInputService.h"
 #include "PythonAPI/UPerformanceService.h"
+#include "PythonAPI/UTransactionService.h"
 #include "Misc/CoreDelegates.h"
 #include "CoreGlobals.h"
 #if WITH_VIBEUE_EQS
@@ -306,24 +307,6 @@ static FAutoConsoleCommandWithArgsAndOutputDevice GenerateAgentConfigCommand(
 	FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateStatic(GenerateVibeUEAgentConfig)
 );
 
-// Re-scan Content/Skills and refresh the registered AgentSkill CDOs so skill edits are served
-// without an editor restart (issue #557). init_unreal.py upserts: existing classes get fresh
-// markdown, new packs register; deleted packs linger until the next launch.
-static FAutoConsoleCommand ReloadSkillsCommand(
-	TEXT("VibeUE.ReloadSkills"),
-	TEXT("Re-read Content/Skills markdown into the registered AgentSkills (no editor restart needed)."),
-	FConsoleCommandDelegate::CreateLambda([]()
-	{
-		IPythonScriptPlugin* Python = IPythonScriptPlugin::Get();
-		if (!Python || !Python->IsPythonAvailable())
-		{
-			UE_LOG(LogTemp, Warning, TEXT("VibeUE.ReloadSkills: Python is not available."));
-			return;
-		}
-		const FString ScriptPath = FVibeUEPaths::GetPluginContentDir() / TEXT("Python") / TEXT("init_unreal.py");
-		Python->ExecPythonCommand(*ScriptPath);
-	})
-);
 
 void FModule::StartupModule()
 {
@@ -337,6 +320,8 @@ void FModule::StartupModule()
 		return;
 	}
 
+	// Ortho tile decoding runs on MCP workers. Modules must first load on the game thread.
+	FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
 	bServicesInitialized = true;
 	UWorkflowService::InitializeJournal();
 
@@ -397,6 +382,46 @@ static void GatherVibeUEToolsetClasses(TArray<UClass*>& OutClasses)
 	}
 }
 
+// A tool must hand its result back as its return value. ToolsetRegistry publishes an output reference parameter
+// (FString& OutX, FInfo& OutInfo) as a required INPUT of the MCP tool and returns only the return value, so such a
+// tool cannot be called the natural way and loses its data when it is called (issue #687: 44 tools shipped like
+// that). Name every offender in the log at startup, as an Error, so the next one is caught on the first launch.
+static int32 ReportToolsWithOutputParameters(const TArray<UClass*>& ToolsetClasses)
+{
+	int32 NumOffenders = 0;
+	for (UClass* Class : ToolsetClasses)
+	{
+		for (TFieldIterator<UFunction> FuncIt(Class); FuncIt; ++FuncIt)
+		{
+			const TValueOrError<bool, FString> Callable = UToolsetDefinition::IsFunctionAICallable(*FuncIt);
+			if (!Callable.HasValue() || !Callable.GetValue())
+			{
+				continue;
+			}
+
+			TArray<FString> OutputParams;
+			for (TFieldIterator<FProperty> ParamIt(*FuncIt); ParamIt; ++ParamIt)
+			{
+				// T& is OutParm alone; a const T& input adds ConstParm | ReferenceParm, UPARAM(ref) adds ReferenceParm.
+				if (ParamIt->HasAllPropertyFlags(CPF_Parm | CPF_OutParm)
+					&& !ParamIt->HasAnyPropertyFlags(CPF_ReturnParm | CPF_ConstParm | CPF_ReferenceParm))
+				{
+					OutputParams.Add(ParamIt->GetName());
+				}
+			}
+			if (OutputParams.Num() > 0)
+			{
+				++NumOffenders;
+				UE_LOG(LogTemp, Error,
+					TEXT("VibeUE: tool %s.%s returns through output parameter(s) [%s]. Over MCP they are required inputs and their ")
+					TEXT("values are dropped: return the value instead (see Private/Utils/VibeUEToolError.h)."),
+					*Class->GetName(), *FuncIt->GetName(), *FString::Join(OutputParams, TEXT(", ")));
+			}
+		}
+	}
+	return NumOffenders;
+}
+
 void FModule::RegisterToolsets()
 {
 	// A reused process ID must not inherit a stale signal from an unclean Editor exit. This runs late
@@ -412,7 +437,9 @@ void FModule::RegisterToolsets()
 		{
 			UToolsetRegistry::RegisterToolsetClass(Class);
 		}
-		UE_LOG(LogTemp, Display, TEXT("VibeUE: registered %d service toolset(s) with ToolsetRegistry."), ToolsetClasses.Num());
+		const int32 NumOutputParamTools = ReportToolsWithOutputParameters(ToolsetClasses);
+		UE_LOG(LogTemp, Display, TEXT("VibeUE: registered %d service toolset(s) with ToolsetRegistry (%d tool(s) with output parameters)."),
+			ToolsetClasses.Num(), NumOutputParamTools);
 	}
 	else
 	{
@@ -439,6 +466,9 @@ void FModule::RegisterToolsets()
 	// timeout, so a wedged editor hangs clients for their full timeout. The heartbeat file lets an
 	// agent tell dead / wedged / healthy apart from the filesystem (issue #555).
 	FVibeUEHealthSignal::Start();
+
+	// Record who began each transaction (user input or a script), for vibeue.editor_state() (#701).
+	UTransactionService::StartOriginTracking();
 
 #if WITH_EDITOR
 	// The signal's currentMap field must track map changes, not just the map loaded at startup —
@@ -499,6 +529,7 @@ void FModule::ShutdownModule()
 	UnregisterWillTerminateHook();
 
 	UWorkflowService::ShutdownJournal();
+	UTransactionService::StopOriginTracking();
 	FVibeUEHealthSignal::Stop();
 	FVibeUEReadinessSignal::Remove();
 
@@ -548,6 +579,7 @@ void FModule::OnPreExit()
 	// Wake the tool calls waiting off the game thread while HTTP still runs, and stop the bridge's worker threads
 	VibeUEMCPToolBridge::CancelAllRunning();
 	UWorkflowService::ShutdownJournal();
+	UTransactionService::StopOriginTracking();
 	FVibeUEHealthSignal::Stop();
 	FVibeUEReadinessSignal::Remove();
 
@@ -558,7 +590,6 @@ void FModule::OnPreExit()
 
 	// Release all C++ Python service instances
 	// This is safe because we're just clearing our own pointers
-	UPythonTools::Shutdown();
 	
 	// NOTE: We deliberately do NOT call into Python here.
 	// During OnPreExit, the Python interpreter may already be partially shut down

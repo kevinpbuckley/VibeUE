@@ -92,7 +92,9 @@ $ExcludeDevFiles = @(
     "FAB-DESCRIPTION.md",    # Development file not needed by end users
     "FAB_Tech_Details.md",   # FAB submission details not needed by end users
     "FAB-Checklist.md",      # Internal checklist not needed by end users
-    ".gitignore"             # Git-specific file not needed by end users
+    ".gitignore",            # Git-specific file not needed by end users
+    "flake.nix",             # Optional Nix build environment (development only)
+    "flake.lock"
 )
 
 # Note: test_prompts folder is now included for user reference and examples.
@@ -120,6 +122,18 @@ if ($RobocopyExitCode -le 7) {
     Write-Host "  Files copied successfully" -ForegroundColor Gray
 } else {
     Write-Host "  Robocopy completed with warnings (exit code: $RobocopyExitCode)" -ForegroundColor Yellow
+}
+
+# docs/ is excluded above (development notes), but its api/ folder is the static API reference agents read
+# with no editor attached (#723): ship it.
+$ApiDocs = Join-Path $SourceDir "docs\api"
+if (Test-Path $ApiDocs) {
+    & robocopy $ApiDocs (Join-Path $PackageDir "docs\api") "*.md" /E | Out-Null
+    if ($LASTEXITCODE -gt 7) {
+        Write-Host "ERROR: copying docs\api failed (robocopy exit code: $LASTEXITCODE)" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "  Included docs\api (API reference)" -ForegroundColor Gray
 }
 
 # Verify essential files are present
@@ -163,6 +177,7 @@ if ($MissingItems.Count -gt 0) {
 # Verify excluded items are not present
 $ExcludedItems = @()
 foreach ($dir in $ExcludeDirectories) {
+    if ($dir -eq "docs") { continue }   # docs\api ships on purpose (see above)
     $dirPath = Join-Path $PackageDir $dir
     if (Test-Path $dirPath) {
         $ExcludedItems += "Directory: $dir"

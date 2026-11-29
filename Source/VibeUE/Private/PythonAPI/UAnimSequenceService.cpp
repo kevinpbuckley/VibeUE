@@ -1,6 +1,8 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/UAnimSequenceService.h"
+#include "Utils/VibeUEPIEGuard.h"
+#include "Utils/VibeUEToolError.h"
 #include "PythonAPI/USkeletonService.h"
 
 #include "Animation/AnimSequence.h"
@@ -44,27 +46,8 @@
 
 UObject* UAnimSequenceService::LoadAssetAnyState(const FString& AssetPath)
 {
-	if (AssetPath.IsEmpty())
-	{
-		return nullptr;
-	}
-
-	// "/Game/A/B" -> "/Game/A/B.B" so FSoftObjectPath can resolve it
-	FString ObjectPath = AssetPath;
-	if (!ObjectPath.Contains(TEXT(".")))
-	{
-		ObjectPath += TEXT(".") + FPackageName::GetShortName(ObjectPath);
-	}
-
-	// UEditorAssetLibrary::LoadAsset refuses to work while PIE is active (#671);
-	// resolving through FSoftObjectPath works in any editor state.
-	FSoftObjectPath SoftPath(ObjectPath);
-	UObject* Loaded = SoftPath.ResolveObject();
-	if (!Loaded)
-	{
-		Loaded = SoftPath.TryLoad();
-	}
-	return Loaded;
+	// The shared PIE-safe resolver (#671), used by every asset service since #705.
+	return VibeUE::LoadAssetAnyState(AssetPath);
 }
 
 UAnimSequence* UAnimSequenceService::LoadAnimSequence(const FString& AnimPath)
@@ -153,47 +136,6 @@ FString UAnimSequenceService::AdditiveTypeToString(int32 Type)
 		default:
 			return TEXT("None");
 	}
-}
-
-int32 UAnimSequenceService::StringToAdditiveType(const FString& TypeString)
-{
-	if (TypeString.Equals(TEXT("LocalSpace"), ESearchCase::IgnoreCase))
-	{
-		return static_cast<int32>(EAdditiveAnimationType::AAT_LocalSpaceBase);
-	}
-	else if (TypeString.Equals(TEXT("MeshSpace"), ESearchCase::IgnoreCase))
-	{
-		return static_cast<int32>(EAdditiveAnimationType::AAT_RotationOffsetMeshSpace);
-	}
-	return static_cast<int32>(EAdditiveAnimationType::AAT_None);
-}
-
-FString UAnimSequenceService::RootLockToString(int32 LockType)
-{
-	switch (static_cast<ERootMotionRootLock::Type>(LockType))
-	{
-		case ERootMotionRootLock::RefPose:
-			return TEXT("RefPose");
-		case ERootMotionRootLock::AnimFirstFrame:
-			return TEXT("AnimFirstFrame");
-		case ERootMotionRootLock::Zero:
-			return TEXT("Zero");
-		default:
-			return TEXT("RefPose");
-	}
-}
-
-int32 UAnimSequenceService::StringToRootLock(const FString& LockString)
-{
-	if (LockString.Equals(TEXT("AnimFirstFrame"), ESearchCase::IgnoreCase))
-	{
-		return static_cast<int32>(ERootMotionRootLock::AnimFirstFrame);
-	}
-	else if (LockString.Equals(TEXT("Zero"), ESearchCase::IgnoreCase))
-	{
-		return static_cast<int32>(ERootMotionRootLock::Zero);
-	}
-	return static_cast<int32>(ERootMotionRootLock::RefPose);
 }
 
 FString UAnimSequenceService::InterpModeToString(int32 Mode)
@@ -562,6 +504,8 @@ FString UAnimSequenceService::CreateFromPose(
 	const FString& SavePath,
 	float Duration)
 {
+	// Allowed during PIE on purpose (#671): it creates a new asset through the PIE-safe loader, so no
+	// null-from-LoadAsset can make it overwrite anything; the #705 guard does not apply here.
 	// Validate inputs
 	if (SkeletonPath.IsEmpty())
 	{
@@ -656,6 +600,8 @@ FString UAnimSequenceService::CreateAnimSequence(
 	float FrameRate,
 	const TArray<FBoneTrackData>& BoneTracks)
 {
+	// Allowed during PIE on purpose (#671): it creates a new asset through the PIE-safe loader, so no
+	// null-from-LoadAsset can make it overwrite anything; the #705 guard does not apply here.
 	// Validate inputs
 	if (SkeletonPath.IsEmpty())
 	{
@@ -957,16 +903,6 @@ void UAnimSequenceService::MultiplyQuats(const FQuat& A, const FQuat& B, FQuat& 
 // ANIMATION PROPERTIES
 // ============================================================================
 
-float UAnimSequenceService::GetAnimationLength(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return -1.0f;
-	}
-	return AnimSeq->GetPlayLength();
-}
-
 float UAnimSequenceService::GetAnimationFrameRate(const FString& AnimPath)
 {
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
@@ -989,6 +925,7 @@ int32 UAnimSequenceService::GetAnimationFrameCount(const FString& AnimPath)
 
 bool UAnimSequenceService::SetAnimationFrameRate(const FString& AnimPath, float NewFrameRate)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_animation_frame_rate");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1006,47 +943,6 @@ bool UAnimSequenceService::SetAnimationFrameRate(const FString& AnimPath, float 
 	IAnimationDataController& Controller = AnimSeq->GetController();
 	Controller.SetFrameRate(FFrameRate(FMath::RoundToInt32(NewFrameRate), 1));
 
-	AnimSeq->MarkPackageDirty();
-	return true;
-}
-
-FString UAnimSequenceService::GetAnimationSkeleton(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return FString();
-	}
-
-	USkeleton* Skeleton = AnimSeq->GetSkeleton();
-	if (!Skeleton)
-	{
-		return FString();
-	}
-
-	return Skeleton->GetPathName();
-}
-
-float UAnimSequenceService::GetRateScale(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return -1.0f;
-	}
-	return AnimSeq->RateScale;
-}
-
-bool UAnimSequenceService::SetRateScale(const FString& AnimPath, float RateScale)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->RateScale = RateScale;
 	AnimSeq->MarkPackageDirty();
 	return true;
 }
@@ -1435,6 +1331,7 @@ bool UAnimSequenceService::AddCurve(
 	const FString& CurveName,
 	bool bIsMorphTarget)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.add_curve");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1461,6 +1358,7 @@ bool UAnimSequenceService::RemoveCurve(
 	const FString& AnimPath,
 	const FString& CurveName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.remove_curve");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1485,6 +1383,7 @@ bool UAnimSequenceService::SetCurveKeys(
 	const FString& CurveName,
 	const TArray<FCurveKeyframe>& Keys)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_curve_keys");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1524,6 +1423,7 @@ bool UAnimSequenceService::AddCurveKey(
 	float Time,
 	float Value)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.add_curve_key");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1704,6 +1604,7 @@ int32 UAnimSequenceService::AddNotify(
 	float TriggerTime,
 	const FString& NotifyName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.add_notify");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1795,6 +1696,7 @@ int32 UAnimSequenceService::AddNotifyState(
 	float Duration,
 	const FString& NotifyName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.add_notify_state");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1866,6 +1768,7 @@ int32 UAnimSequenceService::AddNotifyState(
 
 bool UAnimSequenceService::RemoveNotify(const FString& AnimPath, int32 NotifyIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.remove_notify");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1891,6 +1794,7 @@ bool UAnimSequenceService::SetNotifyTriggerTime(
 	int32 NotifyIndex,
 	float NewTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_trigger_time");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1918,6 +1822,7 @@ bool UAnimSequenceService::SetNotifyDuration(
 	int32 NotifyIndex,
 	float NewDuration)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_duration");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1950,6 +1855,7 @@ bool UAnimSequenceService::SetNotifyTrack(
 	int32 NotifyIndex,
 	int32 TrackIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_track");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -1974,6 +1880,7 @@ bool UAnimSequenceService::SetNotifyName(
 	int32 NotifyIndex,
 	const FString& NewName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_name");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2014,6 +1921,7 @@ bool UAnimSequenceService::SetNotifyColor(
 	int32 NotifyIndex,
 	FLinearColor NewColor)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_color");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2038,6 +1946,7 @@ bool UAnimSequenceService::SetNotifyTriggerChance(
 	int32 NotifyIndex,
 	float TriggerChance)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_trigger_chance");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2062,6 +1971,7 @@ bool UAnimSequenceService::SetNotifyTriggerOnServer(
 	int32 NotifyIndex,
 	bool bTriggerOnServer)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_trigger_on_server");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2086,6 +1996,7 @@ bool UAnimSequenceService::SetNotifyTriggerOnFollower(
 	int32 NotifyIndex,
 	bool bTriggerOnFollower)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_trigger_on_follower");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2110,6 +2021,7 @@ bool UAnimSequenceService::SetNotifyTriggerWeightThreshold(
 	int32 NotifyIndex,
 	float WeightThreshold)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_trigger_weight_threshold");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2135,6 +2047,7 @@ bool UAnimSequenceService::SetNotifyLODFilter(
 	const FString& FilterType,
 	int32 FilterLOD)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_notify_lod_filter");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2215,6 +2128,7 @@ int32 UAnimSequenceService::AddNotifyTrack(
 	const FString& AnimPath,
 	const FString& TrackName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.add_notify_track");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2245,6 +2159,7 @@ bool UAnimSequenceService::RenameNotifyTrack(
 	int32 TrackIndex,
 	const FString& NewName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.rename_notify_track");
 	// In UE 5.7, notify tracks don't have editable names - they're just indexed.
 	// This operation is not supported in the current engine version.
 	UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::RenameNotifyTrack: Notify tracks in UE 5.7 are implicitly named by index. Custom names are not supported."));
@@ -2255,6 +2170,7 @@ bool UAnimSequenceService::RemoveNotifyTrack(
 	const FString& AnimPath,
 	int32 TrackIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.remove_notify_track");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2325,6 +2241,7 @@ bool UAnimSequenceService::AddSyncMarker(
 	const FString& MarkerName,
 	float Time)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.add_sync_marker");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2355,6 +2272,7 @@ bool UAnimSequenceService::RemoveSyncMarker(
 	const FString& MarkerName,
 	float Time)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.remove_sync_marker");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2391,6 +2309,7 @@ bool UAnimSequenceService::SetSyncMarkerTime(
 	int32 MarkerIndex,
 	float NewTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_sync_marker_time");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2422,6 +2341,7 @@ bool UAnimSequenceService::SetSyncMarkerTimeByName(
 	float CurrentTime,
 	float NewTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.set_sync_marker_time_by_name");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2460,159 +2380,6 @@ bool UAnimSequenceService::SetSyncMarkerTimeByName(
 }
 
 // ============================================================================
-// ADDITIVE ANIMATION
-// ============================================================================
-
-FString UAnimSequenceService::GetAdditiveAnimType(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return TEXT("");
-	}
-
-	return AdditiveTypeToString(static_cast<int32>(AnimSeq->AdditiveAnimType));
-}
-
-bool UAnimSequenceService::SetAdditiveAnimType(const FString& AnimPath, const FString& Type)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->AdditiveAnimType = static_cast<EAdditiveAnimationType>(StringToAdditiveType(Type));
-	AnimSeq->MarkPackageDirty();
-
-	return true;
-}
-
-FString UAnimSequenceService::GetAdditiveBasePose(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return FString();
-	}
-
-	if (AnimSeq->RefPoseSeq)
-	{
-		return AnimSeq->RefPoseSeq->GetPathName();
-	}
-
-	return FString();
-}
-
-bool UAnimSequenceService::SetAdditiveBasePose(
-	const FString& AnimPath,
-	const FString& BasePoseAnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	UAnimSequence* BasePoseAnim = LoadAnimSequence(BasePoseAnimPath);
-	if (!BasePoseAnim && !BasePoseAnimPath.IsEmpty())
-	{
-		UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetAdditiveBasePose: Could not load base pose: %s"), *BasePoseAnimPath);
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->RefPoseSeq = BasePoseAnim;
-	AnimSeq->RefPoseType = BasePoseAnim ? EAdditiveBasePoseType::ABPT_AnimScaled : EAdditiveBasePoseType::ABPT_RefPose;
-	AnimSeq->MarkPackageDirty();
-
-	return true;
-}
-
-// ============================================================================
-// ROOT MOTION
-// ============================================================================
-
-bool UAnimSequenceService::GetEnableRootMotion(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	return AnimSeq->bEnableRootMotion;
-}
-
-bool UAnimSequenceService::SetEnableRootMotion(const FString& AnimPath, bool bEnable)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->bEnableRootMotion = bEnable;
-	AnimSeq->MarkPackageDirty();
-
-	return true;
-}
-
-FString UAnimSequenceService::GetRootMotionRootLock(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return TEXT("");
-	}
-
-	return RootLockToString(static_cast<int32>(AnimSeq->RootMotionRootLock));
-}
-
-bool UAnimSequenceService::SetRootMotionRootLock(const FString& AnimPath, const FString& LockType)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->RootMotionRootLock = static_cast<ERootMotionRootLock::Type>(StringToRootLock(LockType));
-	AnimSeq->MarkPackageDirty();
-
-	return true;
-}
-
-bool UAnimSequenceService::GetForceRootLock(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	return AnimSeq->bForceRootLock;
-}
-
-bool UAnimSequenceService::SetForceRootLock(const FString& AnimPath, bool bForce)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->bForceRootLock = bForce;
-	AnimSeq->MarkPackageDirty();
-
-	return true;
-}
-
-// ============================================================================
 // COMPRESSION
 // ============================================================================
 
@@ -2643,35 +2410,9 @@ bool UAnimSequenceService::GetCompressionInfo(
 	return true;
 }
 
-bool UAnimSequenceService::SetCompressionScheme(
-	const FString& AnimPath,
-	const FString& CompressionSchemePath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	// Load compression settings
-	UObject* LoadedObject = LoadAssetAnyState(CompressionSchemePath);
-	UAnimBoneCompressionSettings* CompressionSettings = Cast<UAnimBoneCompressionSettings>(LoadedObject);
-
-	if (!CompressionSettings)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetCompressionScheme: Could not load compression settings: %s"), *CompressionSchemePath);
-		return false;
-	}
-
-	AnimSeq->Modify();
-	AnimSeq->BoneCompressionSettings = CompressionSettings;
-	AnimSeq->MarkPackageDirty();
-
-	return true;
-}
-
 bool UAnimSequenceService::CompressAnimation(const FString& AnimPath)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.compress_animation");
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
 	if (!AnimSeq)
 	{
@@ -2779,23 +2520,6 @@ TArray<FString> UAnimSequenceService::GetSourceFiles(const FString& AnimPath)
 // ============================================================================
 // EDITOR NAVIGATION
 // ============================================================================
-
-bool UAnimSequenceService::OpenAnimationEditor(const FString& AnimPath)
-{
-	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
-	if (!AnimSeq)
-	{
-		return false;
-	}
-
-	if (GEditor)
-	{
-		GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->OpenEditorForAsset(AnimSeq);
-		return true;
-	}
-
-	return false;
-}
 
 bool UAnimSequenceService::SetPreviewTime(const FString& AnimPath, float Time)
 {
@@ -3157,6 +2881,7 @@ bool UAnimSequenceService::BakePreviewToKeyframes(
 	const FString& InterpMode,
 	FAnimationEditResult& OutResult)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.bake_preview_to_keyframes");
 	OutResult.bSuccess = false;
 
 	if (!ActivePreviews.Contains(AnimPath))
@@ -3261,6 +2986,7 @@ bool UAnimSequenceService::ApplyBoneRotation(
 	bool bIsDelta,
 	FAnimationEditResult& OutResult)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.apply_bone_rotation");
 	OutResult.bSuccess = false;
 
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
@@ -3362,6 +3088,7 @@ bool UAnimSequenceService::CopyPose(
 	const TArray<FString>& BoneFilter,
 	FAnimationEditResult& OutResult)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.copy_pose");
 	OutResult.bSuccess = false;
 
 	UAnimSequence* SrcAnim = LoadAnimSequence(SrcAnimPath);
@@ -3473,6 +3200,7 @@ bool UAnimSequenceService::MirrorPose(
 	const FString& MirrorAxis,
 	FAnimationEditResult& OutResult)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.mirror_pose");
 	OutResult.bSuccess = false;
 
 	UAnimSequence* AnimSeq = LoadAnimSequence(AnimPath);
@@ -4012,6 +3740,7 @@ FAnimationEditResult UAnimSequenceService::ApplyHandPose(
 	const FString& PoseName,
 	float Alpha)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimSequenceService.apply_hand_pose");
 	FAnimationEditResult OutResult;
 	OutResult.bSuccess = false;
 
@@ -4813,4 +4542,254 @@ TArray<FAnimationPoseCaptureResult> UAnimSequenceService::CaptureAnimationSequen
 	}
 
 	return Results;
+}
+
+// =================================================================================================
+// Reflected forms (Python and MCP) of the functions that hand their result back through a reference.
+// Epic's ToolsetRegistry publishes an output reference parameter as a required INPUT of the MCP tool
+// and returns only the return value, so each of these returns its result instead, and fails the way
+// Epic's own toolsets do: with a script error (a Python exception, an MCP tool error). Issue #687.
+// =================================================================================================
+
+FAnimSequenceInfo UAnimSequenceService::GetAnimSequenceInfo(const FString& AnimPath)
+{
+	FAnimSequenceInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetAnimSequenceInfo(AnimPath, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetAnimSequenceInfo"), FString::Printf(TEXT("no AnimSequence could be loaded from '%s'"), *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FQuat UAnimSequenceService::EulerToQuat(float Roll, float Pitch, float Yaw)
+{
+	FQuat Result = FQuat::Identity;
+	EulerToQuat(Roll, Pitch, Yaw, Result);
+	return Result;
+}
+
+FQuat UAnimSequenceService::MultiplyQuats(const FQuat& A, const FQuat& B)
+{
+	FQuat Result = FQuat::Identity;
+	MultiplyQuats(A, B, Result);
+	return Result;
+}
+
+FTransform UAnimSequenceService::GetBoneTransformAtTime(const FString& AnimPath, const FString& BoneName, float Time, bool bGlobalSpace)
+{
+	FTransform Result = FTransform::Identity;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetBoneTransformAtTime(AnimPath, BoneName, Time, bGlobalSpace, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetBoneTransformAtTime"), FString::Printf(TEXT("bone '%s' could not be read from '%s' (the animation did not load, or its skeleton has no such bone)"), *BoneName, *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FTransform UAnimSequenceService::GetBoneTransformAtFrame(const FString& AnimPath, const FString& BoneName, int32 Frame, bool bGlobalSpace)
+{
+	FTransform Result = FTransform::Identity;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetBoneTransformAtFrame(AnimPath, BoneName, Frame, bGlobalSpace, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetBoneTransformAtFrame"), FString::Printf(TEXT("bone '%s' could not be read from '%s' (the animation did not load, or its skeleton has no such bone)"), *BoneName, *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FTransform UAnimSequenceService::GetRootMotionAtTime(const FString& AnimPath, float Time)
+{
+	FTransform Result = FTransform::Identity;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetRootMotionAtTime(AnimPath, Time, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetRootMotionAtTime"), FString::Printf(TEXT("root motion could not be read from '%s'"), *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FTransform UAnimSequenceService::GetTotalRootMotion(const FString& AnimPath)
+{
+	FTransform Result = FTransform::Identity;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetTotalRootMotion(AnimPath, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetTotalRootMotion"), FString::Printf(TEXT("root motion could not be read from '%s'"), *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FAnimCurveInfo UAnimSequenceService::GetCurveInfo(const FString& AnimPath, const FString& CurveName)
+{
+	FAnimCurveInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetCurveInfo(AnimPath, CurveName, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetCurveInfo"), FString::Printf(TEXT("curve '%s' was not found in '%s'"), *CurveName, *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+float UAnimSequenceService::GetCurveValueAtTime(const FString& AnimPath, const FString& CurveName, float Time)
+{
+	float Result = 0.f;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetCurveValueAtTime(AnimPath, CurveName, Time, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetCurveValueAtTime"), FString::Printf(TEXT("curve '%s' was not found in '%s'"), *CurveName, *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FAnimNotifyInfo UAnimSequenceService::GetNotifyInfo(const FString& AnimPath, int32 NotifyIndex)
+{
+	FAnimNotifyInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetNotifyInfo(AnimPath, NotifyIndex, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetNotifyInfo"), FString::Printf(TEXT("notify %d was not found in '%s'"), NotifyIndex, *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FAnimCompressionInfo UAnimSequenceService::GetCompressionInfo(const FString& AnimPath)
+{
+	FAnimCompressionInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetCompressionInfo(AnimPath, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetCompressionInfo"), FString::Printf(TEXT("no AnimSequence could be loaded from '%s'"), *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::PreviewBoneRotation(const FString& AnimPath, const FString& BoneName, const FRotator& RotationDelta, const FString& Space, int32 PreviewFrame)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!PreviewBoneRotation(AnimPath, BoneName, RotationDelta, Space, PreviewFrame, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("PreviewBoneRotation"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::PreviewPoseDelta(const FString& AnimPath, const TArray<FBoneDelta>& BoneDeltas, const FString& Space, int32 PreviewFrame)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!PreviewPoseDelta(AnimPath, BoneDeltas, Space, PreviewFrame, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("PreviewPoseDelta"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationPreviewState UAnimSequenceService::GetPreviewState(const FString& AnimPath)
+{
+	FAnimationPreviewState Result;
+	GetPreviewState(AnimPath, Result);
+	return Result;
+}
+
+FPoseValidationResult UAnimSequenceService::ValidatePose(const FString& AnimPath, bool bUseLearnedConstraints)
+{
+	FPoseValidationResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!ValidatePose(AnimPath, bUseLearnedConstraints, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("ValidatePose"), FString::Printf(TEXT("the animation '%s' or its skeleton could not be loaded"), *AnimPath), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::BakePreviewToKeyframes(const FString& AnimPath, int32 StartFrame, int32 EndFrame, const FString& InterpMode)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!BakePreviewToKeyframes(AnimPath, StartFrame, EndFrame, InterpMode, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("BakePreviewToKeyframes"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::ApplyBoneRotation(const FString& AnimPath, const FString& BoneName, const FRotator& Rotation, const FString& Space, int32 StartFrame, int32 EndFrame, bool bIsDelta)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!ApplyBoneRotation(AnimPath, BoneName, Rotation, Space, StartFrame, EndFrame, bIsDelta, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("ApplyBoneRotation"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::CopyPose(const FString& SrcAnimPath, int32 SrcFrame, const FString& DstAnimPath, int32 DstFrame, const TArray<FString>& BoneFilter)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!CopyPose(SrcAnimPath, SrcFrame, DstAnimPath, DstFrame, BoneFilter, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("CopyPose"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::MirrorPose(const FString& AnimPath, int32 Frame, const FString& MirrorAxis)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!MirrorPose(AnimPath, Frame, MirrorAxis, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("MirrorPose"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
+}
+
+FRotator UAnimSequenceService::QuatToEuler(const FQuat& Quat)
+{
+	FRotator Result = FRotator::ZeroRotator;
+	QuatToEuler(Quat, Result);
+	return Result;
+}
+
+FAnimationEditResult UAnimSequenceService::RetargetPreview(const FString& AnimPath, const FString& TargetSkeletonPath)
+{
+	FAnimationEditResult Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!RetargetPreview(AnimPath, TargetSkeletonPath, Result))
+	{
+		Result.bSuccess = false;
+	}
+	if (!Result.bSuccess && Result.ErrorMessage.IsEmpty())
+	{
+		Result.ErrorMessage = VibeUE::DescribeToolFailure(TEXT("RetargetPreview"), TEXT("the edit was not applied"), FailureLog);
+	}
+	return Result;
 }

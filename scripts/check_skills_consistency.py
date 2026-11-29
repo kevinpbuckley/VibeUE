@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Consistency check between the functional-area dispatcher table in
-Content/Skills/vibeue/SKILL.md and the actual skill packs on disk.
+Skills/vibeue/SKILL.md and the actual skill packs on disk.
 
 Fails (exit 1) on:
   * dead routes  — a slug in the table's "Load skill(s)" column with no
-                   Content/Skills/<slug>/SKILL.md behind it
-  * orphan packs — a Content/Skills/<slug>/SKILL.md no dispatcher row routes to
+                   Skills/<slug>/SKILL.md behind it
+  * orphan packs — a Skills/<slug>/SKILL.md no dispatcher row routes to
                    (the dispatcher itself, `vibeue`, is exempt)
   * missing descriptions — a SKILL.md without a non-empty frontmatter
-                   `description:` (init_unreal.py registers the skill from it,
-                   and Epic's AgentSkillToolset.ListSkills HIDES skills whose
-                   description is empty — an empty one is an invisible skill)
+                   `description:` (UE 5.9's native markdown skill discovery
+                   reads it, and Epic's AgentSkillToolset.ListSkills HIDES
+                   skills whose description is empty — an invisible skill)
+  * a stale API reference — docs/api behind Source/ or Content/Python/vibeue.py
+                   (scripts/check_api_docs.py, run from here; #723)
 
 Stdlib only. Run from anywhere:  python3 scripts/check_skills_consistency.py
 """
@@ -18,8 +20,11 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_api_docs  # noqa: E402  (scripts/, the docs/api check of #723)
+
 REPO = Path(__file__).resolve().parent.parent
-SKILLS_DIR = REPO / "Content" / "Skills"
+SKILLS_DIR = REPO / "Skills"
 DISPATCHER = SKILLS_DIR / "vibeue" / "SKILL.md"
 DISPATCHER_SLUG = "vibeue"
 
@@ -80,10 +85,15 @@ def main():
                 f"{slug}/SKILL.md has no frontmatter description — the registered "
                 "skill would be hidden from ListSkills")
 
+    # The static API reference (docs/api) must match the source it documents (#723).
+    api_status = check_api_docs.main()
+
     if errors:
         print("skills-consistency: FAIL")
         for e in errors:
             print(f"  - {e}")
+        return 1
+    if api_status:
         return 1
 
     print(f"skills-consistency: OK — {len(routed)} routed slugs match "

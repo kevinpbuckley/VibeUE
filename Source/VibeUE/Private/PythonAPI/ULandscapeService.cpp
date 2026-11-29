@@ -1,6 +1,7 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/ULandscapeService.h"
+#include "Utils/VibeUEToolError.h"
 #include "Landscape.h"
 #include "LandscapeBlueprintBrushBase.h"
 #include "LandscapeProxy.h"
@@ -15,6 +16,10 @@
 #include "LandscapeEditLayer.h"
 #include "LandscapeEditorModule.h"
 #include "LandscapeSubsystem.h"
+#include "LandscapeEditTypes.h"
+#include "LandscapeNaniteComponent.h"
+#include "Engine/StaticMesh.h"
+#include "HAL/IConsoleManager.h"
 #include "LandscapeFileFormatInterface.h"
 #include "EditorAssetLibrary.h"
 #include "Editor.h"
@@ -45,6 +50,18 @@
 #include "HAL/FileManager.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectGlobals.h"
+// Read-only landscape access (#694)
+#include "Misc/ITransaction.h"
+#include "Templates/UnrealTemplate.h"
+// Render materials (#704)
+#include "MaterialStatsCommon.h"
+#include "MaterialShared.h"
+#include "VertexFactory.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialInstance.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "Misc/App.h"
+#include "RHIStrings.h"
 
 // =================================================================
 // Helper Methods
@@ -132,13 +149,102 @@ static FGuid ResolveEditLayerGuid(ALandscape* Landscape)
 }
 
 /**
+ * Read access to landscape heights and weights that neither dirties a package nor records an undo entry (#694).
+ *
+ * FLandscapeEditDataInterface is the engine's read-and-write cache. The first time it touches a heightmap or
+ * weightmap texture it builds an FLandscapeTextureDataInfo, whose constructor calls
+ * Texture->Modify(bShouldDirtyPackage) (LandscapeEditInterface.cpp; the engine's own comment there says the better
+ * fix would be not to call Modify for a read). bShouldDirtyPackage defaults to true, so every read marked the map
+ * dirty, and while a transaction is open (execute_python runs each script inside one) Modify also saved the texture
+ * into it: an undo entry holding the heightmap textures' Source. Every reader of this service goes through this
+ * struct instead of a bare FLandscapeEditDataInterface / TAlphamapAccessor:
+ *  - SetShouldDirtyPackage(false) (what FLandscapeDoNotDirtyScope does) makes that Modify leave the package alone;
+ *  - GUndo is hidden for the struct's lifetime, so Modify finds no transaction to record into;
+ *  - nothing is uploaded to the GPU on destruction (a read queues no update region anyway).
+ * The read calls themselves are the engine's, unchanged, so the values are the same to the bit. Writers must not
+ * use it: they need both the dirty flag and the undo record.
+ */
+struct FLandscapeReadOnlyAccess
+{
+	explicit FLandscapeReadOnlyAccess(ULandscapeInfo* InLandscapeInfo)
+		: UndoGuard(GUndo, nullptr)
+		, Edit(InLandscapeInfo, /*bInUploadTextureChangesToGPU=*/ false)
+	{
+		Edit.SetShouldDirtyPackage(false);
+	}
+
+	/** Reads the given edit layer's own heights instead of the merged view. */
+	FLandscapeReadOnlyAccess(ULandscapeInfo* InLandscapeInfo, const FGuid& InEditLayerGuid)
+		: UndoGuard(GUndo, nullptr)
+		, Edit(InLandscapeInfo, InEditLayerGuid, /*bInUploadTextureChangesToGPU=*/ false)
+	{
+		Edit.SetShouldDirtyPackage(false);
+	}
+
+	FLandscapeReadOnlyAccess(const FLandscapeReadOnlyAccess&) = delete;
+	FLandscapeReadOnlyAccess& operator=(const FLandscapeReadOnlyAccess&) = delete;
+
+	// Declared first so it is released last: Edit unlocks its textures (and runs their destructors) with GUndo still hidden.
+	TGuardValue<ITransaction*> UndoGuard;
+	FLandscapeEditDataInterface Edit;
+};
+
+/**
+ * Write a rectangle of uint16 heights into the current editing layer, updating BOTH stored copies of every vertex on a
+ * component border (#717). Every height writer of this service goes through here.
+ *
+ * A vertex on a component border is stored once in each component that shares it. FHeightmapAccessor::SetData ->
+ * FLandscapeEditDataInterface::SetHeightData picks the components to write with CalcComponentIndicesNoOverlap, which
+ * leaves out the component above / left of the rectangle when the rectangle starts on a border, and the component
+ * below / right of it when it ends on one (a rectangle lying on a border gets one side only). That component's copy
+ * keeps the old height and the edit-layer merge keeps it, so the whole border row of the write never shows. The fix:
+ * write one more ring of vertices around the rectangle (clamped to the landscape), with the layer's own current
+ * heights, so the components on both sides of each border vertex are in the write. The ring's heights do not change;
+ * as edge vertices of the write, their normals are left as they were.
+ *
+ * Must run inside the caller's FScopedSetLandscapeEditingLayer: the ring is read from, and everything written to, the
+ * shared editing layer, exactly what FHeightmapAccessor uses.
+ */
+static void SetEditLayerHeights(ULandscapeInfo* LandscapeInfo, int32 X1, int32 Y1, int32 X2, int32 Y2, const uint16* HeightData)
+{
+	int32 MinX = X1, MinY = Y1, MaxX = X2, MaxY = Y2;
+	LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY);
+	const int32 WX1 = FMath::Max(MinX, X1 - 1), WY1 = FMath::Max(MinY, Y1 - 1);
+	const int32 WX2 = FMath::Min(MaxX, X2 + 1), WY2 = FMath::Min(MaxY, Y2 + 1);
+
+	TArray<uint16> Ringed;
+	const uint16* WriteData = HeightData;
+	if (WX1 != X1 || WY1 != Y1 || WX2 != X2 || WY2 != Y2)
+	{
+		const int32 Width = X2 - X1 + 1;
+		const int32 RingedWidth = WX2 - WX1 + 1;
+		Ringed.SetNumZeroed(RingedWidth * (WY2 - WY1 + 1));
+		{
+			// Destroyed before the accessor below locks the same textures for writing.
+			FLandscapeReadOnlyAccess Read(LandscapeInfo);
+			int32 RX1 = WX1, RY1 = WY1, RX2 = WX2, RY2 = WY2;   // GetHeightData narrows these; the buffer keeps the ringed rect
+			Read.Edit.GetHeightData(RX1, RY1, RX2, RY2, Ringed.GetData(), 0);
+		}
+		for (int32 Y = Y1; Y <= Y2; ++Y)
+		{
+			FMemory::Memcpy(&Ringed[(Y - WY1) * RingedWidth + (X1 - WX1)], &HeightData[(Y - Y1) * Width], Width * sizeof(uint16));
+		}
+		WriteData = Ringed.GetData();
+	}
+
+	FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
+	HeightmapAccessor.SetData(WX1, WY1, WX2, WY2, WriteData);
+	HeightmapAccessor.Flush();
+}
+
+/**
  * Write a rectangle of uint16 heights through the edit-layer system (issue #524).
  * FLandscapeEditDataInterface::SetHeightData bypasses edit layers: the heights reach the merged
  * runtime heightmap but the per-layer data keeps its old values, so the next layer-content
  * resolve (triggered by any layer-aware edit such as sculpt_at_location/flatten_at_location)
  * rebuilds the heightmap from layer data and silently reverts the edit in unpredictable,
  * component-sized chunks far from the later edit's brush. Every height writer must use this
- * helper (or an equivalent FScopedSetLandscapeEditingLayer + FHeightmapAccessor block).
+ * helper (or an equivalent FScopedSetLandscapeEditingLayer + SetEditLayerHeights block, never a bare FHeightmapAccessor: #717).
  * Any FLandscapeEditDataInterface used to read the source heights must be destroyed first.
  *
  * The HeightData rect passed here MUST have been read from the SAME edit layer via
@@ -162,9 +268,7 @@ static void WriteHeightsToEditLayer(ALandscape* Landscape, ULandscapeInfo* Lands
 			}
 		});
 
-	FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-	HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, HeightData);
-	HeightmapAccessor.Flush();
+	SetEditLayerHeights(LandscapeInfo, MinX, MinY, MaxX, MaxY, HeightData);
 } // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 /**
@@ -893,17 +997,285 @@ bool ULandscapeService::DeleteLandscape(const FString& LandscapeNameOrLabel, boo
 // Heightmap Operations
 // =================================================================
 
+namespace LandscapeHeightmapFiles
+{
+	static const ILandscapeHeightmapFileFormat* FormatFor(const FString& FilePath)
+	{
+		ILandscapeEditorModule& LandscapeEditorModule = FModuleManager::LoadModuleChecked<ILandscapeEditorModule>(TEXT("LandscapeEditor"));
+		return LandscapeEditorModule.GetHeightmapFormatByExtension(*FString::Printf(TEXT(".%s"), *FPaths::GetExtension(FilePath, false).ToLower()));
+	}
+
+	/**
+	 * Load a heightmap file of exactly Width x Height vertices through Unreal's native Landscape file format
+	 * importer (the stack the Landscape UI's Import uses for PNG / RAW); an extension with no registered format is
+	 * read as raw little-endian uint16.
+	 */
+	static bool Load(const FString& FilePath, int32 Width, int32 Height, TArray<uint16>& OutData, FString& OutError)
+	{
+		if (const ILandscapeHeightmapFileFormat* HeightmapFormat = FormatFor(FilePath))
+		{
+			const FLandscapeImportData<uint16> ImportData = HeightmapFormat->Import(*FilePath, FLandscapeFileResolution(Width, Height));
+			if (ImportData.ResultCode == ELandscapeImportResult::Error)
+			{
+				OutError = FString::Printf(TEXT("Native import failed for '%s': %s"), *FilePath, *ImportData.ErrorMessage.ToString());
+				return false;
+			}
+			if (ImportData.Data.Num() != Width * Height)
+			{
+				OutError = FString::Printf(TEXT("Heightmap size mismatch for '%s': expected %dx%d (%d samples) but the file has %d samples. "
+					"The heightmap file resolution must exactly match."), *FilePath, Width, Height, Width * Height, ImportData.Data.Num());
+				return false;
+			}
+			OutData = ImportData.Data;
+			return true;
+		}
+
+		TArray<uint8> FileData;
+		if (!FFileHelper::LoadFileToArray(FileData, *FilePath))
+		{
+			OutError = FString::Printf(TEXT("Failed to load RAW file '%s'"), *FilePath);
+			return false;
+		}
+		const int32 ExpectedBytes = Width * Height * sizeof(uint16);
+		if (FileData.Num() != ExpectedBytes)
+		{
+			OutError = FString::Printf(TEXT("RAW file size mismatch: expected %d bytes for %dx%d, got %d bytes. "
+				"The heightmap file resolution must exactly match."), ExpectedBytes, Width, Height, FileData.Num());
+			return false;
+		}
+		OutData.SetNumUninitialized(Width * Height);
+		FMemory::Memcpy(OutData.GetData(), FileData.GetData(), ExpectedBytes);
+		return true;
+	}
+
+	/** The size of a heightmap file whose size the file itself settles (a PNG, or a RAW with one possible resolution). */
+	static bool GetResolution(const FString& FilePath, int32& OutWidth, int32& OutHeight, FString& OutError)
+	{
+		const ILandscapeHeightmapFileFormat* HeightmapFormat = FormatFor(FilePath);
+		if (!HeightmapFormat)
+		{
+			OutError = FString::Printf(TEXT("No heightmap file format for '%s': use a 16-bit PNG"), *FilePath);
+			return false;
+		}
+		const FLandscapeFileInfo FileInfo = HeightmapFormat->Validate(*FilePath);
+		if (FileInfo.ResultCode == ELandscapeImportResult::Error)
+		{
+			OutError = FString::Printf(TEXT("Cannot read '%s': %s"), *FilePath, *FileInfo.ErrorMessage.ToString());
+			return false;
+		}
+		if (FileInfo.PossibleResolutions.Num() != 1)
+		{
+			OutError = FString::Printf(TEXT("The size of '%s' is ambiguous (%d possible resolutions, as a RAW file can be): use a 16-bit PNG"),
+				*FilePath, FileInfo.PossibleResolutions.Num());
+			return false;
+		}
+		OutWidth = (int32)FileInfo.PossibleResolutions[0].Width;
+		OutHeight = (int32)FileInfo.PossibleResolutions[0].Height;
+		return true;
+	}
+}
+
+/** Vertices of a landscape edit layer that differ from reference heights (#703). */
+struct FHeightmapCompare
+{
+	FString EditLayer;
+	int32 NumDifferent = 0;
+	FIntRect Bounds = FIntRect(-1, -1, -1, -1);
+	float MaxAbsDeltaCm = 0.0f;
+	TArray<FHeightmapVertexDiff> Vertices;   // the first MaxListed differing vertices, in row order
+	TArray<uint16> Current;                   // the layer's heights over the compared rectangle, row-major
+};
+
+static FString EditLayerNameOf(ALandscape* Landscape, const FGuid& LayerGuid)
+{
+	const ULandscapeEditLayerBase* Layer = Landscape ? Landscape->GetEditLayerConst(LayerGuid) : nullptr;
+	return Layer ? Layer->GetName().ToString() : FString();
+}
+
+/**
+ * Compare the heights of the edit layer import_heightmap writes into (ResolveEditLayerGuid), over the rectangle
+ * X1..X2 x Y1..Y2, with reference heights stored row-major from (RefOriginX, RefOriginY) with RefStride per row.
+ * Read-only (FLandscapeReadOnlyAccess): dirties nothing and records nothing.
+ */
+static void CompareLayerWithHeights(ALandscape* Landscape, ULandscapeInfo* LandscapeInfo,
+	int32 X1, int32 Y1, int32 X2, int32 Y2,
+	int32 RefOriginX, int32 RefOriginY, int32 RefStride, const TArray<uint16>& RefHeights,
+	int32 MaxListed, FHeightmapCompare& Out)
+{
+	const FGuid LayerGuid = ResolveEditLayerGuid(Landscape);
+	Out.EditLayer = EditLayerNameOf(Landscape, LayerGuid);
+
+	const int32 Width = X2 - X1 + 1;
+	const int32 Height = Y2 - Y1 + 1;
+	Out.Current.SetNumZeroed(Width * Height);
+	{
+		FLandscapeReadOnlyAccess Read(LandscapeInfo, LayerGuid);
+		int32 RX1 = X1, RY1 = Y1, RX2 = X2, RY2 = Y2;   // GetHeightData narrows these; the buffer keeps the original rect
+		Read.Edit.GetHeightData(RX1, RY1, RX2, RY2, Out.Current.GetData(), 0);
+	}
+
+	const double BaseZ = Landscape->GetActorLocation().Z;
+	const double ZScale = LANDSCAPE_ZSCALE * Landscape->GetActorScale3D().Z;
+	auto ToWorldZ = [BaseZ, ZScale](uint16 Value) { return static_cast<float>(BaseZ + (static_cast<double>(Value) - 32768.0) * ZScale); };
+
+	for (int32 Y = Y1; Y <= Y2; ++Y)
+	{
+		for (int32 X = X1; X <= X2; ++X)
+		{
+			const uint16 Current = Out.Current[(Y - Y1) * Width + (X - X1)];
+			const uint16 Reference = RefHeights[(Y - RefOriginY) * RefStride + (X - RefOriginX)];
+			if (Current == Reference)
+			{
+				continue;
+			}
+			if (Out.NumDifferent++ == 0)
+			{
+				Out.Bounds = FIntRect(X, Y, X, Y);
+			}
+			else
+			{
+				Out.Bounds.Min.X = FMath::Min(Out.Bounds.Min.X, X);
+				Out.Bounds.Min.Y = FMath::Min(Out.Bounds.Min.Y, Y);
+				Out.Bounds.Max.X = FMath::Max(Out.Bounds.Max.X, X);
+				Out.Bounds.Max.Y = FMath::Max(Out.Bounds.Max.Y, Y);
+			}
+			const float DeltaCm = FMath::Abs(ToWorldZ(Current) - ToWorldZ(Reference));
+			Out.MaxAbsDeltaCm = FMath::Max(Out.MaxAbsDeltaCm, DeltaCm);
+			if (Out.Vertices.Num() < MaxListed)
+			{
+				FHeightmapVertexDiff& Diff = Out.Vertices.AddDefaulted_GetRef();
+				Diff.X = X;
+				Diff.Y = Y;
+				Diff.LandscapeValue = Current;
+				Diff.FileValue = Reference;
+				Diff.LandscapeHeight = ToWorldZ(Current);
+				Diff.FileHeight = ToWorldZ(Reference);
+			}
+		}
+	}
+}
+
+/**
+ * The write half of import_heightmap / import_heightmap_region: the optional baseline guard (#703), then the heights
+ * into the edit layer through FHeightmapAccessor, exactly as the Landscape UI's Import button does
+ * (FEdModeLandscape::ImportHeightData -> FHeightmapAccessor<false>::SetData). Heights stay uint16: no float round trip.
+ * Returns false (Result.ErrorMessage set, nothing written) on a refusal or an error.
+ */
+bool ULandscapeService::WriteImportedHeights(ALandscape* Landscape, ULandscapeInfo* LandscapeInfo,
+	int32 X1, int32 Y1, int32 X2, int32 Y2, TArray<uint16>& Heights,
+	const FString& ExpectedBaseline, bool bKeepHandEdits, FHeightmapImportResult& Result)
+{
+	const FGuid EditLayerGuid = ResolveEditLayerGuid(Landscape);
+	Result.EditLayer = EditLayerNameOf(Landscape, EditLayerGuid);
+
+	if (!ExpectedBaseline.IsEmpty())
+	{
+		int32 MinX, MinY, MaxX, MaxY;
+		LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY);
+		const int32 FullX = MaxX - MinX + 1;
+		const int32 FullY = MaxY - MinY + 1;
+
+		TArray<uint16> Baseline;
+		FString BaselineError;
+		if (!LandscapeHeightmapFiles::Load(ExpectedBaseline, FullX, FullY, Baseline, BaselineError))
+		{
+			Result.ErrorMessage = TEXT("ExpectedBaseline: ") + BaselineError + TEXT(" (the baseline is a full-size heightmap of the landscape). Nothing was written.");
+			return false;
+		}
+
+		FHeightmapCompare Compare;
+		CompareLayerWithHeights(Landscape, LandscapeInfo, X1, Y1, X2, Y2, MinX, MinY, FullX, Baseline, 1000, Compare);
+		Result.NumHandEditedVertices = Compare.NumDifferent;
+		if (Compare.NumDifferent > 0)
+		{
+			Result.HandEditMinX = Compare.Bounds.Min.X;
+			Result.HandEditMinY = Compare.Bounds.Min.Y;
+			Result.HandEditMaxX = Compare.Bounds.Max.X;
+			Result.HandEditMaxY = Compare.Bounds.Max.Y;
+			Result.bHandEditsTruncated = Compare.NumDifferent > Compare.Vertices.Num();
+			Result.HandEditedVertices = Compare.Vertices;
+
+			if (!bKeepHandEdits)
+			{
+				Result.bRefused = true;
+				Result.ErrorMessage = FString::Printf(
+					TEXT("Refused: %d vertices of edit layer '%s' in %d,%d-%d,%d differ from the expected baseline (hand sculpting the file "
+						"does not know about?), bounding box %d,%d-%d,%d, largest difference %.1f cm. Nothing was written. "
+						"See HandEditedVertices; carry them into the file, or pass bKeepHandEdits to keep them."),
+					Compare.NumDifferent, *Result.EditLayer, X1, Y1, X2, Y2,
+					Compare.Bounds.Min.X, Compare.Bounds.Min.Y, Compare.Bounds.Max.X, Compare.Bounds.Max.Y, Compare.MaxAbsDeltaCm);
+				UE_LOG(LogTemp, Warning, TEXT("ULandscapeService import: %s"), *Result.ErrorMessage);
+				return false;
+			}
+
+			// Merge: every vertex that differs from the baseline keeps the landscape's own height.
+			const int32 Width = X2 - X1 + 1;
+			for (int32 Y = Y1; Y <= Y2; ++Y)
+			{
+				for (int32 X = X1; X <= X2; ++X)
+				{
+					const int32 Index = (Y - Y1) * Width + (X - X1);
+					if (Compare.Current[Index] != Baseline[(Y - MinY) * FullX + (X - MinX)])
+					{
+						Heights[Index] = Compare.Current[Index];
+						++Result.NumHandEditsKept;
+					}
+				}
+			}
+		}
+	}
+
+	{
+		FScopedTransaction Transaction(NSLOCTEXT("LandscapeService", "ImportHeightmap", "Import Heightmap"));
+
+		FScopedSetLandscapeEditingLayer EditLayerScope(
+			Landscape,
+			EditLayerGuid,
+			[Landscape]()
+			{
+				if (Landscape)
+				{
+					Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
+				}
+			});
+
+		SetEditLayerHeights(LandscapeInfo, X1, Y1, X2, Y2, Heights.GetData());   // writes both copies of border vertices (#717)
+	}
+
+	// Only update heightmap — do NOT call ForceLayersFullUpdate() which would
+	// also resolve weightmap layers and potentially zero out paint weights.
+	Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
+	UpdateLandscapeAfterHeightEdit(Landscape);
+
+	Result.bSuccess = true;
+	Result.Region = FString::Printf(TEXT("%d,%d-%d,%d"), X1, Y1, X2, Y2);
+	return true;
+}
+
 FHeightmapImportResult ULandscapeService::ImportHeightmap(
 	const FString& LandscapeNameOrLabel,
-	const FString& FilePath)
+	const FString& FilePath,
+	const FString& ExpectedBaseline,
+	bool bKeepHandEdits)
 {
 	FHeightmapImportResult Result;
+
+	if (bKeepHandEdits && ExpectedBaseline.IsEmpty())
+	{
+		Result.ErrorMessage = TEXT("bKeepHandEdits needs ExpectedBaseline: without a baseline there is nothing to tell hand edits apart from");
+		return Result;
+	}
 
 	bool bUnavailable = false;
 	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel, &bUnavailable);
 	if (bUnavailable)
 	{
 		Result.ErrorMessage = FString::Printf(TEXT("Landscape identifier '%s' is ambiguous or in an inactive level"), *LandscapeNameOrLabel);
+		return Result;
+	}
+	if (!Landscape && !ExpectedBaseline.IsEmpty())
+	{
+		Result.ErrorMessage = FString::Printf(TEXT("ExpectedBaseline was given but landscape '%s' does not exist; nothing to compare with"), *LandscapeNameOrLabel);
 		return Result;
 	}
 	if (!Landscape)
@@ -1033,97 +1405,133 @@ FHeightmapImportResult ULandscapeService::ImportHeightmap(
 		return Result;
 	}
 
-	int32 SizeX = MaxX - MinX + 1;
-	int32 SizeY = MaxY - MinY + 1;
-	int32 ExpectedBytes = SizeX * SizeY * sizeof(uint16);
+	const int32 SizeX = MaxX - MinX + 1;
+	const int32 SizeY = MaxY - MinY + 1;
 	Result.Resolution = FString::Printf(TEXT("%dx%d"), SizeX, SizeY);
 
-	// Load file data through Unreal's native Landscape file format importer
-	// (same import stack used by Landscape UI for PNG/RAW format handling).
 	TArray<uint16> ImportedHeightData;
-	const FString Extension = FPaths::GetExtension(FilePath, false).ToLower();
-	ILandscapeEditorModule& LandscapeEditorModule = FModuleManager::LoadModuleChecked<ILandscapeEditorModule>(TEXT("LandscapeEditor"));
-	const ILandscapeHeightmapFileFormat* HeightmapFormat = LandscapeEditorModule.GetHeightmapFormatByExtension(*FString::Printf(TEXT(".%s"), *Extension));
-
-	if (HeightmapFormat)
+	if (!LandscapeHeightmapFiles::Load(FilePath, SizeX, SizeY, ImportedHeightData, Result.ErrorMessage))
 	{
-		const FLandscapeImportData<uint16> ImportData = HeightmapFormat->Import(*FilePath, FLandscapeFileResolution(SizeX, SizeY));
-		if (ImportData.ResultCode == ELandscapeImportResult::Error)
-		{
-			Result.ErrorMessage = FString::Printf(TEXT("Native import failed for '%s': %s"),
-				*FilePath, *ImportData.ErrorMessage.ToString());
-			UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportHeightmap: %s"), *Result.ErrorMessage);
-			return Result;
-		}
-
-		if (ImportData.Data.Num() != SizeX * SizeY)
-		{
-			Result.ErrorMessage = FString::Printf(TEXT("Heightmap size mismatch: landscape is %dx%d (%d samples) but file has %d samples. "
-				"The heightmap file resolution must exactly match the landscape resolution."),
-				SizeX, SizeY, SizeX * SizeY, ImportData.Data.Num());
-			UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportHeightmap: %s"), *Result.ErrorMessage);
-			return Result;
-		}
-
-		ImportedHeightData = ImportData.Data;
-	}
-	else
-	{
-		TArray<uint8> FileData;
-		if (!FFileHelper::LoadFileToArray(FileData, *FilePath))
-		{
-			Result.ErrorMessage = FString::Printf(TEXT("Failed to load RAW file '%s'"), *FilePath);
-			UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportHeightmap: %s"), *Result.ErrorMessage);
-			return Result;
-		}
-
-		if (FileData.Num() != ExpectedBytes)
-		{
-			Result.ErrorMessage = FString::Printf(TEXT("RAW file size mismatch: expected %d bytes for %dx%d landscape, got %d bytes. "
-				"The heightmap file resolution must exactly match the landscape resolution."),
-				ExpectedBytes, SizeX, SizeY, FileData.Num());
-			UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportHeightmap: %s"), *Result.ErrorMessage);
-			return Result;
-		}
-
-		ImportedHeightData.SetNumUninitialized(SizeX * SizeY);
-		FMemory::Memcpy(ImportedHeightData.GetData(), FileData.GetData(), ExpectedBytes);
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportHeightmap: %s"), *Result.ErrorMessage);
+		return Result;
 	}
 
-	// Write the uint16 data directly to the landscape via FHeightmapAccessor,
-	// matching the exact path used by the Landscape editor UI Import button
-	// (FEdModeLandscape::ImportHeightData → FHeightmapAccessor<false>::SetData).
-	// We intentionally do NOT convert uint16→float→uint16 through SetHeightInRegion
-	// because the round-trip introduces floating-point precision errors.
+	if (!WriteImportedHeights(Landscape, LandscapeInfo, MinX, MinY, MaxX, MaxY, ImportedHeightData, ExpectedBaseline, bKeepHandEdits, Result))
 	{
-		FScopedTransaction Transaction(NSLOCTEXT("LandscapeService", "ImportHeightmap", "Import Heightmap"));
-
-		const FGuid EditLayerGuid = ResolveEditLayerGuid(Landscape);
-
-		FScopedSetLandscapeEditingLayer EditLayerScope(
-			Landscape,
-			EditLayerGuid,
-			[Landscape]()
-			{
-				if (Landscape)
-				{
-					Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
-				}
-			});
-
-		FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-		HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, ImportedHeightData.GetData());
-		HeightmapAccessor.Flush();
+		return Result;
 	}
 
-	// Only update heightmap — do NOT call ForceLayersFullUpdate() which would
-	// also resolve weightmap layers and potentially zero out paint weights.
-	Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
-	UpdateLandscapeAfterHeightEdit(Landscape);
+	UE_LOG(LogTemp, Log, TEXT("ULandscapeService::ImportHeightmap: Imported '%s' into '%s' (%dx%d)%s"),
+		*FilePath, *LandscapeNameOrLabel, SizeX, SizeY,
+		Result.NumHandEditsKept > 0 ? *FString::Printf(TEXT(", kept %d hand-edited vertices"), Result.NumHandEditsKept) : TEXT(""));
+	return Result;
+}
+
+FHeightmapImportResult ULandscapeService::ImportHeightmapRegion(
+	const FString& LandscapeNameOrLabel,
+	const FString& FilePath,
+	int32 StartX,
+	int32 StartY,
+	const FString& ExpectedBaseline,
+	bool bKeepHandEdits)
+{
+	FHeightmapImportResult Result;
+
+	if (bKeepHandEdits && ExpectedBaseline.IsEmpty())
+	{
+		Result.ErrorMessage = TEXT("bKeepHandEdits needs ExpectedBaseline: without a baseline there is nothing to tell hand edits apart from");
+		return Result;
+	}
+
+	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel, nullptr, &Result.ErrorMessage);
+	if (!Landscape)
+	{
+		if (Result.ErrorMessage.IsEmpty()) { Result.ErrorMessage = FString::Printf(TEXT("Landscape '%s' not found"), *LandscapeNameOrLabel); }
+		return Result;
+	}
+	ULandscapeInfo* LandscapeInfo = Landscape->GetLandscapeInfo();
+	int32 MinX, MinY, MaxX, MaxY;
+	if (!LandscapeInfo || !LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
+	{
+		Result.ErrorMessage = TEXT("Failed to get landscape extent");
+		return Result;
+	}
+	Result.Resolution = FString::Printf(TEXT("%dx%d"), MaxX - MinX + 1, MaxY - MinY + 1);
+
+	int32 FileWidth = 0, FileHeight = 0;
+	if (!LandscapeHeightmapFiles::GetResolution(FilePath, FileWidth, FileHeight, Result.ErrorMessage))
+	{
+		return Result;
+	}
+
+	const int32 X1 = StartX, Y1 = StartY, X2 = StartX + FileWidth - 1, Y2 = StartY + FileHeight - 1;
+	if (X1 < MinX || Y1 < MinY || X2 > MaxX || Y2 > MaxY)
+	{
+		Result.ErrorMessage = FString::Printf(TEXT("The %dx%d file at vertex (%d,%d) covers %d,%d-%d,%d, outside the landscape's %d,%d-%d,%d"),
+			FileWidth, FileHeight, StartX, StartY, X1, Y1, X2, Y2, MinX, MinY, MaxX, MaxY);
+		return Result;
+	}
+
+	TArray<uint16> RegionHeights;
+	if (!LandscapeHeightmapFiles::Load(FilePath, FileWidth, FileHeight, RegionHeights, Result.ErrorMessage))
+	{
+		return Result;
+	}
+
+	if (!WriteImportedHeights(Landscape, LandscapeInfo, X1, Y1, X2, Y2, RegionHeights, ExpectedBaseline, bKeepHandEdits, Result))
+	{
+		return Result;
+	}
+
+	UE_LOG(LogTemp, Log, TEXT("ULandscapeService::ImportHeightmapRegion: Imported '%s' into '%s' at %s"),
+		*FilePath, *LandscapeNameOrLabel, *Result.Region);
+	return Result;
+}
+
+FHeightmapDiffResult ULandscapeService::DiffHeightmap(
+	const FString& LandscapeNameOrLabel,
+	const FString& FilePath,
+	int32 MaxVertices)
+{
+	FHeightmapDiffResult Result;
+
+	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel, nullptr, &Result.ErrorMessage);
+	if (!Landscape)
+	{
+		if (Result.ErrorMessage.IsEmpty()) { Result.ErrorMessage = FString::Printf(TEXT("Landscape '%s' not found"), *LandscapeNameOrLabel); }
+		return Result;
+	}
+	ULandscapeInfo* LandscapeInfo = Landscape->GetLandscapeInfo();
+	int32 MinX, MinY, MaxX, MaxY;
+	if (!LandscapeInfo || !LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
+	{
+		Result.ErrorMessage = TEXT("Failed to get landscape extent");
+		return Result;
+	}
+	const int32 SizeX = MaxX - MinX + 1;
+	const int32 SizeY = MaxY - MinY + 1;
+	Result.Resolution = FString::Printf(TEXT("%dx%d"), SizeX, SizeY);
+
+	TArray<uint16> FileHeights;
+	if (!LandscapeHeightmapFiles::Load(FilePath, SizeX, SizeY, FileHeights, Result.ErrorMessage))
+	{
+		return Result;
+	}
+
+	FHeightmapCompare Compare;
+	CompareLayerWithHeights(Landscape, LandscapeInfo, MinX, MinY, MaxX, MaxY, MinX, MinY, SizeX, FileHeights, FMath::Max(0, MaxVertices), Compare);
 
 	Result.bSuccess = true;
-	UE_LOG(LogTemp, Log, TEXT("ULandscapeService::ImportHeightmap: Imported %s heightmap to '%s' (%dx%d)"),
-		*Extension.ToUpper(), *LandscapeNameOrLabel, SizeX, SizeY);
+	Result.EditLayer = Compare.EditLayer;
+	Result.NumVerticesCompared = SizeX * SizeY;
+	Result.NumDifferent = Compare.NumDifferent;
+	Result.MinX = Compare.Bounds.Min.X;
+	Result.MinY = Compare.Bounds.Min.Y;
+	Result.MaxX = Compare.Bounds.Max.X;
+	Result.MaxY = Compare.Bounds.Max.Y;
+	Result.MaxAbsDeltaCm = Compare.MaxAbsDeltaCm;
+	Result.Vertices = MoveTemp(Compare.Vertices);
+	Result.bTruncated = Compare.NumDifferent > Result.Vertices.Num();
 	return Result;
 }
 
@@ -1165,8 +1573,25 @@ bool ULandscapeService::ExportHeightmap(
 		FinalOutputPath += TEXT(".png");
 	}
 
-	// Use the native Landscape export path (same core path used by the editor UI)
-	LandscapeInfo->ExportHeightmap(FinalOutputPath);
+	// The same steps as the editor's ULandscapeInfo::ExportHeightmap (GetHeightDataFast over the extent, then the
+	// LandscapeEditor file format for the extension), but read through FLandscapeReadOnlyAccess: the engine function
+	// builds its own FLandscapeEditDataInterface, whose read dirtied the map and added an undo entry (#694).
+	ILandscapeEditorModule& LandscapeEditorModule = FModuleManager::LoadModuleChecked<ILandscapeEditorModule>(TEXT("LandscapeEditor"));
+	const ILandscapeHeightmapFileFormat* HeightmapFormat = LandscapeEditorModule.GetHeightmapFormatByExtension(*FPaths::GetExtension(FinalOutputPath, true));
+	if (!HeightmapFormat)
+	{
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ExportHeightmap: No heightmap file format for the extension of '%s'"), *FinalOutputPath);
+		return false;
+	}
+
+	TArray<uint16> HeightData;
+	HeightData.AddZeroed(SizeX * SizeY);
+	{
+		FLandscapeReadOnlyAccess Read(LandscapeInfo);
+		Read.Edit.GetHeightDataFast(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
+	}
+	IFileManager::Get().Delete(*FinalOutputPath, /*RequireExists=*/ false, /*EvenReadOnly=*/ true, /*Quiet=*/ true);
+	HeightmapFormat->Export(*FinalOutputPath, NAME_None, HeightData, { (uint32)SizeX, (uint32)SizeY }, LandscapeInfo->DrawScale * FVector(1, 1, LANDSCAPE_ZSCALE));
 	if (!FPaths::FileExists(FinalOutputPath))
 	{
 		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ExportHeightmap: Native export did not produce file '%s'"), *FinalOutputPath);
@@ -1612,8 +2037,8 @@ FLandscapeHeightSample ULandscapeService::GetHeightAtLocation(
 		TArray<uint16> HeightData;
 		HeightData.SetNumUninitialized(SizeX * SizeY);
 
-		FLandscapeEditDataInterface LandscapeEdit(LandscapeInfo);
-		LandscapeEdit.GetHeightData(X0, Y0, X1, Y1, HeightData.GetData(), 0);
+		FLandscapeReadOnlyAccess Read(LandscapeInfo);
+		Read.Edit.GetHeightData(X0, Y0, X1, Y1, HeightData.GetData(), 0);
 
 		// Bilinear interpolation
 		float FracX = LocalX - FMath::FloorToFloat(LocalX);
@@ -1687,8 +2112,10 @@ TArray<float> ULandscapeService::GetHeightInRegion(
 	TArray<uint16> HeightData;
 	HeightData.SetNumUninitialized(SizeX * SizeY);
 
-	FLandscapeEditDataInterface LandscapeEdit(LandscapeInfo);
-	LandscapeEdit.GetHeightData(StartX, StartY, EndX, EndY, HeightData.GetData(), 0);
+	{
+		FLandscapeReadOnlyAccess Read(LandscapeInfo);
+		Read.Edit.GetHeightData(StartX, StartY, EndX, EndY, HeightData.GetData(), 0);
+	}
 
 	// Convert uint16 to world-space float heights
 	FVector LandscapeLocation = Landscape->GetActorLocation();
@@ -1787,9 +2214,7 @@ bool ULandscapeService::SetHeightInRegion(
 				}
 			});
 
-		FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-		HeightmapAccessor.SetData(StartX, StartY, EndX, EndY, HeightData.GetData());
-		HeightmapAccessor.Flush();
+		SetEditLayerHeights(LandscapeInfo, StartX, StartY, EndX, EndY, HeightData.GetData());
 	} // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 	// Only update heightmap — do NOT call ForceLayersFullUpdate() which would
@@ -1951,9 +2376,7 @@ bool ULandscapeService::SculptAtLocation(
 				}
 			});
 
-		FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-		HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, HeightData.GetData());
-		HeightmapAccessor.Flush();
+		SetEditLayerHeights(LandscapeInfo, MinX, MinY, MaxX, MaxY, HeightData.GetData());
 	} // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 	// Only update heightmap — do NOT call ForceLayersFullUpdate() which would
@@ -2075,9 +2498,7 @@ bool ULandscapeService::FlattenAtLocation(
 				}
 			});
 
-		FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-		HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, HeightData.GetData());
-		HeightmapAccessor.Flush();
+		SetEditLayerHeights(LandscapeInfo, MinX, MinY, MaxX, MaxY, HeightData.GetData());
 	} // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 	Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
@@ -2215,9 +2636,7 @@ bool ULandscapeService::SmoothAtLocation(
 				}
 			});
 
-		FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-		HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, SmoothedData.GetData());
-		HeightmapAccessor.Flush();
+		SetEditLayerHeights(LandscapeInfo, MinX, MinY, MaxX, MaxY, SmoothedData.GetData());
 	} // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 	Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
@@ -2372,9 +2791,7 @@ bool ULandscapeService::RaiseLowerRegion(
 				}
 			});
 
-		FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-		HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, HeightData.GetData());
-		HeightmapAccessor.Flush();
+		SetEditLayerHeights(LandscapeInfo, MinX, MinY, MaxX, MaxY, HeightData.GetData());
 	} // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 	Landscape->RequestLayersContentUpdate(ELandscapeLayerUpdateMode::Update_Heightmap_All);
@@ -3102,8 +3519,9 @@ TArray<FLandscapeLayerWeightSample> ULandscapeService::GetLayerWeightsAtLocation
 		// Read a single pixel of weight data from the edit layer
 		TArray<uint8> WeightData;
 		WeightData.SetNumZeroed(1);
-		TAlphamapAccessor<true> AlphaAccessor(Info, LayerSettings.LayerInfoObj);
-		AlphaAccessor.GetData(LocalX, LocalY, LocalX, LocalY, WeightData.GetData());
+		int32 X1 = LocalX, Y1 = LocalY, X2 = LocalX, Y2 = LocalY;
+		FLandscapeReadOnlyAccess Read(Info);
+		Read.Edit.GetWeightData(LayerSettings.LayerInfoObj, X1, Y1, X2, Y2, WeightData.GetData(), 0);
 
 		FLandscapeLayerWeightSample Sample;
 		Sample.LayerName = LayerSettings.LayerInfoObj->GetLayerName().ToString();
@@ -3261,7 +3679,19 @@ bool ULandscapeService::SetLandscapeMaterial(
 
 	Landscape->Modify();
 	Landscape->LandscapeMaterial = Material;
-	Landscape->PostEditChange();
+
+	// Name the changed property (as ALandscapeProxy::EditorSetLandscapeMaterial does) so
+	// ALandscape::PostEditChangeProperty rebuilds materials and propagates the change to
+	// World Partition streaming proxies; a bare PostEditChange() does not reach them.
+	if (FProperty* MaterialProperty = FindFProperty<FProperty>(ALandscapeProxy::StaticClass(), GET_MEMBER_NAME_CHECKED(ALandscapeProxy, LandscapeMaterial)))
+	{
+		FPropertyChangedEvent PropertyChangedEvent(MaterialProperty);
+		Landscape->PostEditChangeProperty(PropertyChangedEvent);
+	}
+	else
+	{
+		Landscape->PostEditChange();
+	}
 
 	// Refresh components
 	for (ULandscapeComponent* Component : Landscape->LandscapeComponents)
@@ -3275,6 +3705,277 @@ bool ULandscapeService::SetLandscapeMaterial(
 	UE_LOG(LogTemp, Log, TEXT("ULandscapeService::SetLandscapeMaterial: Set material '%s' on landscape '%s'"),
 		*MaterialPath, *LandscapeNameOrLabel);
 	return true;
+}
+
+// =================================================================
+// Render materials (#704)
+// =================================================================
+
+namespace LandscapeRenderMaterials
+{
+	/** The object that owns the shader map an instance draws with: the first instance up the chain with its own static permutation, else the base material. */
+	static UMaterialInterface* PermutationOwner(UMaterialInterface* Material)
+	{
+		UMaterialInterface* Current = Material;
+		while (UMaterialInstance* Instance = Cast<UMaterialInstance>(Current))
+		{
+			if (Instance->bHasStaticPermutationResource || !Instance->Parent)
+			{
+				return Instance;
+			}
+			Current = Instance->Parent;
+		}
+		return Current;
+	}
+
+	static FString PathOf(const UObject* Object)
+	{
+		return Object ? Object->GetPathName() : FString();
+	}
+
+	/** Fills the statistics of one permutation the way UMaterialEditingLibrary::GetStatistics does, without raising. */
+	static void FillStatistics(UMaterialInterface* Material, FLandscapeRenderPermutationInfo& Out)
+	{
+		if (!FApp::CanEverRender())
+		{
+			Out.Note = TEXT("No statistics: this editor has no renderer (-nullrhi), so materials are not compiled.");
+			return;
+		}
+		FMaterialResource* Resource = Material ? Material->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
+		if (!Resource)
+		{
+			Out.Note = TEXT("No statistics: the material has no resource for this shader platform.");
+			return;
+		}
+		if (!Resource->IsGameThreadShaderMapComplete())
+		{
+			Resource->SubmitCompileJobs_GameThread(EShaderCompileJobPriority::High);
+		}
+		Resource->FinishCompilation();
+
+		Out.CompileErrors = Resource->GetCompileErrors();
+		if (Out.CompileErrors.Num() > 0 || !Resource->GetGameThreadShaderMap())
+		{
+			Out.bFallsBackToDefaultMaterial = true;
+			Out.Note = Out.CompileErrors.Num() > 0
+				? FString::Printf(TEXT("Fails to compile (%d errors): components using it draw the engine default material."), Out.CompileErrors.Num())
+				: TEXT("No shader map after compiling: components using it draw the engine default material.");
+			return;
+		}
+
+		TArray<FMaterialStatsUtils::FShaderInstructionsInfo> InstructionInfos;
+		FMaterialStatsUtils::GetRepresentativeInstructionCounts(InstructionInfos, Resource);
+		for (const FMaterialStatsUtils::FShaderInstructionsInfo& Info : InstructionInfos)
+		{
+			const int32 ShaderType = (int32)Info.ShaderType;
+			if (ShaderType >= (int32)ERepresentativeShader::FirstFragmentShader && ShaderType <= (int32)ERepresentativeShader::LastFragmentShader)
+			{
+				Out.NumPixelShaderInstructions = FMath::Max(Out.NumPixelShaderInstructions, Info.InstructionCount);
+			}
+			else if (ShaderType >= (int32)ERepresentativeShader::FirstVertexShader && ShaderType <= (int32)ERepresentativeShader::LastVertexShader)
+			{
+				Out.NumVertexShaderInstructions = FMath::Max(Out.NumVertexShaderInstructions, Info.InstructionCount);
+			}
+		}
+		// The material editor's representative shaders are looked up for FLocalVertexFactory, which a landscape
+		// permutation's shader map does not hold (every count above reads 0). Read the base pass shaders of the
+		// landscape vertex factory instead, the worst one of each stage, as the Stats panel reports a worst case.
+		if (const FMaterialShaderMap* ShaderMap = Resource->GetGameThreadShaderMap())
+		{
+			if (const FMeshMaterialShaderMap* LandscapeShaders = ShaderMap->GetMeshShaderMap(FHashedName(TEXT("FLandscapeVertexFactory"))))
+			{
+				TMap<FHashedName, TShaderRef<FShader>> Shaders;
+				LandscapeShaders->GetShaderList(*ShaderMap, Shaders);
+				int32 MaxPixel = 0, MaxVertex = 0;
+				for (const TPair<FHashedName, TShaderRef<FShader>>& Entry : Shaders)
+				{
+					FShaderType* ShaderType = Entry.Value.GetType();
+					const FString TypeName = ShaderType ? FString(ShaderType->GetName()) : FString();
+					const int32 NumInstructions = ShaderType ? (int32)LandscapeShaders->GetMaxNumInstructionsForShader(*ShaderMap, ShaderType) : 0;
+					if (TypeName.StartsWith(TEXT("TBasePassPS")))
+					{
+						MaxPixel = FMath::Max(MaxPixel, NumInstructions);
+					}
+					else if (TypeName.StartsWith(TEXT("TBasePassVS")))
+					{
+						MaxVertex = FMath::Max(MaxVertex, NumInstructions);
+					}
+				}
+				if (MaxPixel > 0 || MaxVertex > 0)
+				{
+					Out.NumPixelShaderInstructions = MaxPixel;
+					Out.NumVertexShaderInstructions = MaxVertex;
+				}
+			}
+		}
+
+		Out.NumSamplers = Resource->GetSamplerUsage();
+		uint32 NumVSTextureSamples = 0, NumPSTextureSamples = 0;
+		Resource->GetEstimatedNumTextureSamples(NumVSTextureSamples, NumPSTextureSamples);
+		Out.NumVertexTextureSamples = (int32)NumVSTextureSamples;
+		Out.NumPixelTextureSamples = (int32)NumPSTextureSamples;
+		Out.NumVirtualTextureSamples = Resource->GetEstimatedNumVirtualTextureLookups();
+		Out.bStatisticsAvailable = true;
+	}
+}
+
+FLandscapeRenderMaterialsResult ULandscapeService::GetRenderMaterials(
+	const FString& LandscapeNameOrLabel,
+	bool bIncludeComponents,
+	bool bIncludeStatistics)
+{
+	using namespace LandscapeRenderMaterials;
+	FLandscapeRenderMaterialsResult Result;
+
+	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel, nullptr, &Result.ErrorMessage);
+	if (!Landscape)
+	{
+		if (Result.ErrorMessage.IsEmpty()) { Result.ErrorMessage = FString::Printf(TEXT("Landscape '%s' not found"), *LandscapeNameOrLabel); }
+		return Result;
+	}
+	ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+	if (!Info)
+	{
+		Result.ErrorMessage = TEXT("No landscape info");
+		return Result;
+	}
+
+	UMaterialInterface* DefaultMaterial = UMaterial::GetDefaultMaterial(MD_Surface);
+	Result.LandscapeMaterial = PathOf(Landscape->LandscapeMaterial.Get());
+	Result.ShaderPlatform = LexToString(GMaxRHIShaderPlatform, false);
+	if (!Landscape->LandscapeMaterial)
+	{
+		Result.Notes.Add(TEXT("The landscape has no LandscapeMaterial: it draws the engine default material (WorldGridMaterial)."));
+	}
+
+	// Every component of the landscape, in every loaded proxy, sorted by section base so the order is stable.
+	TArray<ULandscapeComponent*> Components;
+	Info->XYtoComponentMap.GenerateValueArray(Components);
+	Components.RemoveAll([](const ULandscapeComponent* C) { return C == nullptr; });
+	Components.Sort([](const ULandscapeComponent& A, const ULandscapeComponent& B)
+	{
+		const FIntPoint BA = A.GetSectionBase(), BB = B.GetSectionBase();
+		return BA.Y != BB.Y ? BA.Y < BB.Y : BA.X < BB.X;
+	});
+	Result.NumComponents = Components.Num();
+
+	TMap<UMaterialInterface*, int32> PermutationIndex;
+	int32 NumNoInstances = 0;
+	for (ULandscapeComponent* Component : Components)
+	{
+		FLandscapeRenderComponentInfo ComponentInfo;
+		ComponentInfo.ComponentName = Component->GetName();
+		ComponentInfo.ProxyLabel = Component->GetLandscapeProxy() ? Component->GetLandscapeProxy()->GetActorLabel() : FString();
+		ComponentInfo.SectionBaseX = Component->GetSectionBase().X;
+		ComponentInfo.SectionBaseY = Component->GetSectionBase().Y;
+		ComponentInfo.NumMaterialInstances = Component->MaterialInstances.Num();
+
+		UMaterialInterface* Assigned = Component->GetLandscapeMaterial(0);
+		ComponentInfo.AssignedMaterial = PathOf(Assigned);
+
+		for (const FWeightmapLayerAllocationInfo& Allocation : Component->GetWeightmapLayerAllocations())
+		{
+			if (Allocation.LayerInfo)
+			{
+				ComponentInfo.PaintedLayers.Add(Allocation.LayerInfo->GetLayerName().ToString());
+			}
+		}
+		ComponentInfo.PaintedLayers.Sort();
+
+		// LOD 0 draws MaterialInstances[LODIndexToMaterialIndex[0]], as FLandscapeComponentSceneProxy does.
+		const int32 MaterialIndex = Component->LODIndexToMaterialIndex.Num() > 0 ? Component->LODIndexToMaterialIndex[0] : 0;
+		UMaterialInterface* Drawn = Component->MaterialInstances.IsValidIndex(MaterialIndex) ? Component->MaterialInstances[MaterialIndex].Get() : nullptr;
+
+		if (!Drawn)
+		{
+			// The scene proxy then has no available material and adds the default one.
+			Drawn = DefaultMaterial;
+			ComponentInfo.bFallsBackToDefaultMaterial = true;
+			ComponentInfo.Note = TEXT("No generated material instance: draws the engine default material until the instances are rebuilt.");
+			++NumNoInstances;
+		}
+		else if (UMaterialInstance* Instance = Cast<UMaterialInstance>(Drawn); Instance && !Instance->IsChildOf(Instance->GetMaterial()))
+		{
+			// The scene proxy's own validity check (a MIC whose parent chain is broken, e.g. force-deleted content).
+			ComponentInfo.bFallsBackToDefaultMaterial = true;
+			ComponentInfo.Note = TEXT("The generated instance has a broken parent chain: draws the engine default material.");
+		}
+
+		ComponentInfo.MaterialInstance = PathOf(Component->MaterialInstances.IsValidIndex(MaterialIndex) ? Component->MaterialInstances[MaterialIndex].Get() : nullptr);
+		ComponentInfo.BaseMaterial = PathOf(Drawn->GetMaterial());
+
+		const UMaterial* AssignedBase = Assigned ? Assigned->GetMaterial() : nullptr;
+		if (!ComponentInfo.bFallsBackToDefaultMaterial && AssignedBase && Drawn->GetMaterial() != AssignedBase)
+		{
+			ComponentInfo.bStaleInstances = true;
+			ComponentInfo.Note = FString::Printf(TEXT("Stale: the generated instances end in %s, but the landscape's material is %s; they were not rebuilt after the change."),
+				*PathOf(Drawn->GetMaterial()), *PathOf(AssignedBase));
+		}
+
+		UMaterialInterface* Owner = ComponentInfo.bFallsBackToDefaultMaterial ? DefaultMaterial : PermutationOwner(Drawn);
+		ComponentInfo.Permutation = PathOf(Owner);
+
+		int32* Existing = PermutationIndex.Find(Owner);
+		if (!Existing)
+		{
+			FLandscapeRenderPermutationInfo& Permutation = Result.Permutations.AddDefaulted_GetRef();
+			Permutation.Permutation = PathOf(Owner);
+			Permutation.BaseMaterial = PathOf(Owner->GetMaterial());
+			Permutation.PaintedLayers = ComponentInfo.PaintedLayers;
+			Existing = &PermutationIndex.Add(Owner, Result.Permutations.Num() - 1);
+		}
+		Result.Permutations[*Existing].ComponentCount++;
+
+		Result.NumComponentsStale += ComponentInfo.bStaleInstances ? 1 : 0;
+		Result.NumComponentsFallingBack += ComponentInfo.bFallsBackToDefaultMaterial ? 1 : 0;
+		if (bIncludeComponents)
+		{
+			Result.Components.Add(MoveTemp(ComponentInfo));
+		}
+	}
+
+	// Statistics and compile errors, once per distinct permutation.
+	for (TPair<UMaterialInterface*, int32>& Pair : PermutationIndex)
+	{
+		FLandscapeRenderPermutationInfo& Permutation = Result.Permutations[Pair.Value];
+		if (Pair.Key == DefaultMaterial)
+		{
+			Permutation.bFallsBackToDefaultMaterial = true;
+			Permutation.Note = TEXT("The engine default material.");
+			continue;
+		}
+		if (bIncludeStatistics)
+		{
+			FillStatistics(Pair.Key, Permutation);
+		}
+		if (Permutation.bFallsBackToDefaultMaterial)
+		{
+			Result.NumComponentsFallingBack += Permutation.ComponentCount;
+			Result.Notes.Add(FString::Printf(TEXT("%d component(s) draw the default material: %s %s"),
+				Permutation.ComponentCount, *Permutation.Permutation, *Permutation.Note));
+			for (FLandscapeRenderComponentInfo& ComponentInfo : Result.Components)
+			{
+				if (ComponentInfo.Permutation == Permutation.Permutation)
+				{
+					ComponentInfo.bFallsBackToDefaultMaterial = true;
+					ComponentInfo.Note = Permutation.Note;
+				}
+			}
+		}
+	}
+
+	if (NumNoInstances > 0)
+	{
+		Result.Notes.Add(FString::Printf(TEXT("%d component(s) have no generated material instance and draw the default material."), NumNoInstances));
+	}
+	if (Result.NumComponentsStale > 0)
+	{
+		Result.Notes.Add(FString::Printf(TEXT("%d component(s) still draw instances of another material than the landscape's: set the material "
+			"through PostEditChangeProperty (ObjectToolset.SetProperties, or Landscape.editor_set_landscape_material) to rebuild them."), Result.NumComponentsStale));
+	}
+
+	Result.bSuccess = true;
+	return Result;
 }
 
 FString ULandscapeService::GetLandscapeProperty(
@@ -3336,60 +4037,9 @@ FString ULandscapeService::GetLandscapeProperty(
 	return Value;
 }
 
-bool ULandscapeService::SetLandscapeProperty(
-	const FString& LandscapeNameOrLabel,
-	const FString& PropertyName,
-	const FString& Value)
-{
-	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel);
-	if (!Landscape)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::SetLandscapeProperty: Landscape identifier '%s' could not be resolved"), *LandscapeNameOrLabel);
-		return false;
-	}
-
-	FProperty* Property = Landscape->GetClass()->FindPropertyByName(FName(*PropertyName));
-	if (!Property)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::SetLandscapeProperty: Property '%s' not found"), *PropertyName);
-		return false;
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("LandscapeService", "SetProperty", "Set Landscape Property"));
-	Landscape->Modify();
-
-	const TCHAR* ValuePtr = *Value;
-	if (!Property->ImportText_Direct(ValuePtr, Property->ContainerPtrToValuePtr<void>(Landscape), Landscape, PPF_None))
-	{
-		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::SetLandscapeProperty: Failed to parse value '%s' for property '%s'"), *Value, *PropertyName);
-		return false;
-	}
-	Landscape->PostEditChange();
-
-	return true;
-}
-
 // =================================================================
-// Visibility & Collision
+// Collision
 // =================================================================
-
-bool ULandscapeService::SetLandscapeVisibility(
-	const FString& LandscapeNameOrLabel,
-	bool bVisible)
-{
-	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel);
-	if (!Landscape)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::SetLandscapeVisibility: Landscape identifier '%s' could not be resolved"), *LandscapeNameOrLabel);
-		return false;
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("LandscapeService", "SetVisibility", "Set Landscape Visibility"));
-	Landscape->Modify();
-	Landscape->SetIsTemporarilyHiddenInEditor(!bVisible);
-
-	return true;
-}
 
 bool ULandscapeService::SetLandscapeCollision(
 	const FString& LandscapeNameOrLabel,
@@ -3674,8 +4324,10 @@ TArray<float> ULandscapeService::GetWeightsInRegion(
 	FGuid LayerGuid = ResolveEditLayerGuid(Landscape);
 	FScopedSetLandscapeEditingLayer EditLayerScope(Landscape, LayerGuid);
 
-	TAlphamapAccessor<true> AlphaAccessor(Info, TargetLayer);
-	AlphaAccessor.GetData(StartX, StartY, EndX, EndY, WeightData.GetData());
+	{
+		FLandscapeReadOnlyAccess Read(Info);
+		Read.Edit.GetWeightData(TargetLayer, StartX, StartY, EndX, EndY, WeightData.GetData(), 0);
+	}
 
 	Result.SetNumUninitialized(SizeX * SizeY);
 	for (int32 i = 0; i < WeightData.Num(); i++)
@@ -3794,8 +4446,10 @@ FWeightMapExportResult ULandscapeService::ExportWeightMap(
 	TArray<uint8> WeightData;
 	WeightData.SetNumZeroed(SizeX * SizeY);
 
-	FLandscapeEditDataInterface LandscapeEdit(Info);
-	LandscapeEdit.GetWeightData(TargetLayer, MinX, MinY, MaxX, MaxY, WeightData.GetData(), 0);
+	{
+		FLandscapeReadOnlyAccess Read(Info);
+		Read.Edit.GetWeightData(TargetLayer, MinX, MinY, MaxX, MaxY, WeightData.GetData(), 0);
+	}
 
 	// Write as 8-bit grayscale PNG using IImageWrapper
 	IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
@@ -4154,12 +4808,12 @@ bool ULandscapeService::GetHoleAtLocation(
 	uint8 FinalVal = 0;
 	{
 		FScopedSetLandscapeEditingLayer EditLayerScope(Landscape, ResolveEditLayerGuid(Landscape));
-		TAlphamapAccessor<false> Acc(Info, VisLayer);
-		Acc.GetDataFast(LocalX, LocalY, LocalX, LocalY, &EditVal);
+		FLandscapeReadOnlyAccess Read(Info);
+		Read.Edit.GetWeightDataFast(VisLayer, LocalX, LocalY, LocalX, LocalY, &EditVal, 0);
 	}
 	{
-		TAlphamapAccessor<false> Acc(Info, VisLayer);
-		Acc.GetDataFast(LocalX, LocalY, LocalX, LocalY, &FinalVal);
+		FLandscapeReadOnlyAccess Read(Info);
+		Read.Edit.GetWeightDataFast(VisLayer, LocalX, LocalY, LocalX, LocalY, &FinalVal, 0);
 	}
 
 	return FMath::Max(EditVal, FinalVal) > 128;
@@ -5418,9 +6072,7 @@ namespace LandscapeServiceV3
 					}
 				});
 
-			FHeightmapAccessor<false> HeightmapAccessor(LInfo);
-			HeightmapAccessor.SetData(MinX, MinY, MaxX, MaxY, HeightData.GetData());
-			HeightmapAccessor.Flush();
+			SetEditLayerHeights(LInfo, MinX, MinY, MaxX, MaxY, HeightData.GetData());
 		} // ~FHeightmapAccessor: flushes and releases heightmap texture write lock
 
 		return true;
@@ -5660,8 +6312,8 @@ FTerrainAnalysis ULandscapeService::AnalyzeTerrain(
 	HeightData.SetNumUninitialized(SzX * SzY);
 
 	{
-		FLandscapeEditDataInterface Edit(LInfo);
-		Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
+		FLandscapeReadOnlyAccess Read(LInfo);
+		Read.Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
 	}
 
 	float MinH =  FLT_MAX, MaxH = -FLT_MAX, SumH = 0.0f, SumSlope = 0.0f, MaxSlope = 0.0f;
@@ -5734,8 +6386,8 @@ float ULandscapeService::GetSlopeAtLocation(
 	HeightData.SetNumUninitialized(SzX * SzY);
 
 	{
-		FLandscapeEditDataInterface Edit(LInfo);
-		Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
+		FLandscapeReadOnlyAccess Read(LInfo);
+		Read.Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
 	}
 
 	int32 CX = VX - MinX;
@@ -5773,8 +6425,8 @@ FVector ULandscapeService::GetNormalAtLocation(
 	TArray<uint16> HeightData;
 	HeightData.SetNumUninitialized(SzX * SzY);
 	{
-		FLandscapeEditDataInterface Edit(LInfo);
-		Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
+		FLandscapeReadOnlyAccess Read(LInfo);
+		Read.Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
 	}
 
 	int32 CX = VX - MinX;
@@ -5820,8 +6472,8 @@ TArray<float> ULandscapeService::GetSlopeMap(
 	TArray<uint16> HeightData;
 	HeightData.SetNumUninitialized(SzX * SzY);
 	{
-		FLandscapeEditDataInterface Edit(LInfo);
-		Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
+		FLandscapeReadOnlyAccess Read(LInfo);
+		Read.Edit.GetHeightData(MinX, MinY, MaxX, MaxY, HeightData.GetData(), 0);
 	}
 
 	Results.SetNumUninitialized(SzX * SzY);
@@ -5858,8 +6510,8 @@ TArray<FVector> ULandscapeService::FindFlatAreas(
 	TArray<uint16> HeightData;
 	HeightData.SetNumUninitialized(SzX * SzY);
 	{
-		FLandscapeEditDataInterface Edit(LInfo);
-		Edit.GetHeightData(LandMinX, LandMinY, LandMaxX, LandMaxY, HeightData.GetData(), 0);
+		FLandscapeReadOnlyAccess Read(LInfo);
+		Read.Edit.GetHeightData(LandMinX, LandMinY, LandMaxX, LandMaxY, HeightData.GetData(), 0);
 	}
 
 	// Build a boolean mask of flat vertices
@@ -6536,5 +7188,151 @@ bool ULandscapeService::BlendTerrainFeatures(
 	WriteHeightsToEditLayer(Landscape, LInfo, MinX, MinY, MaxX, MaxY, Smoothed.GetData());
 
 	UpdateLandscapeAfterHeightEdit(Landscape);
+	return true;
+}
+
+// =================================================================================================
+// Reflected forms (Python and MCP) of the functions that hand their result back through a reference.
+// Epic's ToolsetRegistry publishes an output reference parameter as a required INPUT of the MCP tool
+// and returns only the return value, so each of these returns its result instead, and fails the way
+// Epic's own toolsets do: with a script error (a Python exception, an MCP tool error). Issue #687.
+// =================================================================================================
+
+FLandscapeInfo_Custom ULandscapeService::GetLandscapeInfo(const FString& LandscapeNameOrLabel)
+{
+	FLandscapeInfo_Custom Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetLandscapeInfo(LandscapeNameOrLabel, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetLandscapeInfo"), FString::Printf(TEXT("no landscape named or labelled '%s' was found in the editor level"), *LandscapeNameOrLabel), FailureLog);
+	}
+	return Result;
+}
+
+// =================================================================
+// Nanite
+// =================================================================
+
+FLandscapeNaniteResult ULandscapeService::SetNaniteLandscape(
+	const FString& LandscapeNameOrLabel,
+	bool bEnable,
+	bool bForceRebuild,
+	bool bSkirt,
+	int32 NaniteLODIndex)
+{
+	FLandscapeNaniteResult Result;
+	const auto Fail = [&Result](const FString& Reason) { Result.ErrorMessage = Reason; return Result; };
+
+	if (!IsInGameThread() || !GEditor || GEditor->PlayWorld)
+	{
+		return Fail(TEXT("Requires the Editor game thread with PIE stopped."));
+	}
+	FString UnavailableReason;
+	ALandscape* Landscape = FindLandscapeByIdentifier(LandscapeNameOrLabel, nullptr, &UnavailableReason);
+	if (!Landscape)
+	{
+		return Fail(UnavailableReason.IsEmpty() ? FString::Printf(TEXT("Landscape '%s' not found."), *LandscapeNameOrLabel) : UnavailableReason);
+	}
+	ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
+	UWorld* World = Landscape->GetWorld();
+	ULandscapeSubsystem* Subsystem = World ? World->GetSubsystem<ULandscapeSubsystem>() : nullptr;
+	if (!Info || !Subsystem || !Info->AreAllComponentsRegistered())
+	{
+		return Fail(TEXT("The landscape is not fully registered in the editor world."));
+	}
+
+	// A property edit re-registers the actor, and the live rebuild it would start asserts because the proxy is not registered
+	// with the landscape subsystem at that moment. Build explicitly afterwards instead.
+	IConsoleVariable* LiveRebuild = IConsoleManager::Get().FindConsoleVariable(TEXT("landscape.Nanite.LiveRebuildOnModification"));
+	const int32 OldLiveRebuild = LiveRebuild ? LiveRebuild->GetInt() : 0;
+	if (OldLiveRebuild != 0)
+	{
+		LiveRebuild->SetWithCurrentPriority(0);
+	}
+
+	const auto SetProperty = [Landscape](FProperty* Property, TFunctionRef<void()> Apply)
+	{
+		Landscape->PreEditChange(Property);
+		Apply();
+		FPropertyChangedEvent Event(Property, EPropertyChangeType::ValueSet);
+		Landscape->PostEditChangeProperty(Event);
+	};
+	const auto SetBool = [&](const TCHAR* Name, bool bValue)
+	{
+		FBoolProperty* Property = FindFProperty<FBoolProperty>(ALandscapeProxy::StaticClass(), Name);
+		if (Property && Property->GetPropertyValue_InContainer(Landscape) != bValue)
+		{
+			SetProperty(Property, [&]() { Property->SetPropertyValue_InContainer(Landscape, bValue); });
+		}
+	};
+
+	{
+		const FScopedTransaction Transaction(NSLOCTEXT("VibeUE", "SetNaniteLandscape", "Set Nanite Landscape"));
+		Landscape->Modify();
+		if (bEnable)
+		{
+			FIntProperty* LODProperty = FindFProperty<FIntProperty>(ALandscapeProxy::StaticClass(), TEXT("NaniteLODIndex"));
+			if (LODProperty && LODProperty->GetPropertyValue_InContainer(Landscape) != NaniteLODIndex)
+			{
+				SetProperty(LODProperty, [&]() { LODProperty->SetPropertyValue_InContainer(Landscape, NaniteLODIndex); });
+			}
+			SetBool(TEXT("bNaniteSkirtEnabled"), bSkirt);
+		}
+		SetBool(TEXT("bEnableNanite"), bEnable);
+	}
+	if (OldLiveRebuild != 0)
+	{
+		LiveRebuild->SetWithCurrentPriority(OldLiveRebuild);
+	}
+
+	if (bEnable)
+	{
+		const double Start = FPlatformTime::Seconds();
+		TArray<ALandscapeProxy*> ToBuild = { Landscape };
+		const UE::Landscape::EBuildFlags Flags = bForceRebuild
+			? UE::Landscape::EBuildFlags::ForceRebuild | UE::Landscape::EBuildFlags::WriteFinalLog
+			: UE::Landscape::EBuildFlags::WriteFinalLog;
+		Subsystem->BuildNanite(Flags, MakeArrayView(ToBuild));
+		Result.BuildSeconds = FPlatformTime::Seconds() - Start;
+	}
+
+	Result.bNaniteEnabled = Landscape->IsNaniteEnabled();
+	Info->ForEachLandscapeProxy([&Result](ALandscapeProxy* Proxy)
+	{
+		++Result.TotalProxies;
+		if (Proxy->IsNaniteMeshUpToDate())
+		{
+			++Result.UpToDateProxies;
+		}
+		TInlineComponentArray<ULandscapeNaniteComponent*> NaniteComponents(Proxy);
+		for (const ULandscapeNaniteComponent* Component : NaniteComponents)
+		{
+			++Result.NumNaniteComponents;
+			if (const UStaticMesh* Mesh = Component->GetStaticMesh())
+			{
+				Result.NumNaniteTriangles += Mesh->GetNumNaniteTriangles();
+			}
+		}
+		return true;
+	});
+
+	Result.bSuccess = Result.bNaniteEnabled == bEnable
+		&& (bEnable ? Result.UpToDateProxies == Result.TotalProxies && Result.NumNaniteComponents > 0 : Result.NumNaniteComponents == 0);
+	if (!Result.bSuccess)
+	{
+		Result.ErrorMessage = TEXT("The landscape's Nanite state does not match the request; see LogLandscape.");
+	}
+	return Result;
+}
+
+bool ULandscapeService::BuildLandscapeGrassMaps(bool bForceRebuild)
+{
+	if (!IsInGameThread() || !GEditor || GEditor->PlayWorld)
+	{
+		return false;
+	}
+	UE::Landscape::BuildGrassMaps(bForceRebuild
+		? UE::Landscape::EBuildFlags::ForceRebuild | UE::Landscape::EBuildFlags::WriteFinalLog
+		: UE::Landscape::EBuildFlags::WriteFinalLog);
 	return true;
 }

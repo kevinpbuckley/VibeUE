@@ -7,42 +7,6 @@
 #include "UInputService.generated.h"
 
 /**
- * Information about an Input Action.
- * Python access: info = unreal.InputService.get_input_action_info(path)
- * 
- * Properties:
- * - action_name (str): Name of the action (e.g., "IA_Jump")
- * - action_path (str): Full asset path (e.g., "/Game/Input/IA_Jump")
- * - value_type (str): "Boolean", "Axis1D", "Axis2D", or "Axis3D"
- * - consume_input (bool): Whether the action consumes input
- * - trigger_when_paused (bool): Whether triggers when game is paused
- * - description (str): Description text for the action
- */
-USTRUCT(BlueprintType)
-struct FInputActionDetailedInfo
-{
-	GENERATED_BODY()
-
-	UPROPERTY(BlueprintReadWrite, Category = "Input")
-	FString ActionName;
-
-	UPROPERTY(BlueprintReadWrite, Category = "Input")
-	FString ActionPath;
-
-	UPROPERTY(BlueprintReadWrite, Category = "Input")
-	FString ValueType;
-
-	UPROPERTY(BlueprintReadWrite, Category = "Input")
-	bool bConsumeInput = true;
-
-	UPROPERTY(BlueprintReadWrite, Category = "Input")
-	bool bTriggerWhenPaused = false;
-
-	UPROPERTY(BlueprintReadWrite, Category = "Input")
-	FString Description;
-};
-
-/**
  * Information about a Mapping Context.
  * Python access: info = unreal.InputService.get_mapping_context_info(path)
  * 
@@ -207,66 +171,41 @@ struct FInputTypeDiscoveryResult
 };
 
 /**
- * Input service exposed directly to Python (Enhanced Input System).
+ * Input Service - Enhanced Input ASSET authoring, plus action injection into PIE.
  *
- * Python method names (use THESE with discover_python_class method_filter —
- * the snake_case names below are the real Python API):
+ * Nothing in UE 5.9 authors Enhanced Input assets, so that surface stays here: creating Input Actions
+ * and Mapping Contexts, reading a context, key mappings, and the modifiers
+ * and triggers on them -- addressed by INDEX on the mapping, so read with get_mappings /
+ * get_modifiers / get_triggers before adding or removing. The reflection calls (discover_types,
+ * get_available_keys, get_available_modifier_types, get_available_trigger_types) return the only
+ * strings these calls accept; `search_symbols` / `get_symbol` give the live signatures.
  *
- * Reflection:
- * - discover_types: Discover available value types, modifier types, and trigger types
+ * Use the engine for everything else:
+ *  - pressing an action OR a raw key in a running session, for any duration: `InputToolset`
+ *    (ApplyInput takes Entries -- each entry one Action or one Key, with its value -- and
+ *    DurationSeconds; IsInputApplied reads back whether they are applied). This is what replaced
+ *    VibeUE's held-action and raw-key injection.
+ *  - any property on an input asset: `EditorToolset.ObjectToolset` (GetProperties / SetProperties /
+ *    ListProperties). An Input Action's info is GetProperties(instance=<action path>, properties=
+ *    ["ValueType","bConsumeInput","bTriggerWhenPaused","ActionDescription"]) and configuring it is
+ *    SetProperties(instance=<action path>, values=<JSON of the same names>)
+ *  - finding, existence, saving and validating the assets: `EditorToolset.AssetToolset`
+ *    (FindAssets with filter={"assetType": "/Script/EnhancedInput.InputAction", "maxResults": 0} or
+ *    {"assetType": "/Script/EnhancedInput.InputMappingContext", "maxResults": 0} for all of them
+ *    -- maxResults is a field of the filter object, 0 = no limit / Exists / SaveAsset / ValidateAssets)
  *
- * Action Management:
- * - create_action: Create a new Input Action asset
- * - list_input_actions: List all Input Action assets
- * - get_input_action_info: Get properties of an Input Action
- * - configure_action: Configure Input Action properties (consume input, description, ...)
- * - input_action_exists: Check whether an Input Action asset exists
- *
- * Mapping Context Management:
- * - create_mapping_context: Create a new Input Mapping Context
- * - list_mapping_contexts: List all Mapping Contexts
- * - get_mapping_context_info: Get properties of a Mapping Context
- * - get_mappings: Get all key mappings in a context
- * - add_key_mapping: Add a key mapping to a context
- * - remove_mapping: Remove a key mapping from a context
- * - get_available_keys: Get list of available input keys
- * - mapping_context_exists / key_mapping_exists: Existence checks
- *
- * Modifier Management:
- * - add_modifier: Add a modifier to a key mapping
- * - remove_modifier: Remove a modifier from a key mapping
- * - get_modifiers: Get modifiers on a key mapping
- * - get_available_modifier_types: Get available modifier types
- *
- * Trigger Management:
- * - add_trigger: Add a trigger to a key mapping, optionally with its settings
- * - add_action_trigger: Add a trigger to an Input Action itself, optionally with its settings
- * - remove_trigger: Remove a trigger from a key mapping
- * - get_triggers: Get triggers on a key mapping
- * - get_available_trigger_types: Get available trigger types
- *
- * PIE Input Injection (issue #550):
- * - inject_action: Queue an Enhanced Input action value for the next input tick of the running PIE session
- * - inject_action_for: Hold an Enhanced Input action value for a number of seconds, then release it
- * - stop_injection: Release an action that inject_action_for is holding
- * - inject_key: Send a key press to the PIE game viewport via Slate (no OS focus needed)
+ * On the PIE side what is left is inject_action: one Enhanced Input action value QUEUED onto the
+ * next input tick of a PIE world's local player, with no OS focus and no remapping of game assets.
+ * stop_injection is still a tool, but with the hold calls gone it has nothing of its own to release.
  *
  * Python Usage:
  *   import unreal
  *
- *   # Discover available types
- *   types = unreal.InputService.discover_types()
- *
- *   # Create an input action
+ *   types  = unreal.InputService.discover_types()
  *   result = unreal.InputService.create_action("IA_Jump", "/Game/Input", "Axis1D")
- *
- *   # Create a mapping context
  *   result = unreal.InputService.create_mapping_context("IMC_Default", "/Game/Input")
- *
- *   # Add key mapping
  *   unreal.InputService.add_key_mapping("/Game/Input/IMC_Default", "/Game/Input/IA_Jump", "SpaceBar")
- *
- * @note This replaces the JSON-based manage_enhanced_input MCP tool
+ *   unreal.InputService.inject_action("/Game/Input/IA_Fire")
  */
 UCLASS(BlueprintType)
 class VIBEUE_API UInputService : public UToolsetDefinition
@@ -288,7 +227,7 @@ public:
 	static FInputTypeDiscoveryResult DiscoverTypes();
 
 	// =================================================================
-	// Action Management (action_create, action_list, action_get_properties, action_configure)
+	// Action Management (action_create)
 	// =================================================================
 
 	/**
@@ -310,43 +249,6 @@ public:
 		const FString& AssetPath,
 		const FString& ValueType = TEXT("Axis1D"));
 
-	/**
-	 * List all Input Action assets.
-	 * Maps to action="action_list"
-	 *
-	 * @return Array of Input Action paths
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input")
-	static TArray<FString> ListInputActions();
-
-	/**
-	 * Get Input Action properties.
-	 * Maps to action="action_get_properties"
-	 *
-	 * @param ActionPath - Full path to the Input Action
-	 * @param OutInfo - Structure containing action details
-	 * @return True if successful
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input")
-	static bool GetInputActionInfo(const FString& ActionPath, FInputActionDetailedInfo& OutInfo);
-
-	/**
-	 * Configure an Input Action's properties.
-	 * Maps to action="action_configure"
-	 *
-	 * @param ActionPath - Full path to the Input Action
-	 * @param bConsumeInput - Whether the action consumes input
-	 * @param bTriggerWhenPaused - Whether to trigger when game is paused
-	 * @param Description - Description text for the action
-	 * @return True if configuration was successful
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input")
-	static bool ConfigureAction(
-		const FString& ActionPath,
-		bool bConsumeInput = true,
-		bool bTriggerWhenPaused = false,
-		const FString& Description = TEXT(""));
-
 	// =================================================================
 	// Mapping Context Management
 	// =================================================================
@@ -367,22 +269,16 @@ public:
 		int32 Priority = 0);
 
 	/**
-	 * List all Input Mapping Context assets.
-	 * Maps to action="mapping_list_contexts"
-	 *
-	 * @return Array of Mapping Context paths
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input")
-	static TArray<FString> ListMappingContexts();
-
-	/**
 	 * Get Mapping Context information including all mapped actions.
 	 *
 	 * @param ContextPath - Full path to the Mapping Context
-	 * @param OutInfo - Structure containing context and mappings
-	 * @return True if successful
+	 * @return Structure containing context and mappings. Raises a script error (a Python exception, an MCP tool error) when it cannot be read
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input")
+	static FMappingContextDetailedInfo GetMappingContextInfo(const FString& ContextPath);
+
+	/** C++ form of GetMappingContextInfo: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
 	static bool GetMappingContextInfo(const FString& ContextPath, FMappingContextDetailedInfo& OutInfo);
 
 	/**
@@ -577,32 +473,6 @@ public:
 	// =================================================================
 
 	/**
-	 * Check if an Input Action exists at the given path.
-	 *
-	 * @param ActionPath - Full path to the Input Action
-	 * @return True if Input Action exists
-	 *
-	 * Example:
-	 *   if not unreal.InputService.input_action_exists("/Game/Input/IA_Jump"):
-	 *       unreal.InputService.create_action("IA_Jump", "/Game/Input", "Axis1D")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input|Exists")
-	static bool InputActionExists(const FString& ActionPath);
-
-	/**
-	 * Check if a Mapping Context exists at the given path.
-	 *
-	 * @param ContextPath - Full path to the Mapping Context
-	 * @return True if Mapping Context exists
-	 *
-	 * Example:
-	 *   if not unreal.InputService.mapping_context_exists("/Game/Input/IMC_Default"):
-	 *       unreal.InputService.create_mapping_context("IMC_Default", "/Game/Input")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Input|Exists")
-	static bool MappingContextExists(const FString& ContextPath);
-
-	/**
 	 * Check if a key mapping for a specific action exists in a context.
 	 *
 	 * @param ContextPath - Full path to the Mapping Context
@@ -626,8 +496,10 @@ public:
 	 *
 	 * The value is QUEUED: it applies on the next input tick and is released on the tick after, so a
 	 * press fires Started and Completed almost at once. The world does not tick while a Python call runs,
-	 * so read the result in a LATER call, two or more frames on. To hold an action (a guard, a charge,
-	 * a Hold trigger) use inject_action_for. X/Y/Z map onto the action's value type (Boolean uses X != 0).
+	 * so read the result in a LATER call, two or more frames on. To HOLD an action (a guard, a charge,
+	 * a Hold trigger) for a known time use the engine's `InputToolset` ApplyInput with a DurationSeconds;
+	 * for a hold whose release you decide later, use start_injection + stop_injection.
+	 * X/Y/Z map onto the action's value type (Boolean uses X != 0).
 	 *
 	 * @param ActionPath - Input Action asset path (/Game/Input/IA_Fire or full object path)
 	 * @param PieInstance - Which PIE world (its PIE instance number); -1 = the first PIE world with a local
@@ -644,68 +516,53 @@ public:
 	static FString InjectAction(const FString& ActionPath, float X = 1.0f, float Y = 0.0f, float Z = 0.0f, int32 PieInstance = -1);
 
 	/**
-	 * Hold an Enhanced Input action value for Seconds of real time, then release it. Returns at once;
-	 * the injection runs on the following ticks. While any injection or held key is active the editor
-	 * does not drop to its background frame rate, so the hold is not starved when the editor is unfocused.
-	 * A second call for the same action and PIE world (any spelling of the path) restarts the hold.
-	 * Ending PIE drops every hold.
+	 * Start holding an action INDEFINITELY, until stop_injection releases it or PIE ends. No duration.
 	 *
-	 * @param ActionPath - Input Action asset path
-	 * @param Seconds - How long to hold, 0.05 to 60
+	 * This is the one input hold the engine cannot express. `InputToolset.ApplyInput` takes a
+	 * DurationSeconds and returns an async result that completes only once the hold has ended, so the
+	 * hold and the agent's turn are the same span: you cannot hold an input and then do anything else
+	 * while it is held. Use ApplyInput for any hold of known length (it also presses several
+	 * actions/keys together, which this does not) and use this when the release depends on something
+	 * you have to observe first -- hold forward, read where the character got to, then release.
+	 *
+	 * Calling it twice for the same action and PIE world restarts the hold rather than stacking.
+	 * The hold registers in this service's table, so shutdown_injection_hooks and the EndPIE hook
+	 * both drop it; a hold can never outlive its PIE session.
+	 *
+	 * @param ActionPath - Input Action asset path (/Game/Input/IA_MoveForward or full object path)
+	 * @param X,Y,Z - The held value; maps onto the action's value type (Boolean uses X != 0)
 	 * @param PieInstance - Which PIE world, as for inject_action; -1 = the first PIE world with a local player
-	 * @return JSON: {success, action, seconds, pie_instance (the instance used)} or
-	 *         {success:false, error_code, error_message} with inject_action's error codes, plus BAD_DURATION
+	 * @return JSON: {success, action, pie_instance (the instance used)} or
+	 *         {success:false, error_code, error_message}; same error codes as inject_action.
 	 *
 	 * Example:
-	 *   unreal.InputService.inject_action_for("/Game/Input/IA_Block", 1.5)   # hold the guard 1.5 s
+	 *   unreal.InputService.start_injection("/Game/Input/IA_MoveForward")   # walk
+	 *   # ... other tool calls; read the pawn's location ...
+	 *   unreal.InputService.stop_injection("/Game/Input/IA_MoveForward")    # stop walking
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Input|PIE")
-	static FString InjectActionFor(const FString& ActionPath, float Seconds = 1.0f, float X = 1.0f, float Y = 0.0f, float Z = 0.0f, int32 PieInstance = -1);
+	static FString StartInjection(const FString& ActionPath, float X = 1.0f, float Y = 0.0f, float Z = 0.0f, int32 PieInstance = -1);
 
 	/**
-	 * Release an action that inject_action_for is holding, before its time is up. The hold is found by
-	 * the action it names and the PIE world, so /Game/Input/IA_X and /Game/Input/IA_X.IA_X are the same hold.
+	 * Release an action hold filed by start_injection. The hold is found by the action it names and the
+	 * PIE world, so /Game/Input/IA_X and /Game/Input/IA_X.IA_X are the same hold.
+	 *
+	 * A hold started with the engine's `InputToolset` ApplyInput is Epic's own, is not visible here,
+	 * and ends on its own DurationSeconds.
 	 *
 	 * @param ActionPath - Input Action asset path
 	 * @param PieInstance - Which PIE world, as for inject_action; -1 = the first PIE world with a local player
 	 * @return JSON: {success, action, was_active, pie_instance (the instance used)} or
-	 *         {success:false, error_code, error_message}. was_active is false once PIE has ended.
+	 *         {success:false, error_code, error_message}. was_active is false if nothing was held
+	 *         under that action, and once PIE has ended.
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Input|PIE")
 	static FString StopInjection(const FString& ActionPath, int32 PieInstance = -1);
 
-	/**
-	 * Send a key event to the running PIE game viewport through Slate (no OS focus, no SendKeys).
-	 * Slate focus is moved to the game viewport first, so this works with the editor unfocused.
-	 *
-	 * Requires Play In Editor, not Simulate In Editor: a Simulate session has no player game viewport,
-	 * so the synthesized events would be dropped — it is rejected with SIMULATE_NOT_PLAY instead.
-	 *
-	 * handled_down / handled_up report whether a Slate widget CONSUMED the event, not whether the key
-	 * reached the player. A key the game reads by polling (WasInputKeyJustPressed) registers with
-	 * handled_down=false because nothing on the input stack consumes it; confirm delivery from game
-	 * state, not from these flags.
-	 *
-	 * @param KeyName - FKey name, e.g. "SpaceBar", "W", "LeftMouseButton" (see get_available_keys)
-	 * @param EventType - "tap" (down then up in the same frame, default), "down", "up", or "hold"
-	 *        (down now, up after HoldSeconds of real time; the call returns at once). A "hold" of a key that is
-	 *        already held extends it (no second key-down, reply extended: true, released HoldSeconds from now);
-	 *        an "up" or "tap" ends a pending hold. Ending PIE cancels a pending hold without sending its key-up.
-	 * @param HoldSeconds - For "hold": how long, 0.05 to 60
-	 * @return JSON: {success, key, event, handled_down, handled_up, [extended, hold_seconds]} or
-	 *         {success:false, error_code, error_message}
-	 *         error_code: PIE_NOT_RUNNING, SIMULATE_NOT_PLAY, NO_SLATE, UNKNOWN_KEY, BAD_EVENT, BAD_DURATION
-	 *
-	 * Example:
-	 *   unreal.InputService.inject_key("SpaceBar")                          # tap space in PIE
-	 *   unreal.InputService.inject_key("RightMouseButton", "hold", 1.5)     # hold it 1.5 s
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Input|PIE")
-	static FString InjectKey(const FString& KeyName, const FString& EventType = TEXT("tap"), float HoldSeconds = 0.0f);
 
 	/**
-	 * End every hold inject_action_for / inject_key started (injections stopped, pending releases and the
-	 * release grace cancelled; no key-up is sent) and unhook the FEditorDelegates::EndPIE handler and the
+	 * End every action and key hold this service still has filed (injections stopped, pending releases and
+	 * the release grace cancelled; no key-up is sent) and unhook the FEditorDelegates::EndPIE handler and the
 	 * GEditor->ShouldDisableCPUThrottlingDelegates entry the holds registered. Called from the module's
 	 * OnPreExit (while GEditor still exists) and ShutdownModule. Both callbacks, and the hold tickers, are
 	 * code INTO THIS DLL, so they must not outlive an unload (plugin reload / Live Coding) — the same
@@ -716,14 +573,6 @@ public:
 	static void ShutdownInjectionHooks();
 
 private:
-	// Test-only surface (no UFUNCTION): file and release a key hold's bookkeeping without PIE (no key event
-	// is sent), and read the hook state. Reached through the friend struct in InputInjectionTests.cpp.
-	static void TrackKeyHoldForTest(const FName KeyName, float HoldSeconds);
-	static bool ReleaseKeyHoldForTest(const FName KeyName);
-	static void GetInjectionStateForTest(bool& bOutEndPieHooked, bool& bOutThrottleHooked, int32& OutHolds, bool& bOutReleaseGrace);
-
-	friend struct FInputServiceTestAccess;
-
 	/** Helper to load an Input Action */
 	static class UInputAction* LoadInputAction(const FString& ActionPath);
 	

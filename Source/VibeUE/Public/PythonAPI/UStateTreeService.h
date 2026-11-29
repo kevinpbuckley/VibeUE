@@ -6,26 +6,6 @@
 #include "ToolsetRegistry/ToolsetDefinition.h"
 #include "UStateTreeService.generated.h"
 
-/**
- * Info about a root parameter in the StateTree property bag
- */
-USTRUCT(BlueprintType)
-struct FStateTreeParameterInfo
-{
-	GENERATED_BODY()
-
-	/** Parameter name */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString Name;
-
-	/** Type string: "Bool", "Int32", "Int64", "Float", "Double", "Name", "String", "Text", "Enum", "Struct", "Object", "SoftObject", "Class", "SoftClass" */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString Type;
-
-	/** Current default value exported as string */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString DefaultValue;
-};
 
 /**
  * Info about a single task, evaluator, or condition node inside a StateTree
@@ -231,75 +211,7 @@ struct FStateTreeStateInfo
 	TArray<FStateTreeNodeInfo> Considerations;
 };
 
-/**
- * Detailed info about a StateTree asset
- */
-USTRUCT(BlueprintType)
-struct FStateTreeInfo
-{
-	GENERATED_BODY()
 
-	/** Content path to the asset */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString AssetPath;
-
-	/** Asset name */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString AssetName;
-
-	/** Schema class name */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString SchemaClass;
-
-	/** Context actor class name (empty if not set — call set_context_actor_class to assign one) */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString ContextActorClass;
-
-	/** Global evaluators */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	TArray<FStateTreeNodeInfo> Evaluators;
-
-	/** Global tasks */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	TArray<FStateTreeNodeInfo> GlobalTasks;
-
-	/** Root parameters (property bag) */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	TArray<FStateTreeParameterInfo> RootParameters;
-
-	/** All states (flattened hierarchy) */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	TArray<FStateTreeStateInfo> AllStates;
-
-	/** Whether the asset has been successfully compiled */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	bool bIsCompiled = false;
-
-	/** Human-readable compile status */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString LastCompileStatus;
-};
-
-/**
- * Result of a StateTree compilation
- */
-USTRUCT(BlueprintType)
-struct FStateTreeCompileResult
-{
-	GENERATED_BODY()
-
-	/** Whether compilation succeeded */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	bool bSuccess = false;
-
-	/** Error messages */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	TArray<FString> Errors;
-
-	/** Warning messages */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	TArray<FString> Warnings;
-};
 
 /**
  * Info about a single editable task property discovered on either the task node struct or its instance data
@@ -309,7 +221,8 @@ struct FStateTreePropertyInfo
 {
 	GENERATED_BODY()
 
-	/** Property name as it appears in C++ (case-sensitive, use this in set_task_property_value) */
+	/** Property name as it appears in C++ (case-sensitive; pass it to
+	 * SetTransitionConditionPropertyValue, or to StateTreeToolset.set_node_instance_data) */
 	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
 	FString Name;
 
@@ -328,22 +241,23 @@ struct FStateTreePropertyInfo
 	/**
 	 * Binding source when bound, formatted "<SourceKind>:<SourceStatePath/><SourceNodeName>.<SourcePropertyPath>",
 	 * e.g. "RootParameter:Parameters.IdlingTime". Empty when unbound. A trailing " (output)" marks an output binding:
-	 * the data flows the other way, this (Output) property WRITES the named source. See get_bindings for the
-	 * structured form.
+	 * the data flows the other way, this (Output) property WRITES the named source.
 	 */
 	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
 	FString BoundTo;
 };
 
 /**
- * One property binding in a StateTree, as returned by get_bindings.
+ * One property binding in a StateTree. Internal to the binding reader that fills FStateTreePropertyInfo::bIsBound
+ * and BoundTo; it is no longer returned by a tool. UE 5.9 has its own FStateTreeBindingInfo (StateTreeEditorTypes.h)
+ * reachable as unreal.StateTreeEditorData.get_bindings(state), so the VibeUE name is prefixed to avoid the collision.
  * Kinds are strings. Target kinds: Task, Evaluator, GlobalTask, Condition, Consideration, Transition,
  * Parameter, PropertyFunction, Unknown. Source kinds: RootParameter, ContextData, Evaluator, GlobalTask,
  * Task, State (state parameters), Condition, Consideration, TransitionEvent, StateEvent, PropertyFunction,
  * Transition, Unknown.
  */
 USTRUCT(BlueprintType)
-struct FStateTreeBindingInfo
+struct FVibeUEStateTreeBindingInfo
 {
 	GENERATED_BODY()
 
@@ -429,45 +343,66 @@ struct FStateTreeBindingInfo
 	bool bIsOutputBinding = false;
 };
 
-/**
- * Detailed result of setting a task property value
- */
-USTRUCT(BlueprintType)
-struct FStateTreeTaskPropertySetResult
-{
-	GENERATED_BODY()
-
-	/** Whether the property was set successfully */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	bool bSuccess = false;
-
-	/** Error message when the set fails */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString ErrorMessage;
-
-	/** C++ type name of the resolved property */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString PropertyType;
-
-	/** Value before the write, exported as a string */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString PreviousValue;
-
-	/** Value after the write, exported as a string */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	FString NewValue;
-
-	/** Which matching task instance was targeted for the struct type */
-	UPROPERTY(BlueprintReadWrite, Category = "StateTree")
-	int32 ResolvedTaskMatchIndex = INDEX_NONE;
-};
 
 /**
- * VibeUE service for creating, inspecting, and editing StateTree assets.
- * Exposed to Python as unreal.StateTreeService
+ * StateTree Service - the 45 tools the engine's StateTree surface cannot reach. Python:
+ * unreal.StateTreeService. State paths use "/" from the subtree root, e.g. "Root/Walking/Idle".
  *
- * State paths use "/" separator starting from the subtree root name,
- * e.g. "Root", "Root/Walking", "Root/Walking/Idle"
+ * Cut to the delta on the 5-9 branch, 98 tools down to 45. Use the engine for everything else:
+ *  - states, tasks, enter conditions, considerations, evaluators, global tasks, compiling and the
+ *    UI refresh: Epic's `StateTreeToolset`, a Python toolset reached with call_tool under
+ *    snake_case names (add_child_state / add_sub_tree, add_task / add_blueprint_task,
+ *    add_enter_condition, add_consideration, add_evaluator, add_global_task, each one's move_* and
+ *    remove_* partner, compile, request_ui_refresh).
+ *  - node data: `StateTreeToolset.get/set_node_instance_data` -- the per-node details-panel values,
+ *    and the returned keys ARE the property names. get/set_node_template_data and
+ *    get/set_node_execution_runtime_data reach the template and execution structs instead.
+ *  - reading the tree: `get_editor_data`, then get_root_states / get_all_states / get_children.
+ *  - state properties (Name, Description, Tag, Type, SelectionBehavior, TasksCompletion,
+ *    LinkedSubtree, LinkedAsset, bEnabled, Weight): `ObjectToolset.SetProperties` on the
+ *    UStateTreeState -- they are plain EditDefaultsOnly UPROPERTYs. Two carried-over behaviours:
+ *    Weight is no longer clamped for you (ClampMin is only metadata on the JSON import path), and
+ *    setting Type deliberately cascades (it resets Tasks, forces SelectionBehavior, clears links).
+ *  - transitions: `ObjectToolset.SetProperties` appending one element to, or dropping one from,
+ *    the state's Transitions array, which the engine applies incrementally. Pass a new
+ *    transition's target state in the SAME write or the engine overwrites its Trigger, and never
+ *    rewrite the whole array -- that remints every ID and orphans the bindings keyed on them.
+ *  - the context actor class: `ObjectToolset.GetProperties` on the editor data for Schema's
+ *    refPath, then SetProperties on THAT schema object with ContextActorClass. A nested
+ *    Schema.ContextActorClass key makes the editor data the notify object, so the schema's
+ *    PostEditChangeChainProperty never fires and ContextDataDescs never rebuilds.
+ *  - finding and saving assets: `AssetToolset.FindAssets` / `SaveAsset` (Epic's writes only dirty
+ *    the package: compile first, then save). Schemas: `ObjectToolset.SearchSubclasses` on
+ *    UStateTreeSchema.
+ * Epic's tools open no transaction of their own, so wrap a batch in
+ * unreal.ScopedEditorTransaction if it should undo as one step. The `state-trees` skill carries
+ * the full per-tool migration table.
+ *
+ * What is left is what none of those can reach:
+ *  - all 24 property Bind* / Unbind* tools. Their engine counterpart, UStateTreeEditorData::
+ *    SetBinding / ClearBinding, is PythonCallable native API, not an AI toolset tool.
+ *  - CreateStateTree. Epic deliberately omits asset creation: UStateTreeFactory::SetSchemaClass is
+ *    not a UFUNCTION, and its toolset v1 wraps only existing K2 APIs.
+ *  - node-TYPE discovery: GetAvailableTaskTypes / GetAvailableConditionTypes /
+ *    GetAvailableConsiderationTypes / GetAvailableEvaluatorTypes. Epic's adders take a
+ *    UScriptStruct and nothing in the engine surface enumerates those (SearchSubclasses is
+ *    UClass-only), so this is how you learn what to pass them.
+ *  - theme colours: GetThemeColors / SetStateThemeColor / RenameThemeColor.
+ *    FStateTreeEditorColor::ExportTextItem refuses an ordinary property read, and a state's
+ *    ColorRef is only a GUID that needs GetThemeColors to resolve.
+ *  - root parameters: AddOrUpdateRootParameter / RemoveRootParameter / RenameRootParameter, plus
+ *    SetComponentParameterOverride. FInstancedPropertyBag's schema is C++-mutable only, and the
+ *    override needs property-bag descriptor GUIDs nothing else exposes.
+ *  - the not-path-addressable set: SetTaskEnabled, SetTaskConsideredForCompletion,
+ *    AddTransitionCondition, GetTransitionConditionPropertyNames and
+ *    SetTransitionConditionPropertyValue all live inside an FInstancedStruct or behind an
+ *    Instanced object reference, which ToolsetPropertyPath will not cross; SetStateExpanded
+ *    (bExpanded has neither CPF_Edit nor CPF_BlueprintVisible, so the toolset refuses it both ways
+ *    and ListProperties cannot even see it); SelectState (SelectAssetEditorObjects raises for a
+ *    non-Blueprint editor); and MoveTransition (no toolset emits ArrayMove, so a same-size rewrite
+ *    would never notify the transition ViewModel).
+ *  - GetTransitionEventPayloadPropertyNames, kept pending a live check of the engine's
+ *    GetBindingOptions. Unverified either way; see the note on the function.
  */
 UCLASS(BlueprintType)
 class VIBEUE_API UStateTreeService : public UToolsetDefinition
@@ -478,13 +413,7 @@ public:
 
 	// ---- Discovery ----
 
-	/** List all StateTree assets under a content directory. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FString> ListStateTrees(const FString& DirectoryPath = TEXT("/Game"));
 
-	/** Get detailed structural info about a StateTree asset. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool GetStateTreeInfo(const FString& AssetPath, FStateTreeInfo& OutInfo);
 
 	/**
 	 * Get all registered task type names.
@@ -499,14 +428,6 @@ public:
 
 	// ---- Asset Creation ----
 
-	/**
-	 * List the StateTree schema class names available in this project (non-abstract
-	 * subclasses of UStateTreeSchema). Call this when create_state_tree returns False:
-	 * the default "StateTreeComponentSchema" comes from the GameplayStateTree plugin and
-	 * does not exist in projects that haven't enabled it.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FString> ListStateTreeSchemas();
 
 	/**
 	 * Create a new StateTree asset at the given content path.
@@ -514,69 +435,22 @@ public:
 	 * @param AssetPath       Content path including asset name
 	 * @param SchemaClassName Schema class name (default: "StateTreeComponentSchema").
 	 *                        Accepts full names or shorthand like "Component", "AIComponent".
-	 *                        If creation returns False, the schema likely doesn't exist in
-	 *                        this project — call list_state_tree_schemas() to see valid names.
+	 *                        If creation returns False, the schema likely doesn't exist in this
+	 *                        project -- run ObjectToolset.SearchSubclasses on UStateTreeSchema for
+	 *                        the valid names.
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
 	static bool CreateStateTree(const FString& AssetPath, const FString& SchemaClassName = TEXT("StateTreeComponentSchema"));
 
 	// ---- State Management ----
 
-	/**
-	 * Add a state to the StateTree.
-	 * @param AssetPath     Content path to the StateTree (e.g. "/Game/AI/MyStateTree")
-	 * @param ParentPath    Path of parent state (e.g. "Root") or empty string to add a new top-level subtree
-	 * @param StateName     Name for the new state
-	 * @param StateType     "State" (default), "Group", "Subtree", "Linked", "LinkedAsset"
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddState(const FString& AssetPath, const FString& ParentPath,
-	                     const FString& StateName, const FString& StateType = TEXT("State"));
 
-	/** Remove a state and all its children by path. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveState(const FString& AssetPath, const FString& StatePath);
 
-	/**
-	 * Move an existing state in-place to a new parent and optional sibling index.
-	 * Preserves the original state object, children, tasks, transitions, and bindings.
-	 * @param AssetPath     Content path to the StateTree (e.g. "/Game/AI/MyStateTree")
-	 * @param StatePath     Path of the state to move (e.g. "Root/Idle")
-	 * @param NewParentPath Path of the new parent state, or empty string to move to top-level subtree roots
-	 * @param NewIndex      Optional insertion index among destination siblings; -1 appends to the end
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool MoveState(const FString& AssetPath, const FString& StatePath,
-	                     const FString& NewParentPath, int32 NewIndex = -1);
 
-	/** Enable or disable a state. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetStateEnabled(const FString& AssetPath, const FString& StatePath, bool bEnabled);
 
-	/**
-	 * Change the type of an existing state to "State", "Group", or "Subtree".
-	 * For "Linked" use SetLinkedSubtree; for "LinkedAsset" use SetLinkedAsset.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetStateType(const FString& AssetPath, const FString& StatePath, const FString& StateType);
 
-	/**
-	 * Set a state's type to Linked and link it to another subtree in the same StateTree.
-	 * @param TargetSubtreePath  Path of the subtree to link to (e.g. "Root" or "Peaceful")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetLinkedSubtree(const FString& AssetPath, const FString& StatePath, const FString& TargetSubtreePath);
 
-	/**
-	 * Set a state's type to LinkedAsset and link it to another StateTree asset.
-	 * @param LinkedAssetPath  Content path to the StateTree asset (e.g. "/Game/AI/OtherTree")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetLinkedAsset(const FString& AssetPath, const FString& StatePath, const FString& LinkedAssetPath);
 
-	/** Set an editor description string for a state. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetStateDescription(const FString& AssetPath, const FString& StatePath, const FString& Description);
 
 	/**
 	 * Set a state's theme color by display name. Creates or updates the named color entry if needed.
@@ -615,7 +489,8 @@ public:
 	/**
 	 * Select a state in the editor tree view (highlights the state in the StateTree editor panel).
 	 * The StateTree asset must already be open in an editor tab.
-	 * Call manage_asset open first if needed, then set_state_expanded to expand parents, then select_state.
+	 * Open it first with EditorAppToolset.OpenEditorForAsset if needed, then set_state_expanded to
+	 * expand the parents, then select_state.
 	 *
 	 * @param AssetPath Content path to the StateTree (e.g. "/Game/AI/ST_Cube")
 	 * @param StatePath Path of the state to select (e.g. "Root/Idle")
@@ -624,40 +499,15 @@ public:
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
 	static bool SelectState(const FString& AssetPath, const FString& StatePath);
 
-	/** Notify the open StateTree editor tab to rebuild its tree view. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RefreshEditor(const FString& AssetPath);
 
-	/** Set ContextActorClass on component-style schemas (e.g. StateTreeComponentSchema / StateTreeAIComponentSchema). */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetContextActorClass(const FString& AssetPath, const FString& ActorClassPath);
 
-	/** Add or update a root float parameter and set its default value. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddOrUpdateRootFloatParameter(const FString& AssetPath, const FString& ParameterName,
-	                                         float DefaultValue = 0.0f);
 
 	// ---- State Properties ----
 
-	/** Set the selection behavior of a state (how children are selected). */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetSelectionBehavior(const FString& AssetPath, const FString& StatePath, const FString& Behavior);
 
-	/** Set task completion mode: "Any" (default) or "All". */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetTasksCompletion(const FString& AssetPath, const FString& StatePath, const FString& Completion);
 
-	/** Rename a state. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RenameState(const FString& AssetPath, const FString& StatePath, const FString& NewName);
 
-	/** Set a gameplay tag on a state (pass empty string to clear). */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetStateTag(const FString& AssetPath, const FString& StatePath, const FString& GameplayTag);
 
-	/** Set the utility weight on a state (used when parent uses Utility-based selection). */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetStateWeight(const FString& AssetPath, const FString& StatePath, float Weight);
 
 	// ---- Utility AI Considerations ----
 
@@ -665,27 +515,9 @@ public:
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
 	static TArray<FString> GetAvailableConsiderationTypes();
 
-	/**
-	 * Add a utility consideration to a state.
-	 * @param ConsiderationStructName  "Constant", "FloatInput", "EnumInput", or full struct name like "FStateTreeConstantConsideration"
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddConsideration(const FString& AssetPath, const FString& StatePath, const FString& ConsiderationStructName);
 
-	/** Remove a consideration by its 0-based index in the state's Considerations array. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveConsideration(const FString& AssetPath, const FString& StatePath, int32 ConsiderationIndex);
 
-	/** Get all editable properties on a consideration node (node struct + instance data). */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreePropertyInfo> GetConsiderationPropertyNames(const FString& AssetPath, const FString& StatePath,
-	                                                                     const FString& ConsiderationStructName, int32 MatchIndex = -1);
 
-	/** Set a property value on a consideration node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetConsiderationPropertyValue(const FString& AssetPath, const FString& StatePath,
-	                                          const FString& ConsiderationStructName, const FString& PropertyPath,
-	                                          const FString& Value, int32 MatchIndex = -1);
 
 	/**
 	 * Bind a consideration property to context data (e.g. for FloatInput.Input or EnumInput.Input).
@@ -722,9 +554,6 @@ public:
 
 	// ---- Parameters ----
 
-	/** Get all root parameters with their name, type, and current default value. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreeParameterInfo> GetRootParameters(const FString& AssetPath);
 
 	/**
 	 * Add or update a root parameter of any type.
@@ -745,32 +574,15 @@ public:
 
 	// ---- Level Actor Component Parameter Overrides ----
 
-	/**
-	 * Get the game-content path of the StateTree asset linked to an actor's StateTreeComponent.
-	 * Use this to discover parameters available to override before calling set_component_parameter_override.
-	 * Then pass the returned path to get_root_parameters() to list all available parameter names and types.
-	 * @param ActorNameOrLabel  Name or label of the actor in the current level
-	 * @return Game path like "/Game/StateTrees/ST_Cube", or empty string if not found
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static FString GetComponentStateTreePath(const FString& ActorNameOrLabel);
 
-	/**
-	 * Get the current parameter override values on a placed actor's StateTreeComponent.
-	 * Returns the same structure as get_root_parameters but reflects instance-level values.
-	 * Use this to inspect what values are set per-instance before or after calling set_component_parameter_override.
-	 * @param ActorNameOrLabel  Name or label of the actor in the current level
-	 * @return List of parameters with name, type, and current override value. Empty if actor or component not found.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreeParameterInfo> GetComponentParameterOverrides(const FString& ActorNameOrLabel);
 
 	/**
 	 * Set a per-instance parameter override on a placed actor's StateTreeComponent.
 	 * The parameter type is resolved from the linked StateTree asset — no type argument needed.
 	 * Supports all primitive types: Bool, Int32, Int64, Float, Double, Name, String, Text.
 	 * Value format matches add_or_update_root_parameter: "3.14", "true", "Hello", etc.
-	 * Call save_level (or use unreal.EditorLoadingAndSavingUtils) after setting overrides to persist.
+	 * Save the level after setting overrides to persist them (AssetToolset.SaveAsset, or
+	 * unreal.EditorLoadingAndSavingUtils from Python).
 	 * @param ActorNameOrLabel  Name or label of the actor in the current level
 	 * @param ParameterName     Name of the root parameter to override (must exist in the linked StateTree)
 	 * @param Value             New value as a string (e.g. "3.14", "true", "Hello")
@@ -783,44 +595,21 @@ public:
 
 	// ---- Transition Editing ----
 
-	/**
-	 * Update an existing transition. Empty string for Trigger/TransitionType/Priority/EventTag/EventPayloadStruct means "don't change".
-	 * @param TransitionIndex  Zero-based index in the state's Transitions array (from GetStateTreeInfo)
-	 * @param Trigger          "OnStateCompleted", "OnStateSucceeded", "OnStateFailed", "OnTick", "OnEvent", "OnDelegate" — empty = no change
-	 *                         Unknown trigger strings are rejected (return false) to prevent silent no-ops.
-	 * @param TransitionType   "GotoState", "Succeeded", "Failed", "NextState", "NextSelectableState" — empty = no change
-	 * @param TargetPath       Target state path, only used when TransitionType is "GotoState" — empty = no change
-	 * @param Priority         "Low", "Normal", "Medium", "High", "Critical" — empty = no change
-	 * @param EventTag         Gameplay tag for OnEvent trigger (e.g. "AI.StartPatrol") — empty = no change
-	 * @param EventPayloadStruct Struct type for event payload (e.g. "FStartChasingPayload") — empty = no change, "None" = clear
-	 * @param bSetEnabled      Whether to update the enabled state
-	 * @param bEnabled         New enabled value (only applied when bSetEnabled is true)
-	 * @param bSetDelay        Whether to update delay settings
-	 * @param bDelayTransition Whether the transition has a delay (only applied when bSetDelay is true)
-	 * @param DelayDuration    Delay duration in seconds
-	 * @param DelayRandomVariance Random variance added to delay duration
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool UpdateTransition(const FString& AssetPath, const FString& StatePath, int32 TransitionIndex,
-	                             const FString& Trigger = TEXT(""), const FString& TransitionType = TEXT(""),
-	                             const FString& TargetPath = TEXT(""), const FString& Priority = TEXT(""),
-	                             const FString& EventTag = TEXT(""),
-	                             const FString& EventPayloadStruct = TEXT(""),
-	                             bool bSetEnabled = false, bool bEnabled = true,
-	                             bool bSetDelay = false, bool bDelayTransition = false,
-	                             float DelayDuration = 0.0f, float DelayRandomVariance = 0.0f);
 
 	/**
 	 * Bind an OnDelegate transition to a task's FStateTreeDelegateDispatcher property.
 	 *
 	 * Prerequisites:
-	 *   1. The task must have a variable of type FStateTreeDelegateDispatcher (use add_variable with type "FStateTreeDelegateDispatcher").
-	 *   2. The transition trigger must be "OnDelegate" (set via update_transition first).
+	 *   1. The task must have a variable of type FStateTreeDelegateDispatcher (engine
+	 *      BlueprintTools.add_variable, type_name "FStateTreeDelegateDispatcher").
+	 *   2. The transition's Trigger must already be "OnDelegate" -- set it with
+	 *      ObjectToolset.SetProperties on that element of the state's Transitions array.
 	 *
 	 * After calling this, compile the StateTree — a successful compile confirms the binding is valid.
 	 *
 	 * @param StatePath              Path of the state containing the transition (e.g. "Root/Rotating")
-	 * @param TransitionIndex        Zero-based index of the transition (from get_state_tree_info)
+	 * @param TransitionIndex        Zero-based index into the state's Transitions array
+	 *                               (ObjectToolset.GetProperties on the state, key Transitions)
 	 * @param TaskStructName         Task name: display name, Blueprint name, or struct type (same as other task APIs)
 	 * @param DispatcherPropertyName Name of the FStateTreeDelegateDispatcher variable on the task
 	 * @param TaskMatchIndex         Which matching task to target (-1 = last match)
@@ -830,9 +619,6 @@ public:
 	                                     int32 TransitionIndex, const FString& TaskStructName,
 	                                     const FString& DispatcherPropertyName, int32 TaskMatchIndex = -1);
 
-	/** Remove a transition by index. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveTransition(const FString& AssetPath, const FString& StatePath, int32 TransitionIndex);
 
 	/** Reorder a transition within the state's Transitions array. */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
@@ -840,63 +626,10 @@ public:
 
 	// ---- Task Management ----
 
-	/**
-	 * Add a task to a state.
-	 * @param StatePath      Path of the target state (e.g. "Root/Walking")
-	 * @param TaskStructName Task type identifier. Supports:
-	 *                       - Struct-backed task types (e.g. "FStateTreeDelayTask")
-	 *                       - Blueprint task class names (e.g. "STT_Rotate_C")
-	 *                       - Blueprint class object paths (e.g. "/Game/StateTree/STT_Rotate.STT_Rotate_C")
-	 *                       - Blueprint asset paths (e.g. "/Game/StateTree/STT_Rotate")
-	 *                       Blueprint tasks must be compiled first; a skeleton name ("SKEL_STT_Rotate_C")
-	 *                       resolves to the compiled "STT_Rotate_C" class, and other internal classes are refused.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddTask(const FString& AssetPath, const FString& StatePath,
-	                    const FString& TaskStructName);
 
-	/**
-	 * Get all editable properties on a task, including properties declared directly on the task node struct
-	 * and properties declared on its instance data, with name, type, and current value.
-	 * Nested struct leaf properties are returned using dotted paths (e.g. "Offset.Z").
-	 * Use this to discover property names before calling set_task_property_value — never guess.
-	 * Each entry's bIsBound / BoundTo report whether that exact property path is the target of a binding.
-	 * @param TaskMatchIndex Which matching task to target for the struct type. -1 means the last matching task.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreePropertyInfo> GetTaskPropertyNames(const FString& AssetPath, const FString& StatePath,
-	                                                           const FString& TaskStructName, int32 TaskMatchIndex = -1);
 
-	/**
-	 * Read the current value of a single task property as a string.
-	 * Returns empty string if the property path is invalid.
-	 * @param TaskMatchIndex Which matching task to target for the struct type. -1 means the last matching task.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static FString GetTaskPropertyValue(const FString& AssetPath, const FString& StatePath,
-	                                    const FString& TaskStructName, const FString& PropertyPath,
-	                                    int32 TaskMatchIndex = -1);
 
-	/**
-	 * Set a task property value using a property path (e.g. "Duration", "Text", "Offset.Z").
-	 * Call get_task_property_names first to discover valid property names — never guess.
-	 * Use set_task_property_value_detailed if you need the failure reason and readback value in Python.
-	 * @param TaskMatchIndex Which matching task to target for the struct type. -1 means the last matching task.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetTaskPropertyValue(const FString& AssetPath, const FString& StatePath,
-	                                 const FString& TaskStructName, const FString& PropertyPath,
-	                                 const FString& Value, int32 TaskMatchIndex = -1);
 
-	/**
-	 * Set a task property value and return a structured result with failure reason and readback value.
-	 * Prefer this over the bool-only setter for agent-facing workflows.
-	 * @param TaskMatchIndex Which matching task to target for the struct type. -1 means the last matching task.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static FStateTreeTaskPropertySetResult SetTaskPropertyValueDetailed(const FString& AssetPath, const FString& StatePath,
-	                                                                   const FString& TaskStructName, const FString& PropertyPath,
-	                                                                   const FString& Value, int32 TaskMatchIndex = -1);
 
 	/**
 	 * Bind a task property to a root parameter path (e.g. parameter "idling_time" -> task property "Duration").
@@ -953,28 +686,7 @@ public:
 	                               const FString& TaskStructName, const FString& TaskPropertyPath,
 	                               int32 TaskMatchIndex = -1);
 
-	/**
-	 * List the property bindings in a StateTree (read-only; the reader for every bind_* / unbind_* function).
-	 * With an empty StatePath, returns every binding in the asset. With a StatePath (e.g. "Root/Chase"),
-	 * returns only bindings whose TARGET lives in that state: its tasks, enter conditions, considerations,
-	 * transitions and transition conditions, state parameters, and property functions bound into them.
-	 * Returns an empty array (and logs a warning) when the asset or state is not found.
-	 * Data normally flows source -> target; entries with bIsOutputBinding flow target -> source.
-	 * Example: unreal.StateTreeService.get_bindings("/Game/AI/ST_Zombie_AI", "Root/Chase")
-	 * @param StatePath Optional state path filter; empty means the whole asset.
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreeBindingInfo> GetBindings(const FString& AssetPath, const FString& StatePath = TEXT(""));
 
-	/** Remove a task from a state by struct type name. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveTask(const FString& AssetPath, const FString& StatePath,
-	                       const FString& TaskStructName, int32 TaskMatchIndex = -1);
-
-	/** Move a task to a different index within the state's Tasks array. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool MoveTask(const FString& AssetPath, const FString& StatePath,
-	                     const FString& TaskStructName, int32 TaskMatchIndex, int32 NewIndex);
 
 	/** Enable or disable a task without removing it. */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
@@ -983,47 +695,16 @@ public:
 
 	// ---- Evaluator / Global Task Management ----
 
-	/**
-	 * Add a global evaluator to the StateTree by struct type name or Blueprint evaluator name/path.
-	 * @param EvaluatorStructName FStateTreeEvaluatorBase-derived struct name, or Blueprint evaluator name/path/class
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddEvaluator(const FString& AssetPath, const FString& EvaluatorStructName);
 
-	/**
-	 * Add a global task to the StateTree by struct type name or Blueprint task name/path.
-	 * @param TaskStructName FStateTreeTaskBase-derived struct name, or Blueprint task name/path/class
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddGlobalTask(const FString& AssetPath, const FString& TaskStructName);
 
 	/** Get all registered condition struct names discoverable from class iteration. */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
 	static TArray<FString> GetAvailableConditionTypes();
 
-	/** Add an enter condition to a state. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddEnterCondition(const FString& AssetPath, const FString& StatePath, const FString& ConditionStructName);
 
-	/** Remove an enter condition by index. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveEnterCondition(const FString& AssetPath, const FString& StatePath, int32 ConditionIndex);
 
-	/** Set the And/Or operand on an enter condition. First condition should be "Copy", others "And" or "Or". */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetEnterConditionOperand(const FString& AssetPath, const FString& StatePath,
-	                                     int32 ConditionIndex, const FString& Operand);
 
-	/** Get all editable properties on an enter condition node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreePropertyInfo> GetEnterConditionPropertyNames(const FString& AssetPath, const FString& StatePath,
-	                                                                      const FString& ConditionStructName, int32 ConditionMatchIndex = -1);
 
-	/** Set a property on an enter condition node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetEnterConditionPropertyValue(const FString& AssetPath, const FString& StatePath,
-	                                           const FString& ConditionStructName, const FString& PropertyPath,
-	                                           const FString& Value, int32 ConditionMatchIndex = -1);
 
 	/**
 	 * Bind an enter condition property to context data (e.g. context "Actor" path "TargetPawn" -> condition property "Object").
@@ -1082,15 +763,7 @@ public:
 	static bool AddTransitionCondition(const FString& AssetPath, const FString& StatePath,
 	                                   int32 TransitionIndex, const FString& ConditionStructName);
 
-	/** Remove a condition from a transition by condition index. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveTransitionCondition(const FString& AssetPath, const FString& StatePath,
-	                                      int32 TransitionIndex, int32 ConditionIndex);
 
-	/** Set the And/Or operand on a transition condition. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetTransitionConditionOperand(const FString& AssetPath, const FString& StatePath,
-	                                          int32 TransitionIndex, int32 ConditionIndex, const FString& Operand);
 
 	/** Get all editable properties on a transition condition node. */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
@@ -1098,7 +771,11 @@ public:
 	                                                                           int32 TransitionIndex, const FString& ConditionStructName,
 	                                                                           int32 ConditionMatchIndex = -1);
 
-	/** Get the bindable properties exposed by a transition's required event payload struct. */
+	/**
+	 * Get the bindable properties exposed by a transition's required event payload struct.
+	 * Kept pending a live check of whether the engine's GetBindingOptions covers this; unverified
+	 * either way, so prefer it over assuming an engine equivalent exists.
+	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
 	static TArray<FStateTreePropertyInfo> GetTransitionEventPayloadPropertyNames(const FString& AssetPath, const FString& StatePath,
 	                                                                            int32 TransitionIndex);
@@ -1156,19 +833,8 @@ public:
 	                                             const FString& ConditionPropertyPath,
 	                                             int32 ConditionMatchIndex = -1);
 
-	/** Remove an evaluator by struct type name. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveEvaluator(const FString& AssetPath, const FString& EvaluatorStructName, int32 MatchIndex = -1);
 
-	/** Get all editable properties on a global evaluator node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreePropertyInfo> GetEvaluatorPropertyNames(const FString& AssetPath,
-	                                                                  const FString& EvaluatorStructName, int32 MatchIndex = -1);
 
-	/** Set a property on a global evaluator node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetEvaluatorPropertyValue(const FString& AssetPath, const FString& EvaluatorStructName,
-	                                      const FString& PropertyPath, const FString& Value, int32 MatchIndex = -1);
 
 	/**
 	 * Bind an evaluator property to a root parameter path (e.g. parameter "PatrolTag" -> evaluator property "PatrolTag").
@@ -1226,45 +892,13 @@ public:
 	static bool UnbindGlobalTaskProperty(const FString& AssetPath, const FString& TaskStructName,
 	                                     const FString& TaskPropertyPath, int32 MatchIndex = -1);
 
-	/** Remove a global task by struct type name. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool RemoveGlobalTask(const FString& AssetPath, const FString& TaskStructName, int32 MatchIndex = -1);
 
-	/** Get all editable properties on a global task node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static TArray<FStateTreePropertyInfo> GetGlobalTaskPropertyNames(const FString& AssetPath,
-	                                                                   const FString& TaskStructName, int32 MatchIndex = -1);
 
-	/** Set a property on a global task node. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SetGlobalTaskPropertyValue(const FString& AssetPath, const FString& TaskStructName,
-	                                       const FString& PropertyPath, const FString& Value, int32 MatchIndex = -1);
 
 	// ---- Transitions ----
 
-	/**
-	 * Add a transition to a state.
-	 * @param StatePath      Path of the state to add the transition to (e.g. "Root/Walking")
-	 * @param Trigger        "OnStateCompleted", "OnStateSucceeded", "OnStateFailed", "OnTick", "OnEvent"
-	 * @param TransitionType "GotoState", "Succeeded", "Failed", "NextState", "NextSelectableState"
-	 * @param TargetPath     Path of the target state (only used when TransitionType is "GotoState")
-	 * @param Priority       "Low", "Normal", "Medium", "High", "Critical"
-	 * @param EventTag       Gameplay tag for OnEvent trigger (e.g. "AI.StartPatrol") — empty = none
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool AddTransition(const FString& AssetPath, const FString& StatePath,
-	                          const FString& Trigger, const FString& TransitionType,
-	                          const FString& TargetPath = TEXT(""),
-	                          const FString& Priority = TEXT("Normal"),
-	                          const FString& EventTag = TEXT(""));
 
 	// ---- Compile / Save ----
 
-	/** Compile the StateTree asset. Must be called after structural changes. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static FStateTreeCompileResult CompileStateTree(const FString& AssetPath);
 
-	/** Save the StateTree asset to disk. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|StateTree")
-	static bool SaveStateTree(const FString& AssetPath);
 };

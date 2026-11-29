@@ -1,8 +1,8 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/UCustomizableObjectService.h"
+#include "Utils/VibeUEPIEGuard.h"
 
-#include "AssetRegistry/ARFilter.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
 #include "CustomizableObjectServiceInternal.h"
@@ -101,32 +101,9 @@ bool UCustomizableObjectService::IsMutableAvailable()
 	return VibeCO::CheckAvailable().IsEmpty();
 }
 
-TArray<FString> UCustomizableObjectService::ListCustomizableObjects(const FString& DirectoryPath)
-{
-	TArray<FString> Paths;
-	if (!IsMutableAvailable() || DirectoryPath.IsEmpty() || !VibeCO::CheckNameLength(DirectoryPath, TEXT("DirectoryPath")).IsEmpty())
-	{
-		return Paths;
-	}
-
-	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
-	FARFilter Filter;
-	Filter.ClassPaths.Add(VibeCO::GetObjectClass()->GetClassPathName());
-	Filter.PackagePaths.Add(FName(*DirectoryPath));
-	Filter.bRecursivePaths = true;
-
-	TArray<FAssetData> Assets;
-	Registry.GetAssets(Filter, Assets);
-	for (const FAssetData& Asset : Assets)
-	{
-		Paths.Add(Asset.PackageName.ToString());
-	}
-	Paths.Sort();
-	return Paths;
-}
-
 FVibeCOEditResult UCustomizableObjectService::CreateCustomizableObject(const FString& AssetPath)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("CustomizableObjectService.create_customizable_object");
 	FVibeCOEditResult Result;
 	Result.Error = VibeCO::CheckAvailable();
 	if (Result.Error.IsEmpty())

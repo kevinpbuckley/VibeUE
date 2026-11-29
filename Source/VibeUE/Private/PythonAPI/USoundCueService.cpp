@@ -1,6 +1,7 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/USoundCueService.h"
+#include "Utils/VibeUEPIEGuard.h"
 
 // SoundCue.h declares an override of the deprecated
 // Audio::ILegacyParameterTransmitter::GetReferencedObjects, which trips C4996
@@ -32,7 +33,6 @@
 #include "Sound/SoundNodeQualityLevel.h"
 #include "Sound/SoundClass.h"
 #include "Sound/SoundAttenuation.h"
-#include "Sound/SoundConcurrency.h"
 #include "SoundCueGraph/SoundCueGraph.h"
 #include "SoundCueGraph/SoundCueGraphNode.h"
 #include "SoundCueGraph/SoundCueGraphNode_Root.h"
@@ -43,7 +43,6 @@
 #include "Misc/Paths.h"
 #include "ScopedTransaction.h"
 #include "Kismet2/BlueprintEditorUtils.h"
-#include "AssetImportTask.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSoundCueService, Log, All);
 
@@ -59,7 +58,7 @@ USoundCue* USoundCueService::LoadSoundCue(const FString& AssetPath)
 		return nullptr;
 	}
 
-	UObject* Loaded = UEditorAssetLibrary::LoadAsset(AssetPath);
+	UObject* Loaded = VibeUE::LoadAssetAnyState(AssetPath);
 	if (!Loaded)
 	{
 		UE_LOG(LogSoundCueService, Warning, TEXT("LoadSoundCue: failed to load '%s'"), *AssetPath);
@@ -83,7 +82,7 @@ USoundWave* USoundCueService::LoadSoundWave(const FString& AssetPath)
 		return nullptr;
 	}
 
-	UObject* Loaded = UEditorAssetLibrary::LoadAsset(AssetPath);
+	UObject* Loaded = VibeUE::LoadAssetAnyState(AssetPath);
 	if (!Loaded)
 	{
 		UE_LOG(LogSoundCueService, Warning, TEXT("LoadSoundWave: failed to load '%s'"), *AssetPath);
@@ -145,6 +144,7 @@ USoundCueGraphNode* USoundCueService::GetGraphNodeAtIndex(USoundCue* SoundCue, i
 
 FSoundCueResult USoundCueService::CreateSoundCue(const FString& AssetPath, const FString& SoundWavePath)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.create_sound_cue");
 	FSoundCueResult Result;
 
 	if (AssetPath.IsEmpty())
@@ -280,74 +280,6 @@ FSoundCueInfo USoundCueService::GetSoundCueInfo(const FString& AssetPath)
 	return Info;
 }
 
-bool USoundCueService::SaveSoundCue(const FString& AssetPath)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue)
-	{
-		return false;
-	}
-	return UEditorAssetLibrary::SaveAsset(AssetPath, false);
-}
-
-FSoundCueResult USoundCueService::DuplicateSoundCue(const FString& SourcePath, const FString& DestPath)
-{
-	FSoundCueResult Result;
-
-	if (SourcePath.IsEmpty() || DestPath.IsEmpty())
-	{
-		Result.Message = TEXT("SourcePath and DestPath must not be empty");
-		return Result;
-	}
-
-	if (!UEditorAssetLibrary::DoesAssetExist(SourcePath))
-	{
-		Result.Message = FString::Printf(TEXT("Source asset does not exist: '%s'"), *SourcePath);
-		return Result;
-	}
-
-	if (UEditorAssetLibrary::DoesAssetExist(DestPath))
-	{
-		Result.Message = FString::Printf(TEXT("Destination already exists: '%s'. Delete it first."), *DestPath);
-		return Result;
-	}
-
-	UObject* Duplicate = UEditorAssetLibrary::DuplicateAsset(SourcePath, DestPath);
-	if (!Duplicate)
-	{
-		Result.Message = FString::Printf(TEXT("DuplicateAsset failed: '%s' → '%s'"), *SourcePath, *DestPath);
-		return Result;
-	}
-
-	Result.bSuccess = UEditorAssetLibrary::SaveAsset(DestPath, false);
-	if (!Result.bSuccess)
-	{
-		Result.Message = FString::Printf(TEXT("SaveAsset failed for '%s'"), *DestPath);
-		return Result;
-	}
-
-	Result.AssetPath = Duplicate->GetPathName();
-	Result.Message   = FString::Printf(TEXT("Duplicated '%s' → '%s'"), *SourcePath, *DestPath);
-	return Result;
-}
-
-bool USoundCueService::DeleteSoundCue(const FString& AssetPath)
-{
-	if (AssetPath.IsEmpty())
-	{
-		UE_LOG(LogSoundCueService, Warning, TEXT("DeleteSoundCue: path is empty"));
-		return false;
-	}
-
-	if (!UEditorAssetLibrary::DoesAssetExist(AssetPath))
-	{
-		UE_LOG(LogSoundCueService, Warning, TEXT("DeleteSoundCue: asset does not exist at '%s'"), *AssetPath);
-		return false;
-	}
-
-	return UEditorAssetLibrary::DeleteAsset(AssetPath);
-}
-
 // ============================================================================
 // NODE INSPECTION
 // ============================================================================
@@ -408,6 +340,7 @@ TArray<FSoundCueNodeInfo> USoundCueService::ListNodes(const FString& AssetPath)
 FSoundCueResult USoundCueService::AddWavePlayerNode(
 	const FString& AssetPath, const FString& SoundWavePath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_wave_player_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -469,6 +402,7 @@ FSoundCueResult USoundCueService::AddWavePlayerNode(
 
 FSoundCueResult USoundCueService::AddRandomNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_random_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -515,6 +449,7 @@ FSoundCueResult USoundCueService::AddRandomNode(const FString& AssetPath, float 
 
 FSoundCueResult USoundCueService::AddMixerNode(const FString& AssetPath, int32 NumInputs, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_mixer_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -576,6 +511,7 @@ FSoundCueResult USoundCueService::AddMixerNode(const FString& AssetPath, int32 N
 
 FSoundCueResult USoundCueService::AddModulatorNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_modulator_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -622,6 +558,7 @@ FSoundCueResult USoundCueService::AddModulatorNode(const FString& AssetPath, flo
 
 FSoundCueResult USoundCueService::AddAttenuationNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_attenuation_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -668,6 +605,7 @@ FSoundCueResult USoundCueService::AddAttenuationNode(const FString& AssetPath, f
 
 FSoundCueResult USoundCueService::AddLoopingNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_looping_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -714,6 +652,7 @@ FSoundCueResult USoundCueService::AddLoopingNode(const FString& AssetPath, float
 
 FSoundCueResult USoundCueService::AddConcatenatorNode(const FString& AssetPath, int32 NumInputs, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_concatenator_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -773,6 +712,7 @@ FSoundCueResult USoundCueService::AddConcatenatorNode(const FString& AssetPath, 
 
 FSoundCueResult USoundCueService::AddDelayNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_delay_node");
 	FSoundCueResult Result;
 
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
@@ -831,6 +771,7 @@ static void AddPinsAndCompile(USoundCue* SoundCue, USoundCueGraphNode* GraphNode
 FSoundCueResult USoundCueService::AddSwitchNode(
 	const FString& AssetPath, int32 NumInputs, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_switch_node");
 	FSoundCueResult Result;
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { Result.Message = FString::Printf(TEXT("Could not load '%s'"), *AssetPath); return Result; }
@@ -857,6 +798,7 @@ FSoundCueResult USoundCueService::AddSwitchNode(
 
 FSoundCueResult USoundCueService::AddEnveloperNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_enveloper_node");
 	FSoundCueResult Result;
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { Result.Message = FString::Printf(TEXT("Could not load '%s'"), *AssetPath); return Result; }
@@ -882,6 +824,7 @@ FSoundCueResult USoundCueService::AddEnveloperNode(const FString& AssetPath, flo
 FSoundCueResult USoundCueService::AddDistanceCrossFadeNode(
 	const FString& AssetPath, int32 NumInputs, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_distance_cross_fade_node");
 	FSoundCueResult Result;
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { Result.Message = FString::Printf(TEXT("Could not load '%s'"), *AssetPath); return Result; }
@@ -910,6 +853,7 @@ FSoundCueResult USoundCueService::AddDistanceCrossFadeNode(
 FSoundCueResult USoundCueService::AddBranchNode(
 	const FString& AssetPath, float PosX, float PosY, const FString& BoolParameterName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_branch_node");
 	FSoundCueResult Result;
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { Result.Message = FString::Printf(TEXT("Could not load '%s'"), *AssetPath); return Result; }
@@ -942,6 +886,7 @@ FSoundCueResult USoundCueService::AddBranchNode(
 FSoundCueResult USoundCueService::AddParamCrossFadeNode(
 	const FString& AssetPath, int32 NumInputs, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_param_cross_fade_node");
 	FSoundCueResult Result;
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { Result.Message = FString::Printf(TEXT("Could not load '%s'"), *AssetPath); return Result; }
@@ -968,6 +913,7 @@ FSoundCueResult USoundCueService::AddParamCrossFadeNode(
 
 FSoundCueResult USoundCueService::AddQualityLevelNode(const FString& AssetPath, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.add_quality_level_node");
 	FSoundCueResult Result;
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { Result.Message = FString::Printf(TEXT("Could not load '%s'"), *AssetPath); return Result; }
@@ -998,6 +944,7 @@ FSoundCueResult USoundCueService::AddQualityLevelNode(const FString& AssetPath, 
 
 bool USoundCueService::MoveNode(const FString& AssetPath, int32 NodeIndex, float PosX, float PosY)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.move_node");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue) { return false; }
 
@@ -1020,6 +967,7 @@ bool USoundCueService::MoveNode(const FString& AssetPath, int32 NodeIndex, float
 
 bool USoundCueService::RemoveNode(const FString& AssetPath, int32 NodeIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.remove_node");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue)
 	{
@@ -1060,6 +1008,7 @@ bool USoundCueService::RemoveNode(const FString& AssetPath, int32 NodeIndex)
 
 bool USoundCueService::DisconnectNode(const FString& AssetPath, int32 NodeIndex, int32 InputSlot)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.disconnect_node");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue)
 	{
@@ -1097,6 +1046,7 @@ bool USoundCueService::DisconnectNode(const FString& AssetPath, int32 NodeIndex,
 bool USoundCueService::ConnectNodes(
 	const FString& AssetPath, int32 ParentIndex, int32 ChildIndex, int32 InputSlot)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.connect_nodes");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue)
 	{
@@ -1184,6 +1134,7 @@ bool USoundCueService::ConnectNodes(
 
 bool USoundCueService::SetRootNode(const FString& AssetPath, int32 NodeIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.set_root_node");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue)
 	{
@@ -1230,6 +1181,7 @@ bool USoundCueService::SetRootNode(const FString& AssetPath, int32 NodeIndex)
 bool USoundCueService::SetWavePlayerAsset(
 	const FString& AssetPath, int32 NodeIndex, const FString& SoundWavePath)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.set_wave_player_asset");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue)
 	{
@@ -1268,158 +1220,6 @@ bool USoundCueService::SetWavePlayerAsset(
 	return true;
 }
 
-// ============================================================================
-// CUE SETTINGS
-// ============================================================================
-
-bool USoundCueService::SetVolumeMultiplier(const FString& AssetPath, float Value)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue)
-	{
-		return false;
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("SoundCueService", "SetVolume", "Set SoundCue Volume"));
-	SoundCue->Modify();
-	SoundCue->VolumeMultiplier = Value;
-	SoundCue->MarkPackageDirty();
-	return true;
-}
-
-bool USoundCueService::SetPitchMultiplier(const FString& AssetPath, float Value)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue)
-	{
-		return false;
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("SoundCueService", "SetPitch", "Set SoundCue Pitch"));
-	SoundCue->Modify();
-	SoundCue->PitchMultiplier = Value;
-	SoundCue->MarkPackageDirty();
-	return true;
-}
-
-bool USoundCueService::SetSoundClass(const FString& AssetPath, const FString& SoundClassPath)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue)
-	{
-		return false;
-	}
-
-	UObject* Loaded = UEditorAssetLibrary::LoadAsset(SoundClassPath);
-	if (!Loaded)
-	{
-		UE_LOG(LogSoundCueService, Warning,
-			TEXT("SetSoundClass: could not load asset at '%s'"), *SoundClassPath);
-		return false;
-	}
-
-	USoundClass* SoundClass = Cast<USoundClass>(Loaded);
-	if (!SoundClass)
-	{
-		UE_LOG(LogSoundCueService, Warning,
-			TEXT("SetSoundClass: '%s' is not a SoundClass"), *SoundClassPath);
-		return false;
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("SoundCueService", "SetSoundClass", "Set SoundCue SoundClass"));
-	SoundCue->Modify();
-	SoundCue->SoundClassObject = SoundClass;
-	SoundCue->MarkPackageDirty();
-	return true;
-}
-
-bool USoundCueService::SetAttenuation(const FString& AssetPath, const FString& AttenuationAssetPath)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue) { return false; }
-
-	FScopedTransaction Transaction(NSLOCTEXT("SoundCueService", "SetAttenuation", "Set SoundCue Attenuation"));
-	SoundCue->Modify();
-
-	if (AttenuationAssetPath.IsEmpty())
-	{
-		SoundCue->AttenuationSettings = nullptr;
-	}
-	else
-	{
-		UObject* Loaded = UEditorAssetLibrary::LoadAsset(AttenuationAssetPath);
-		USoundAttenuation* Att = Cast<USoundAttenuation>(Loaded);
-		if (!Att)
-		{
-			UE_LOG(LogSoundCueService, Warning,
-				TEXT("SetAttenuation: '%s' is not a SoundAttenuation asset"), *AttenuationAssetPath);
-			return false;
-		}
-		SoundCue->AttenuationSettings = Att;
-	}
-
-	SoundCue->MarkPackageDirty();
-	return true;
-}
-
-FString USoundCueService::GetAttenuation(const FString& AssetPath)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue) { return FString(); }
-	return SoundCue->AttenuationSettings
-		? SoundCue->AttenuationSettings->GetPathName()
-		: FString();
-}
-
-bool USoundCueService::SetConcurrency(
-	const FString& AssetPath, const FString& ConcurrencyAssetPath, bool bClearExisting)
-{
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue) { return false; }
-
-	// Allow empty path when only clearing existing concurrency assets
-	USoundConcurrency* Concurrency = nullptr;
-	if (!ConcurrencyAssetPath.IsEmpty())
-	{
-		UObject* Loaded = UEditorAssetLibrary::LoadAsset(ConcurrencyAssetPath);
-		Concurrency = Cast<USoundConcurrency>(Loaded);
-		if (!Concurrency)
-		{
-			UE_LOG(LogSoundCueService, Warning,
-				TEXT("SetConcurrency: '%s' is not a SoundConcurrency asset"), *ConcurrencyAssetPath);
-			return false;
-		}
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("SoundCueService", "SetConcurrency", "Set SoundCue Concurrency"));
-	SoundCue->Modify();
-
-	if (bClearExisting)
-	{
-		SoundCue->ConcurrencySet.Empty();
-	}
-
-	if (Concurrency)
-	{
-		SoundCue->ConcurrencySet.Add(Concurrency);
-	}
-
-	SoundCue->MarkPackageDirty();
-	return true;
-}
-
-TArray<FString> USoundCueService::GetConcurrency(const FString& AssetPath)
-{
-	TArray<FString> Result;
-	USoundCue* SoundCue = LoadSoundCue(AssetPath);
-	if (!SoundCue) { return Result; }
-	for (const TObjectPtr<USoundConcurrency>& C : SoundCue->ConcurrencySet)
-	{
-		if (C) { Result.Add(C->GetPathName()); }
-	}
-	return Result;
-}
-
 FString USoundCueService::GetNodeProperty(
 	const FString& AssetPath, int32 NodeIndex, const FString& PropertyName)
 {
@@ -1455,6 +1255,7 @@ bool USoundCueService::SetNodeProperty(
 	const FString& AssetPath, int32 NodeIndex,
 	const FString& PropertyName, const FString& Value)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("SoundCueService.set_node_property");
 	USoundCue* SoundCue = LoadSoundCue(AssetPath);
 	if (!SoundCue)
 	{
@@ -1518,94 +1319,4 @@ FSoundWaveInfo USoundCueService::GetSoundWaveInfo(const FString& SoundWavePath)
 	Info.bStreaming  = Wave->IsStreaming(nullptr);
 
 	return Info;
-}
-
-FSoundCueResult USoundCueService::ImportSoundWave(const FString& FilePath, const FString& AssetPath)
-{
-	FSoundCueResult Result;
-
-	if (FilePath.IsEmpty() || AssetPath.IsEmpty())
-	{
-		Result.Message = TEXT("FilePath and AssetPath must not be empty");
-		return Result;
-	}
-
-	if (!FPaths::FileExists(FilePath))
-	{
-		Result.Message = FString::Printf(TEXT("File not found on disk: '%s'"), *FilePath);
-		return Result;
-	}
-
-	FString PackagePath = FPaths::GetPath(AssetPath);
-	FString AssetName   = FPaths::GetBaseFilename(AssetPath);
-
-	if (PackagePath.IsEmpty() || AssetName.IsEmpty())
-	{
-		Result.Message = FString::Printf(
-			TEXT("Could not parse asset path '%s' — expected /Game/Dir/Name"), *AssetPath);
-		return Result;
-	}
-
-	IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
-
-	UAssetImportTask* Task = NewObject<UAssetImportTask>();
-	Task->Filename         = FilePath;
-	Task->DestinationPath  = PackagePath;
-	Task->DestinationName  = AssetName;
-	Task->bReplaceExisting = true;
-	Task->bAutomated       = true;
-	Task->bSave            = true;
-
-	TArray<UAssetImportTask*> Tasks;
-	Tasks.Add(Task);
-	AssetTools.ImportAssetTasks(Tasks);
-
-	// Verify the asset was actually created
-	USoundWave* Wave = LoadSoundWave(AssetPath);
-	if (!Wave)
-	{
-		Result.Message = FString::Printf(
-			TEXT("Import completed but asset not found at '%s' — check file format"), *AssetPath);
-		return Result;
-	}
-
-	Result.bSuccess  = true;
-	Result.AssetPath = Wave->GetPathName();
-	Result.Message   = FString::Printf(TEXT("Imported '%s' → '%s'"), *FilePath, *AssetPath);
-	return Result;
-}
-
-bool USoundCueService::SetSoundWaveProperty(
-	const FString& SoundWavePath, const FString& PropertyName, const FString& Value)
-{
-	USoundWave* Wave = LoadSoundWave(SoundWavePath);
-	if (!Wave)
-	{
-		UE_LOG(LogSoundCueService, Warning,
-			TEXT("SetSoundWaveProperty: could not load '%s'"), *SoundWavePath);
-		return false;
-	}
-
-	FProperty* Prop = Wave->GetClass()->FindPropertyByName(FName(*PropertyName));
-	if (!Prop)
-	{
-		UE_LOG(LogSoundCueService, Warning,
-			TEXT("SetSoundWaveProperty: property '%s' not found on USoundWave"), *PropertyName);
-		return false;
-	}
-
-	FScopedTransaction Transaction(NSLOCTEXT("SoundCueService", "SetSoundWaveProp", "Set SoundWave Property"));
-	Wave->Modify();
-
-	const TCHAR* ImportResult = Prop->ImportText_InContainer(*Value, Wave, Wave, PPF_None);
-	if (!ImportResult)
-	{
-		UE_LOG(LogSoundCueService, Warning,
-			TEXT("SetSoundWaveProperty: failed to set '%s' = '%s'"), *PropertyName, *Value);
-		return false;
-	}
-
-	Wave->PostEditChange();
-	Wave->MarkPackageDirty();
-	return true;
 }

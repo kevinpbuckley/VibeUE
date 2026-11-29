@@ -1,6 +1,8 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/UAnimMontageService.h"
+#include "Utils/VibeUEPIEGuard.h"
+#include "Utils/VibeUEToolError.h"
 
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
@@ -56,7 +58,7 @@ UAnimMontage* UAnimMontageService::LoadMontage(const FString& MontagePath)
 		return nullptr;
 	}
 
-	UObject* LoadedObject = UEditorAssetLibrary::LoadAsset(MontagePath);
+	UObject* LoadedObject = VibeUE::LoadAssetAnyState(MontagePath);
 	if (!LoadedObject)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("UAnimMontageService::LoadMontage: Failed to load: %s"), *MontagePath);
@@ -194,49 +196,6 @@ void UAnimMontageService::FillMontageInfo(UAnimMontage* Montage, FMontageInfo& O
 	}
 }
 
-FString UAnimMontageService::BlendOptionToString(EAlphaBlendOption Option)
-{
-	switch (Option)
-	{
-		case EAlphaBlendOption::Linear: return TEXT("Linear");
-		case EAlphaBlendOption::Cubic: return TEXT("Cubic");
-		case EAlphaBlendOption::HermiteCubic: return TEXT("HermiteCubic");
-		case EAlphaBlendOption::Sinusoidal: return TEXT("Sinusoidal");
-		case EAlphaBlendOption::QuadraticInOut: return TEXT("QuadraticInOut");
-		case EAlphaBlendOption::CubicInOut: return TEXT("CubicInOut");
-		case EAlphaBlendOption::QuarticInOut: return TEXT("QuarticInOut");
-		case EAlphaBlendOption::QuinticInOut: return TEXT("QuinticInOut");
-		case EAlphaBlendOption::CircularIn: return TEXT("CircularIn");
-		case EAlphaBlendOption::CircularOut: return TEXT("CircularOut");
-		case EAlphaBlendOption::CircularInOut: return TEXT("CircularInOut");
-		case EAlphaBlendOption::ExpIn: return TEXT("ExpIn");
-		case EAlphaBlendOption::ExpOut: return TEXT("ExpOut");
-		case EAlphaBlendOption::ExpInOut: return TEXT("ExpInOut");
-		case EAlphaBlendOption::Custom: return TEXT("Custom");
-		default: return TEXT("Linear");
-	}
-}
-
-EAlphaBlendOption UAnimMontageService::StringToBlendOption(const FString& OptionString)
-{
-	if (OptionString.Equals(TEXT("Linear"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::Linear;
-	if (OptionString.Equals(TEXT("Cubic"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::Cubic;
-	if (OptionString.Equals(TEXT("HermiteCubic"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::HermiteCubic;
-	if (OptionString.Equals(TEXT("Sinusoidal"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::Sinusoidal;
-	if (OptionString.Equals(TEXT("QuadraticInOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::QuadraticInOut;
-	if (OptionString.Equals(TEXT("CubicInOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::CubicInOut;
-	if (OptionString.Equals(TEXT("QuarticInOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::QuarticInOut;
-	if (OptionString.Equals(TEXT("QuinticInOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::QuinticInOut;
-	if (OptionString.Equals(TEXT("CircularIn"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::CircularIn;
-	if (OptionString.Equals(TEXT("CircularOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::CircularOut;
-	if (OptionString.Equals(TEXT("CircularInOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::CircularInOut;
-	if (OptionString.Equals(TEXT("ExpIn"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::ExpIn;
-	if (OptionString.Equals(TEXT("ExpOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::ExpOut;
-	if (OptionString.Equals(TEXT("ExpInOut"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::ExpInOut;
-	if (OptionString.Equals(TEXT("Custom"), ESearchCase::IgnoreCase)) return EAlphaBlendOption::Custom;
-	return EAlphaBlendOption::Linear;
-}
-
 // ============================================================================
 // MONTAGE DISCOVERY
 // ============================================================================
@@ -314,7 +273,7 @@ TArray<FMontageInfo> UAnimMontageService::FindMontagesUsingAnimation(const FStri
 {
 	TArray<FMontageInfo> Results;
 
-	UAnimSequence* AnimSeq = Cast<UAnimSequence>(UEditorAssetLibrary::LoadAsset(AnimSequencePath));
+	UAnimSequence* AnimSeq = Cast<UAnimSequence>(VibeUE::LoadAssetAnyState(AnimSequencePath));
 	if (!AnimSeq) return Results;
 
 	TArray<FMontageInfo> AllMontages = ListMontages();
@@ -340,88 +299,6 @@ TArray<FMontageInfo> UAnimMontageService::FindMontagesUsingAnimation(const FStri
 	}
 
 	return Results;
-}
-
-// ============================================================================
-// MONTAGE PROPERTIES
-// ============================================================================
-
-float UAnimMontageService::GetMontageLength(const FString& MontagePath)
-{
-	UAnimMontage* Montage = LoadMontageToRead(MontagePath);
-	if (!Montage) return -1.0f;
-
-	return Montage->GetPlayLength();
-}
-
-FString UAnimMontageService::GetMontageSkeleton(const FString& MontagePath)
-{
-	UAnimMontage* Montage = LoadMontageToRead(MontagePath);
-	if (!Montage) return FString();
-
-	USkeleton* Skeleton = Montage->GetSkeleton();
-	return Skeleton ? Skeleton->GetPathName() : FString();
-}
-
-bool UAnimMontageService::SetBlendIn(
-	const FString& MontagePath,
-	float BlendTime,
-	const FString& BlendOption)
-{
-	UAnimMontage* Montage = LoadMontage(MontagePath);
-	if (!Montage) return false;
-
-	Montage->Modify();
-	Montage->BlendIn.SetBlendTime(FMath::Max(0.0f, BlendTime));
-	Montage->BlendIn.SetBlendOption(StringToBlendOption(BlendOption));
-	MarkMontageModified(Montage);
-
-	return true;
-}
-
-bool UAnimMontageService::SetBlendOut(
-	const FString& MontagePath,
-	float BlendTime,
-	const FString& BlendOption)
-{
-	UAnimMontage* Montage = LoadMontage(MontagePath);
-	if (!Montage) return false;
-
-	Montage->Modify();
-	Montage->BlendOut.SetBlendTime(FMath::Max(0.0f, BlendTime));
-	Montage->BlendOut.SetBlendOption(StringToBlendOption(BlendOption));
-	MarkMontageModified(Montage);
-
-	return true;
-}
-
-bool UAnimMontageService::GetBlendSettings(const FString& MontagePath, FVibeMontageBlendSettings& OutSettings)
-{
-	UAnimMontage* Montage = LoadMontageToRead(MontagePath);
-	if (!Montage) return false;
-
-	OutSettings.BlendInTime = Montage->BlendIn.GetBlendTime();
-	OutSettings.BlendInOption = BlendOptionToString(Montage->BlendIn.GetBlendOption());
-	OutSettings.BlendOutTime = Montage->BlendOut.GetBlendTime();
-	OutSettings.BlendOutOption = BlendOptionToString(Montage->BlendOut.GetBlendOption());
-	OutSettings.BlendOutTriggerTime = Montage->BlendOutTriggerTime;
-
-	// Note: CustomCurve is private in FAlphaBlend, cannot access directly
-	// Custom curves must be set via SetCustomCurve() and retrieved via other means if needed
-
-	return true;
-}
-
-bool UAnimMontageService::SetBlendOutTriggerTime(const FString& MontagePath, float TriggerTime)
-{
-	UAnimMontage* Montage = LoadMontage(MontagePath);
-	if (!Montage) return false;
-
-	Montage->Modify();
-	Montage->BlendOutTriggerTime = TriggerTime;
-	MarkMontageModified(Montage);
-
-	return true;
 }
 
 // ============================================================================
@@ -527,6 +404,7 @@ bool UAnimMontageService::AddSection(
 	const FString& SectionName,
 	float StartTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.add_section");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage)
 	{
@@ -565,6 +443,7 @@ bool UAnimMontageService::AddSection(
 
 bool UAnimMontageService::RemoveSection(const FString& MontagePath, const FString& SectionName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.remove_section");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -598,6 +477,7 @@ bool UAnimMontageService::RenameSection(
 	const FString& OldName,
 	const FString& NewName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.rename_section");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -632,6 +512,7 @@ bool UAnimMontageService::SetSectionStartTime(
 	const FString& SectionName,
 	float NewStartTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_section_start_time");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -693,6 +574,7 @@ bool UAnimMontageService::SetNextSection(
 	const FString& SectionName,
 	const FString& NextSectionName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_next_section");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -733,6 +615,7 @@ bool UAnimMontageService::SetSectionLoop(
 	const FString& SectionName,
 	bool bLoop)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_section_loop");
 	if (bLoop)
 	{
 		return SetNextSection(MontagePath, SectionName, SectionName);
@@ -767,6 +650,7 @@ TArray<FSectionLink> UAnimMontageService::GetAllSectionLinks(const FString& Mont
 
 bool UAnimMontageService::ClearSectionLink(const FString& MontagePath, const FString& SectionName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.clear_section_link");
 	return SetNextSection(MontagePath, SectionName, TEXT(""));
 }
 
@@ -832,6 +716,7 @@ bool UAnimMontageService::GetSlotTrackInfo(
 
 int32 UAnimMontageService::AddSlotTrack(const FString& MontagePath, const FString& SlotName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.add_slot_track");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return -1;
 
@@ -848,6 +733,7 @@ int32 UAnimMontageService::AddSlotTrack(const FString& MontagePath, const FStrin
 
 bool UAnimMontageService::RemoveSlotTrack(const FString& MontagePath, int32 TrackIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.remove_slot_track");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -876,6 +762,7 @@ bool UAnimMontageService::SetSlotName(
 	int32 TrackIndex,
 	const FString& NewSlotName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_slot_name");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -984,6 +871,7 @@ int32 UAnimMontageService::AddAnimSegment(
 	float StartTime,
 	float PlayRate)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.add_anim_segment");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return -1;
 
@@ -993,7 +881,7 @@ int32 UAnimMontageService::AddAnimSegment(
 		return -1;
 	}
 
-	UAnimSequence* AnimSeq = Cast<UAnimSequence>(UEditorAssetLibrary::LoadAsset(AnimSequencePath));
+	UAnimSequence* AnimSeq = Cast<UAnimSequence>(VibeUE::LoadAssetAnyState(AnimSequencePath));
 	if (!AnimSeq)
 	{
 		UE_LOG(LogTemp, Error, TEXT("UAnimMontageService::AddAnimSegment: Failed to load animation '%s'"), *AnimSequencePath);
@@ -1038,6 +926,7 @@ bool UAnimMontageService::RemoveAnimSegment(
 	int32 TrackIndex,
 	int32 SegmentIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.remove_anim_segment");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1068,6 +957,7 @@ bool UAnimMontageService::SetSegmentStartTime(
 	int32 SegmentIndex,
 	float NewStartTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_segment_start_time");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1086,6 +976,7 @@ bool UAnimMontageService::SetSegmentPlayRate(
 	int32 SegmentIndex,
 	float PlayRate)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_segment_play_rate");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1104,6 +995,7 @@ bool UAnimMontageService::SetSegmentStartPosition(
 	int32 SegmentIndex,
 	float AnimStartPos)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_segment_start_position");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1122,6 +1014,7 @@ bool UAnimMontageService::SetSegmentEndPosition(
 	int32 SegmentIndex,
 	float AnimEndPos)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_segment_end_position");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1140,6 +1033,7 @@ bool UAnimMontageService::SetSegmentLoopCount(
 	int32 SegmentIndex,
 	int32 LoopCount)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_segment_loop_count");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1204,6 +1098,7 @@ int32 UAnimMontageService::AddNotify(
 	float TriggerTime,
 	const FString& NotifyName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.add_notify");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return -1;
 
@@ -1254,6 +1149,7 @@ int32 UAnimMontageService::AddNotifyState(
 	float Duration,
 	const FString& NotifyName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.add_notify_state");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return -1;
 
@@ -1300,6 +1196,7 @@ int32 UAnimMontageService::AddNotifyState(
 
 bool UAnimMontageService::RemoveNotify(const FString& MontagePath, int32 NotifyIndex)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.remove_notify");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1323,6 +1220,7 @@ bool UAnimMontageService::SetNotifyTriggerTime(
 	int32 NotifyIndex,
 	float NewTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_notify_trigger_time");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1342,6 +1240,7 @@ bool UAnimMontageService::SetNotifyLinkToSection(
 	int32 NotifyIndex,
 	const FString& SectionName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_notify_link_to_section");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1413,6 +1312,7 @@ int32 UAnimMontageService::AddBranchingPoint(
 	const FString& NotifyName,
 	float TriggerTime)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.add_branching_point");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return -1;
 
@@ -1448,6 +1348,7 @@ int32 UAnimMontageService::AddBranchingPoint(
 
 bool UAnimMontageService::RemoveBranchingPoint(const FString& MontagePath, int32 Index)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.remove_branching_point");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1500,6 +1401,7 @@ bool UAnimMontageService::GetEnableRootMotionTranslation(const FString& MontageP
 
 bool UAnimMontageService::SetEnableRootMotionTranslation(const FString& MontagePath, bool bEnable)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_enable_root_motion_translation");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1520,6 +1422,7 @@ bool UAnimMontageService::GetEnableRootMotionRotation(const FString& MontagePath
 
 bool UAnimMontageService::SetEnableRootMotionRotation(const FString& MontagePath, bool bEnable)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.set_enable_root_motion_rotation");
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1571,8 +1474,9 @@ FString UAnimMontageService::CreateMontageFromAnimation(
 	const FString& DestPath,
 	const FString& MontageName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.create_montage_from_animation");
 	// Load animation sequence
-	UAnimSequence* AnimSeq = Cast<UAnimSequence>(UEditorAssetLibrary::LoadAsset(AnimSequencePath));
+	UAnimSequence* AnimSeq = Cast<UAnimSequence>(VibeUE::LoadAssetAnyState(AnimSequencePath));
 	if (!AnimSeq)
 	{
 		UE_LOG(LogTemp, Error, TEXT("UAnimMontageService::CreateMontageFromAnimation: Failed to load animation '%s'"),
@@ -1641,8 +1545,9 @@ FString UAnimMontageService::CreateEmptyMontage(
 	const FString& DestPath,
 	const FString& MontageName)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AnimMontageService.create_empty_montage");
 	// Load skeleton
-	USkeleton* Skeleton = Cast<USkeleton>(UEditorAssetLibrary::LoadAsset(SkeletonPath));
+	USkeleton* Skeleton = Cast<USkeleton>(VibeUE::LoadAssetAnyState(SkeletonPath));
 	if (!Skeleton)
 	{
 		UE_LOG(LogTemp, Error, TEXT("UAnimMontageService::CreateEmptyMontage: Failed to load skeleton '%s'"),
@@ -1706,44 +1611,6 @@ FString UAnimMontageService::CreateEmptyMontage(
 
 	UE_LOG(LogTemp, Log, TEXT("UAnimMontageService::CreateEmptyMontage: Created montage: %s"), *FullPath);
 	return FullPath;
-}
-
-FString UAnimMontageService::DuplicateMontage(
-	const FString& SourcePath,
-	const FString& DestPath,
-	const FString& NewName)
-{
-	// Load source montage
-	UAnimMontage* SourceMontage = LoadMontage(SourcePath);
-	if (!SourceMontage)
-	{
-		return FString();
-	}
-
-	// Construct full destination path
-	FString FullPath = DestPath;
-	if (!FullPath.EndsWith(TEXT("/")))
-	{
-		FullPath += TEXT("/");
-	}
-	FullPath += NewName;
-
-	// Check if asset already exists
-	if (UEditorAssetLibrary::DoesAssetExist(FullPath))
-	{
-		UE_LOG(LogTemp, Warning, TEXT("UAnimMontageService::DuplicateMontage: Asset already exists: %s"), *FullPath);
-		return FString();
-	}
-
-	// Duplicate the asset
-	if (UEditorAssetLibrary::DuplicateAsset(SourcePath, FullPath))
-	{
-		UE_LOG(LogTemp, Log, TEXT("UAnimMontageService::DuplicateMontage: Created duplicate: %s"), *FullPath);
-		return FullPath;
-	}
-
-	UE_LOG(LogTemp, Error, TEXT("UAnimMontageService::DuplicateMontage: Failed to duplicate montage"));
-	return FString();
 }
 
 // ============================================================================
@@ -1840,4 +1707,66 @@ bool UAnimMontageService::PlayPreview(const FString& MontagePath, const FString&
 	}
 
 	return OpenMontageEditor(MontagePath);
+}
+
+// =================================================================================================
+// Reflected forms (Python and MCP) of the functions that hand their result back through a reference.
+// Epic's ToolsetRegistry publishes an output reference parameter as a required INPUT of the MCP tool
+// and returns only the return value, so each of these returns its result instead, and fails the way
+// Epic's own toolsets do: with a script error (a Python exception, an MCP tool error). Issue #687.
+// =================================================================================================
+
+FMontageInfo UAnimMontageService::GetMontageInfo(const FString& MontagePath)
+{
+	FMontageInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetMontageInfo(MontagePath, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetMontageInfo"), FString::Printf(TEXT("no AnimMontage could be loaded from '%s'"), *MontagePath), FailureLog);
+	}
+	return Result;
+}
+
+FMontageSectionInfo UAnimMontageService::GetSectionInfo(const FString& MontagePath, const FString& SectionName)
+{
+	FMontageSectionInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetSectionInfo(MontagePath, SectionName, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetSectionInfo"), FString::Printf(TEXT("section '%s' was not found in '%s'"), *SectionName, *MontagePath), FailureLog);
+	}
+	return Result;
+}
+
+FSlotTrackInfo UAnimMontageService::GetSlotTrackInfo(const FString& MontagePath, int32 TrackIndex)
+{
+	FSlotTrackInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetSlotTrackInfo(MontagePath, TrackIndex, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetSlotTrackInfo"), FString::Printf(TEXT("slot track %d was not found in '%s'"), TrackIndex, *MontagePath), FailureLog);
+	}
+	return Result;
+}
+
+FAnimSegmentInfo UAnimMontageService::GetAnimSegmentInfo(const FString& MontagePath, int32 TrackIndex, int32 SegmentIndex)
+{
+	FAnimSegmentInfo Result;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetAnimSegmentInfo(MontagePath, TrackIndex, SegmentIndex, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetAnimSegmentInfo"), FString::Printf(TEXT("segment %d of slot track %d was not found in '%s'"), SegmentIndex, TrackIndex, *MontagePath), FailureLog);
+	}
+	return Result;
+}
+
+FTransform UAnimMontageService::GetRootMotionAtTime(const FString& MontagePath, float Time)
+{
+	FTransform Result = FTransform::Identity;
+	const VibeUE::FToolFailureLog FailureLog;
+	if (!GetRootMotionAtTime(MontagePath, Time, Result))
+	{
+		VibeUE::RaiseToolError(TEXT("GetRootMotionAtTime"), FString::Printf(TEXT("root motion could not be read from '%s'"), *MontagePath), FailureLog);
+	}
+	return Result;
 }

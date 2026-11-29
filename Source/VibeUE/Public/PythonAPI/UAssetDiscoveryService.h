@@ -93,26 +93,123 @@ struct FUnattendedDeleteResult
 	FString Message;
 };
 
+/** One LOD of a static mesh's render data (a Nanite mesh: its fallback mesh) */
+USTRUCT(BlueprintType)
+struct FVibeUEMeshLodSummary
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 Triangles = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 Vertices = 0;
+
+	/** Screen size this LOD starts at (the render data's, i.e. the auto-computed one when auto compute is on) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	float ScreenSize = 0.0f;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 Sections = 0;
+};
+
+/** One material slot of a static mesh */
+USTRUCT(BlueprintType)
+struct FVibeUEMeshSlotSummary
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Slot;
+
+	/** Object path of the slot's material, "None" when empty */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Material;
+};
+
+/** A one-screen summary of a static mesh (#706): what agents ask of a mesh, without reading every property */
+USTRUCT(BlueprintType)
+struct FVibeUEMeshSummary
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Mesh;
+
+	/** Local bounding box (cm, rounded to 0.01): the editor's Approx Size is Max - Min */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FVector BoundsMin = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FVector BoundsMax = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bAutoComputeLodScreenSize = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUEMeshLodSummary> Lods;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bNanite = false;
+
+	/** Nanite triangles (0 when Nanite is off) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 NaniteTriangles = 0;
+
+	/** Nanite settings that differ from the defaults, as "Name=Value" (e.g. "KeepPercentTriangles=0.500000") */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> NaniteSettings;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUEMeshSlotSummary> Slots;
+
+	/** UseDefault, SimpleAndComplex, UseSimpleAsComplex or UseComplexAsSimple */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString CollisionComplexity;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString CollisionProfile;
+
+	/** Simple collision shapes, e.g. "1 box, 3 convex"; "none" when the mesh has none */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString SimpleCollision;
+};
+
 /**
- * Asset import/export and Content Browser service exposed directly to Python.
+ * Asset Service - reimport, texture export, any-format import, and a dialog-free delete.
  *
- * Asset search and general CRUD are provided by the engine's AssetTools toolset.
- * This service owns file import (images, meshes, any format the editor imports),
- * texture export, Content Browser selection, and open-editor checks.
+ * Cut to the delta on the 5-9 branch. Use the engine for everything else:
+ *  - find / load / save / move / duplicate / delete assets, folders, redirectors, referencers,
+ *    dependencies: `EditorToolset.AssetToolset` (FindAssets / LoadAsset / SaveAsset / Move /
+ *    Duplicate / Delete / Exists / CreateFolder / ListFolders / FixUpRedirectors / ReloadAsset /
+ *    IsDirty / ValidateAssets / GetReferencers / GetDependencies / GetAssetClass)
+ *  - importing ONE typed asset: ImportFile on the matching toolset --
+ *    `EditorToolset.TextureToolset`, `StaticMeshToolset`, `SkeletalMeshToolset`,
+ *    `SoundWaveToolset`, `DataTableToolset`, `CurveTableToolset`, `StringTableToolset`
+ *  - a texture out as PNG, or read into the session: `EditorToolset.TextureToolset`
+ *    (ExportPng / ReadTexture / GetSize)
+ *  - Content Browser selection and navigation, and which assets are open in an editor:
+ *    `EditorToolset.EditorAppToolset` (GetSelectedAssets -- this is what replaced VibeUE's
+ *    content-browser-selection call -- SelectAssets / GetContentBrowserPath /
+ *    SetContentBrowserPath / GetOpenAssets)
+ *  - files on disk: `FileSystemToolset` (ReadTextFile / WriteTextFile / ListDirectory / DeleteFile)
  *
- * Python Usage:
- *   import unreal
+ * MeshSummary (an MCP tool) answers what agents ask of a static mesh in one small result; Epic's
+ * `EditorToolset.StaticMeshToolset` has the same numbers as one call each (GetBounds, GetLodCount, GetTriangleCount,
+ * GetLodThresholds, GetMaterialSlots, IsNaniteMesh, GetCollisionComplexity) and nothing for Nanite settings or
+ * simple-collision shapes.
  *
- *   # Import an image (a mesh or any other importable file takes the same call)
- *   path, error = unreal.AssetDiscoveryService.import_asset(
- *       "C:/Images/rocks.jpg", "/Game/UI/Textures", "T_Rocks")
+ * What is left besides is four calls. Two are MCP tools: ReimportAsset, because nothing in the engine
+ * surface reimports an asset, and ExportTexture, because the engine's export is PNG-only while
+ * this picks a registered exporter that accepts the texture (PNG, TGA, BMP, EXR, HDR, DDS, JPG).
  *
- *   # Inspect the current Content Browser selection
- *   asset_data = unreal.AssetDiscoveryService.get_primary_content_browser_selection()
- *   if asset_data:
- *       print(asset_data.package_name)
- *
- * @note All methods are static.
+ * Two are DEMOTED -- no longer MCP tools, still callable from execute_python:
+ *   path, err = unreal.AssetDiscoveryService.import_asset(
+ *       "C:/Art/crate.fbx", "/Game/Props", "SM_Crate")        # any importable format, one call
+ *   result = unreal.AssetDiscoveryService.delete_asset_unattended("/Game/Anim/AS_Temp", True)
+ * import_asset takes an image, a mesh or anything else the editor imports without first choosing a
+ * per-type toolset; delete_asset_unattended never raises the engine's referenced-asset modal, which
+ * wedges the game thread of an unattended editor until the process is killed.
  */
 UCLASS(BlueprintType)
 class VIBEUE_API UAssetDiscoveryService : public UToolsetDefinition
@@ -120,23 +217,6 @@ class VIBEUE_API UAssetDiscoveryService : public UToolsetDefinition
 	GENERATED_BODY()
 
 public:
-	// ========== Texture Operations ==========
-
-	/**
-	 * Import a texture from the file system into the project.
-	 * Same importer as ImportAsset (DestinationPath split into folder + name), so a non-image file is imported as
-	 * its own asset type rather than refused.
-	 *
-	 * @param SourceFilePath - Absolute path to the texture file (PNG, JPG, TGA, etc.)
-	 * @param DestinationPath - Asset path where texture will be created (e.g., "/Game/Textures/MyTexture")
-	 * @return True if import was successful
-	 *
-	 * Example:
-	 *   unreal.AssetDiscoveryService.import_texture("C:/Images/logo.png", "/Game/Textures/Logo")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
-	static bool ImportTexture(const FString& SourceFilePath, const FString& DestinationPath);
-
 	/**
 	 * Import a file from disk into the Content Browser and save it: an image as a Texture2D, a mesh (FBX, OBJ, glTF, ...)
 	 * or any other format the editor's importers take as its asset. An existing asset of the same name is replaced,
@@ -162,7 +242,7 @@ public:
 	 *   path, err = unreal.AssetDiscoveryService.import_asset("C:/Images/rocks.jpg", "/Game/UI/Textures", "T_Rocks")
 	 *   path, err = unreal.AssetDiscoveryService.import_asset("C:/Art/crate.fbx", "/Game/Props", "SM_Crate")
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	UFUNCTION(BlueprintCallable, Category = "VibeUE|Assets")
 	static FString ImportAsset(
 		const FString& SourceFilePath,
 		const FString& DestinationFolder,
@@ -170,29 +250,12 @@ public:
 		FString& OutError);
 
 	/** Import FBX, OBJ or glTF into an empty /Game subfolder, with replacement disabled.
-	 * Refuses occupied destinations, saves only newly created assets, and reports partial output on failure. */
-	UFUNCTION(BlueprintCallable, meta=(AICallable), Category="VibeUE|Assets")
+	 * Refuses occupied destinations, saves only newly created assets, and reports partial output on failure.
+	 * Python-only on 5-9 (not an MCP tool), like ImportAsset: Epic's StaticMeshToolset / SkeletalMeshToolset
+	 * ImportFile with bReplaceExisting false is the MCP route for a create-only import. */
+	UFUNCTION(BlueprintCallable, Category="VibeUE|Assets")
 	static FFreshMeshImportResult ImportMeshIntoFreshFolder(const FString& SourceFilePath, const FString& DestinationFolder);
 
-	/**
-	 * Reimport an existing asset through the same handler used by Content Browser Reimport.
-	 *
-	 * Supports both Interchange and legacy factory imports. When NewSourcePath is supplied,
-	 * the registered reimport handler is asked to retarget the asset before reimporting it.
-	 * The operation is automated and never opens a missing-file picker or notification.
-	 *
-	 * @param AssetPath         - Content path or object path of the asset to reimport
-	 * @param NewSourcePath     - Optional replacement source file; empty uses the stored source
-	 * @param OutSourceFileUsed - Receives the resolved source file selected for reimport
-	 * @param OutError          - Receives a human-readable error message on failure
-	 * @return True when Unreal's registered reimport handler completed successfully
-	 *
-	 * Python usage (Unreal maps a false bool plus out parameters to None):
-	 *   result = unreal.AssetDiscoveryService.reimport_asset(
-	 *       "/Game/Characters/SKM_Player", "D:/Source/SKM_Player.fbx")
-	 *   if result is not None:
-	 *       source_file, error = result
-	 */
 	/**
 	 * Delete an asset with NO dialog, for unattended agent sessions. The engine's
 	 * EditorAssetLibrary.delete_asset pops a modal "asset is referenced" dialog when anything
@@ -253,66 +316,80 @@ public:
 	 *   else:
 	 *       print(result.file_status, result.b_file_removed, result.b_undo_buffer_reset, result.message)
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable, CPP_Default_bForceEvenIfReferenced = "false"), Category = "VibeUE|Assets")
+	UFUNCTION(BlueprintCallable, meta = (CPP_Default_bForceEvenIfReferenced = "false"), Category = "VibeUE|Assets")
 	static FUnattendedDeleteResult DeleteAssetUnattended(
 		const FString& AssetPath,
 		bool bForceEvenIfReferenced);
 
+	/**
+	 * Reimport an existing asset through the same handler used by Content Browser Reimport.
+	 * No engine toolset reimports an asset, which is why this one is still a tool.
+	 *
+	 * Supports both Interchange and legacy factory imports. When NewSourcePath is supplied,
+	 * the registered reimport handler is asked to retarget the asset before reimporting it.
+	 * The operation is automated and never opens a missing-file picker or notification.
+	 *
+	 * @param AssetPath         - Content path or object path of the asset to reimport
+	 * @param NewSourcePath     - Optional replacement source file; empty uses the stored source
+	 * @return The source file the reimport read. Raises a script error (a Python exception, an MCP tool error) that
+	 *         says why when it fails: asset or source file not found, no reimport handler, or the reimport failed
+	 *
+	 * Python usage:
+	 *   source_file = unreal.AssetDiscoveryService.reimport_asset(
+	 *       "/Game/Characters/SKM_Player", "D:/Source/SKM_Player.fbx")
+	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable, CPP_Default_NewSourcePath = ""), Category = "VibeUE|Assets")
-	static bool ReimportAsset(
-		const FString& AssetPath,
-		const FString& NewSourcePath,
-		FString& OutSourceFileUsed,
-		FString& OutError);
+	static FString ReimportAsset(const FString& AssetPath, const FString& NewSourcePath);
+
+	/** C++ form of ReimportAsset: false on failure, the result through the reference. Not reflected: an output reference
+	 *  would become a required input of the MCP tool and its value would be dropped (#687). */
+	static bool ReimportAsset(const FString& AssetPath, const FString& NewSourcePath, FString& OutSourceFileUsed, FString& OutError);
 
 	/**
-	 * Export a texture to the file system for external analysis.
+	 * Export a texture's source image to exactly the file asked for. The format is the file's extension (png, tga,
+	 * bmp, exr, hdr, dds, jpg); the exporter is a registered one whose SupportsObject accepts THIS texture, so a
+	 * format the texture cannot be written as is refused with the formats it can be written as, instead of reaching
+	 * the engine's check(SupportsTexture(Texture)) in UTextureExporterGeneric::ExportBinary (an editor crash that
+	 * AssetExportTask + TextureExporterPNG hits on an HDR source, e.g. some virtual textures). Which exporter takes
+	 * which source format: PNG every 8 / 16-bit format, TGA and BMP only BGRA8 and G8, EXR every float format, HDR
+	 * only BGRE8, DDS any texture, JPG only a texture imported from a JPEG (its stored bits, no re-compression).
 	 *
-	 * @param AssetPath - Path to the texture asset
-	 * @param ExportFilePath - Absolute path where the texture will be exported
-	 * @return True if export was successful
+	 * Refused with a reason (a script error: a Python exception, an MCP tool error): no texture at AssetPath, no
+	 * source data (a texture made at run time or cooked; render targets excepted), no or an unsupported extension,
+	 * a source that would need several files (UDIM blocks or several layers), the exporter producing nothing, or the
+	 * file not being on disk afterwards. Existing files are overwritten.
+	 *
+	 * Changed on 5-9 (#696): it used to take only the directory of ExportFilePath, name the file itself, and return
+	 * true whatever happened.
+	 *
+	 * @param AssetPath - Texture asset (/Game/T_Name or /Game/T_Name.T_Name), an in-memory texture's object path,
+	 *        or a VirtualTextureBuilder asset
+	 * @param ExportFilePath - The file to write, with its extension; absolute, or relative to the project directory.
+	 *        The directory is created when missing.
+	 * @return The absolute path of the file written
 	 *
 	 * Example:
-	 *   unreal.AssetDiscoveryService.export_texture("/Game/Textures/MyTexture", "C:/Exports/texture.png")
+	 *   path = unreal.AssetDiscoveryService.export_texture("/Game/Textures/T_Rock_N", "C:/Exports/T_Rock_N.png")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
-	static bool ExportTexture(const FString& AssetPath, const FString& ExportFilePath);
-
-	// ========== Open Assets & Content Browser ==========
+	static FString ExportTexture(const FString& AssetPath, const FString& ExportFilePath);
 
 	/**
-	 * Get the primary asset selected in the Content Browser (first selection).
+	 * A compact summary of a static mesh: bounds, every LOD's triangles / vertices / screen size / sections, Nanite
+	 * (on or off, Nanite triangles, the settings that differ from the defaults), material slots, and collision
+	 * (complexity, profile, simple shapes). About 0.5-1 KB for a typical mesh.
 	 *
-	 * @param OutAsset - The primary selected asset (only valid if function returns true)
-	 * @return True if an asset is selected, false if no selection
-	 *
-	 * Python signature: get_primary_content_browser_selection() -> AssetData or None
-	 * (the out-param becomes the return value; do NOT pass an AssetData argument)
-	 *
-	 * Example:
-	 *   asset = unreal.AssetDiscoveryService.get_primary_content_browser_selection()
-	 *   if asset:
-	 *       print(f"Primary selection: {asset.asset_name}")
-	 *   else:
-	 *       print("No asset selected")
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets|Editor")
-	static bool GetPrimaryContentBrowserSelection(FAssetData& OutAsset);
-
-	/**
-	 * Check if a specific asset is currently open in an editor.
-	 *
-	 * @param AssetPath - Full path to the asset
-	 * @return True if the asset is currently open
+	 * @param MeshPath - StaticMesh asset path
+	 * @return The summary. Raises a script error when the path is not a StaticMesh.
 	 *
 	 * Example:
-	 *   if unreal.AssetDiscoveryService.is_asset_open("/Game/Blueprints/BP_Player"):
-	 *       print("BP_Player is currently being edited")
+	 *   s = unreal.AssetDiscoveryService.mesh_summary("/Game/Foliage/SM_Oak_A")
+	 *   print(s.b_nanite, s.nanite_triangles, [(l.triangles, l.screen_size) for l in s.lods])
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets|Editor")
-	static bool IsAssetOpen(const FString& AssetPath);
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	static FVibeUEMeshSummary MeshSummary(const FString& MeshPath);
 
-private:
-	/** Helper: get all assets currently selected in the Content Browser. */
-	static TArray<FAssetData> GetContentBrowserSelections();
+	/** C++ form of ExportTexture: false with the reason on failure. Not reflected (#687). */
+	static bool ExportTexture(const FString& AssetPath, const FString& ExportFilePath, FString& OutWrittenPath, FString& OutError);
+
 };

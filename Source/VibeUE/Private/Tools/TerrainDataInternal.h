@@ -62,7 +62,4 @@ namespace VibeUE::Terrain
 	FString GetFeatureMasks(const FParams& Params);
 	FString GetOrthoImage(const FParams& Params);
 	FString GenerateVista(const FParams& Params);
-#if WITH_AUTOMATION_TESTS
-	FString RunWithoutKey(const FParams& Params);
-#endif
 }
