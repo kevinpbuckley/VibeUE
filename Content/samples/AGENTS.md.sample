@@ -60,6 +60,10 @@ tools and this session's `unreal` module; `get_symbol(name=...)` documents one t
 (`"Class.member"`), toolset or tool. Skills say which class and why; discovery gives the exact call. Avoid
 `describe_toolsets` / `describe_tools` as a habit: they dump every schema in a toolset.
 
+**No editor attached?** The same reference is on disk: `Plugins/VibeUE/docs/api/index.md`, one page per service
+(signature, description, return shape, MCP tool or Python only, demotions) plus `vibeue-module.md` for the
+`vibeue` helpers. `rg <name> Plugins/VibeUE/docs/api` instead of grepping the plugin's C++.
+
 ## Load skills
 
 ```
