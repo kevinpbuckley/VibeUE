@@ -8,8 +8,11 @@ For sessions whose MCP tools never connected, for shell scripts, and for any cal
     python vibeue_client.py [options] py FILE              run a Python file through execute_python
     python vibeue_client.py [options] exec "CODE"          run inline Python
     python vibeue_client.py [options] call TOOLSET TOOL ['{"json": "arguments"}']
+    python vibeue_client.py [options] call TOOLSET.TOOL ['{"json": "arguments"}']
     python vibeue_client.py [options] job KEY              vibeue.job_status(KEY) (a vibeue.start_job job)
-    python vibeue_client.py [options] tools                tools/list
+    python vibeue_client.py [options] tools [PATTERN]      tools/list; with a pattern, only the toolsets and
+                                                           tools whose names match, one line each
+    python vibeue_client.py [options] quit [--discard]     quit the editor (refused while packages are unsaved)
     python vibeue_client.py [options] health               the editor's VibeUE health signal (needs --project)
 
 Options:
@@ -31,7 +34,18 @@ What it does that a bare HTTP call does not:
 - a modal dialog is NOT waited on: only a person can close it. It prints the dialog's title (from the
   health signal when --project is given) and exits 3, so a script never loops on it;
 - a reply that does not come within --timeout exits 5 and says so: the editor may still be running the
-  script, so do not send it again; read the Output Log or a job's status first.
+  script, so do not send it again; read the Output Log or a job's status first;
+- names are resolved leniently (#722): a short toolset name that one registered toolset ends with
+  (`PythonScriptingTools`) is used as that toolset, a tool given as `Toolset.Tool` is split, a tool name
+  in the wrong case is corrected, and the UE 5.8 `execute_python_code` (with its `code` argument) becomes
+  `execute_python`; each correction prints one line on stderr. A name that matches nothing, or more than
+  one toolset, fails with the candidates;
+- `quit` answers before the editor goes: it runs `vibeue.quit_editor()`, which refuses while packages are
+  unsaved (exit 1, listing them; `--discard` loses them) and otherwise quits a tick after replying, then
+  waits up to --quit-wait seconds for the process to end. The "Canceled" reply an editor without that
+  helper gives is the expected result of quitting and counts as success. Prints {"quit": true, ...};
+- output is written as UTF-8 whatever the console's code page (a cp1252 console used to raise
+  UnicodeEncodeError on an arrow in a result, which looked like a failed call).
 
 Exit codes: 0 ok, 1 the tool or script failed (its error is printed), 2 still busy after --busy-wait,
 3 a modal dialog is open, 4 cannot connect, 5 no reply within --timeout, 64 usage error.
@@ -39,13 +53,19 @@ Exit codes: 0 ok, 1 the tool or script failed (its error is printed), 2 still bu
     python vibeue_client.py --port 8000 --project C:/Proj exec "import unreal; unreal.SystemLibrary.get_engine_version()"
     python vibeue_client.py py C:/Proj/Tools/build_level.py
     python vibeue_client.py call EditorToolset.EditorAppToolset IsPIERunning
+    python vibeue_client.py call PythonScriptingTools read_me
+    python vibeue_client.py tools capture
+    python vibeue_client.py quit
 """
 
 import argparse
+import difflib
+import fnmatch
 import glob
 import itertools
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -53,6 +73,11 @@ import urllib.error
 import urllib.request
 
 PYTHON_TOOLSET = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+# Tool names of the UE 5.8 VibeUE line that agents still call: old name -> 5.9 name.
+RENAMED_TOOLS = {"execute_python_code": "execute_python"}
+# The engine's refusals for an unknown name (ModelContextProtocol call_tool); nothing ran.
+TOOLSET_NOT_FOUND = re.compile(r"^Toolset '([^']*)' not found")
+TOOL_NOT_FOUND = re.compile(r"^Unknown tool (\S+) in toolset (\S+?)\.?(?:\s|$)")
 SLOW_TASK_MARK = "running a slow task"
 MODAL_MARK = "showing a modal dialog"
 
@@ -70,6 +95,59 @@ class ClientError(Exception):
 def _log(message):
     sys.stderr.write("vibeue_client: {}\n".format(message))
     sys.stderr.flush()
+
+
+def use_utf8_output():
+    """Write stdout and stderr as UTF-8 (errors replaced): tool results carry characters such as an arrow
+    or a degree sign that a cp1252 console cannot encode. Streams without reconfigure() are left alone."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def pid_alive(pid):
+    """Whether process `pid` is still running (Windows: OpenProcess + GetExitCodeProcess; else kill 0)."""
+    if not pid:
+        return False
+    pid = int(pid)
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        handle = kernel32.OpenProcess(0x1000, False, pid)      # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5                 # access denied: it exists
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259                            # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def port_open(url, timeout=1.0):
+    """Whether something accepts TCP connections on the URL's host and port."""
+    from urllib.parse import urlparse
+    parts = urlparse(url)
+    try:
+        with socket.create_connection((parts.hostname or "127.0.0.1", parts.port or 80), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 class HealthSignal(object):
@@ -228,11 +306,43 @@ class Client(object):
 
     # --- calls -----------------------------------------------------------------------------
 
-    def call(self, toolset, tool, arguments=None):
-        """call_tool(toolset_name, tool_name, arguments). Returns (text, is_error, raw result)."""
+    def call_exact(self, toolset, tool, arguments=None):
+        """call_tool(toolset_name, tool_name, arguments) as given. Returns (text, is_error, raw result)."""
         result = self.rpc("tools/call", {"name": "call_tool", "arguments": {
             "toolset_name": toolset, "tool_name": tool, "arguments": arguments or {}}})
         return _result_text(result), bool((result or {}).get("isError")), result
+
+    def call(self, toolset, tool, arguments=None):
+        """call_tool with lenient names (#722). Returns (text, is_error, raw result).
+
+        Before the call a dotted tool name (`Toolset.Tool`) is split, and a renamed 5.8 tool is mapped
+        (`execute_python_code` -> `execute_python`, its `code` argument wrapped into `script`). After a
+        "Toolset ... not found" or "Unknown tool" refusal (nothing ran), the name is looked up in the
+        editor's catalogue and the call is sent once more when exactly one name fits; otherwise the
+        refusal is returned with the candidates added."""
+        toolset, tool, arguments = _normalize_call(toolset or "", tool or "", dict(arguments or {}))
+        text, is_error, raw = self.call_exact(toolset, tool, arguments)
+        if not is_error:
+            return text, is_error, raw
+        match = TOOLSET_NOT_FOUND.match(text)
+        if match and match.group(1) == toolset:
+            resolved, candidates = self.resolve_toolset(toolset)
+            if resolved is None:
+                hint = ("several toolsets end with '{}': {}".format(toolset, ", ".join(candidates))
+                        if len(candidates) > 1 else "no registered toolset ends with '{}'".format(toolset))
+                return "{}\n{}. Search with: vibeue_client.py tools {}".format(text, hint, toolset), True, raw
+            _log("toolset '{}' -> '{}'".format(toolset, resolved))
+            toolset = resolved
+            text, is_error, raw = self.call_exact(toolset, tool, arguments)
+            if not is_error:
+                return text, is_error, raw
+        match = TOOL_NOT_FOUND.match(text)
+        if match and match.group(1) == tool:
+            resolved = self.resolve_tool(toolset, tool)
+            if resolved and resolved != tool:
+                _log("tool '{}' -> '{}'".format(tool, resolved))
+                return self.call_exact(toolset, resolved, arguments)
+        return text, is_error, raw
 
     def run_python(self, source):
         """execute_python with the script text. Returns (text, is_error, raw result)."""
@@ -241,6 +351,197 @@ class Client(object):
 
     def tools(self):
         return self.rpc("tools/list")
+
+    # --- the catalogue: toolset and tool names, for lenient names and `tools <pattern>` ------
+
+    def toolsets(self):
+        """{toolset name: first description line} from list_toolsets (cached for this client)."""
+        if getattr(self, "_toolsets", None) is None:
+            result = self.rpc("tools/call", {"name": "list_toolsets", "arguments": {}})
+            text = _result_text(result)
+            if isinstance(result, dict) and result.get("isError"):
+                raise ClientError("list_toolsets failed: {}".format(text[:300]), EXIT_FAILED)
+            self._toolsets = _parse_toolset_list(text)
+        return self._toolsets
+
+    def toolset_tools(self, names=None):
+        """{toolset name: [(full tool name, first description line), ...]} from describe_toolsets."""
+        names = list(names) if names is not None else list(self.toolsets())
+        if not names:
+            return {}
+        result = self.rpc("tools/call", {"name": "describe_toolsets", "arguments": {"toolset_names": names}})
+        text = _result_text(result)
+        if isinstance(result, dict) and result.get("isError"):
+            raise ClientError("describe_toolsets failed: {}".format(text[:300]), EXIT_FAILED)
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise ClientError("describe_toolsets did not answer JSON: {}".format(text[:300]), EXIT_FAILED)
+        out = {}
+        for name, entry in (data.get("toolsets") or {}).items():
+            out[name] = [(tool.get("name", ""), _first_line(tool.get("description", "")))
+                         for tool in (entry or {}).get("tools") or []]
+        return out
+
+    def resolve_toolset(self, name):
+        """(the one registered toolset `name` stands for or None, the candidates).
+
+        An exact match ignoring case, else the one toolset whose name ends with "." + name, else None with
+        every toolset that ends so (ambiguous) or the closest spellings."""
+        names = list(self.toolsets())
+        lowered = name.lower()
+        exact = [n for n in names if n.lower() == lowered]
+        if len(exact) == 1:
+            return exact[0], exact
+        suffix = [n for n in names if n.lower().endswith("." + lowered)]
+        if len(suffix) == 1:
+            return suffix[0], suffix
+        if suffix:
+            return None, sorted(suffix)
+        return None, difflib.get_close_matches(name, names, n=5, cutoff=0.6)
+
+    def resolve_tool(self, toolset, tool):
+        """The tool of `toolset` whose short name equals `tool` ignoring case, or None."""
+        tools = self.toolset_tools([toolset]).get(toolset) or []
+        shorts = [full.rsplit(".", 1)[-1] for full, _ in tools]
+        same = [short for short in shorts if short.lower() == tool.lower()]
+        return same[0] if len(same) == 1 else None
+
+    def search(self, pattern, descriptions=False):
+        """Toolsets and tools whose names match `pattern` (a case-insensitive substring, or a glob when it
+        has * or ?), with their first description line: [{"kind", "name", "description"}]. A tool matches on
+        its own name (on its full Toolset.Tool name when the pattern has a dot), so `capture` does not list
+        every tool of SceneCaptureToolset. With descriptions=True the descriptions are searched too. The
+        top-level MCP tools are included."""
+        matches = _matcher(pattern)
+        found = []
+        for tool in (self.tools() or {}).get("tools") or []:
+            name, description = tool.get("name", ""), _first_line(tool.get("description", ""))
+            if matches(name) or (descriptions and matches(description)):
+                found.append({"kind": "mcp-tool", "name": name, "description": description})
+        toolsets = self.toolsets()
+        for name, description in sorted(toolsets.items()):
+            if matches(name) or (descriptions and matches(description)):
+                found.append({"kind": "toolset", "name": name, "description": description})
+        for _, tools in sorted(self.toolset_tools(toolsets).items()):
+            for full, description in tools:
+                name = full if "." in pattern else full.rsplit(".", 1)[-1]   # a dotted pattern: the full name
+                if matches(name) or (descriptions and matches(description)):
+                    found.append({"kind": "tool", "name": full, "description": description})
+        return found
+
+    def quit_editor(self, discard=False, wait=60.0, expected_pid=None):
+        """Ask the editor to quit and wait for its process to end (#722). Returns {"quit": True, "pid",
+        "waited_s", "discarded", "how"}.
+
+        Raises ClientError(EXIT_FAILED) when the editor refuses (unsaved packages, another pid) or still
+        runs after `wait` seconds. A reply cancelled by the quit itself counts as success."""
+        script = _QUIT_SCRIPT.format(discard=bool(discard), expected_pid=expected_pid)
+        started = time.monotonic()
+        answer = None
+        try:
+            text, is_error, _ = self.run_python(script)
+        except ClientError as exc:
+            if exc.code not in (EXIT_CONNECT, EXIT_TIMEOUT):
+                raise
+            text, is_error = "", True          # the connection went with the editor: expected when quitting
+        if not is_error:
+            try:
+                answer = json.loads(_unwrap_call_tool_text(text))
+            except ValueError:
+                raise ClientError("unexpected answer to the quit request: {}".format(text[:400]), EXIT_FAILED)
+            if not answer.get("quitting"):
+                dirty = answer.get("dirty") or []
+                raise ClientError("the editor did not quit: {}{}".format(
+                    answer.get("reason") or "refused",
+                    (". Unsaved: " + ", ".join(dirty[:20]) + (" ..." if len(dirty) > 20 else "")) if dirty else ""),
+                    EXIT_FAILED)
+        elif text and text.strip() not in ("Canceled", "Cancelled"):
+            raise ClientError("the quit request failed: {}".format(text[:600]), EXIT_FAILED)
+        pid = (answer or {}).get("pid") or expected_pid
+        if not pid:
+            signal = self.health.read()
+            pid = signal.get("pid") if signal else None
+        deadline = started + float(wait)
+        while True:
+            gone = not pid_alive(pid) if pid else not port_open(self.url)
+            if gone:
+                return {"quit": True, "pid": pid, "waited_s": round(time.monotonic() - started, 1),
+                        "discarded": (answer or {}).get("discarded", []),
+                        "how": "vibeue.quit_editor" if answer else "quit_editor (reply cancelled by the quit)"}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        raise ClientError("asked the editor to quit, but {} still runs after {:.0f} s".format(
+            "pid {}".format(pid) if pid else "its MCP port", float(wait)), EXIT_FAILED)
+
+
+# Runs in the editor for `quit`. vibeue.quit_editor() answers first and quits a tick later; an editor
+# without it (an older VibeUE) quits at once and the caller sees the reply cancelled. execute_python
+# wants import statements at the top level, so the optional vibeue is reached through importlib.
+_QUIT_SCRIPT = """import importlib
+import importlib.util
+import json
+import os
+discard = {discard}
+expected_pid = {expected_pid}
+answer = None
+if importlib.util.find_spec("vibeue") is not None:
+    vibeue = importlib.import_module("vibeue")
+    if hasattr(vibeue, "quit_editor"):
+        answer = vibeue.quit_editor(discard=discard, expected_pid=expected_pid)
+if answer is None:
+    utils = unreal.EditorLoadingAndSavingUtils
+    dirty = sorted(set(p.get_name() for p in list(utils.get_dirty_content_packages())
+                       + list(utils.get_dirty_map_packages())))
+    answer = {{"pid": os.getpid(), "dirty": dirty, "quitting": False, "discarded": [], "reason": ""}}
+    if expected_pid is not None and expected_pid != os.getpid():
+        answer["reason"] = "this editor is pid " + str(os.getpid())
+    elif dirty and not discard:
+        answer["reason"] = str(len(dirty)) + " unsaved package(s) would be lost"
+    else:
+        answer["quitting"] = True
+        answer["discarded"] = dirty if discard else []
+        unreal.SystemLibrary.quit_editor()
+json.dumps(answer)
+"""
+
+
+def _normalize_call(toolset, tool, arguments):
+    """Split `Toolset.Tool` and map renamed 5.8 tools. Returns (toolset, tool, arguments)."""
+    if "." in tool:
+        prefix, short = tool.rsplit(".", 1)
+        if toolset and toolset != prefix and not prefix.lower().endswith(toolset.lower()):
+            _log("tool '{}' names toolset '{}'; using it instead of '{}'".format(tool, prefix, toolset))
+        toolset, tool = prefix, short
+    if tool in RENAMED_TOOLS:
+        _log("'{}' is the UE 5.8 name; calling '{}'".format(tool, RENAMED_TOOLS[tool]))
+        tool = RENAMED_TOOLS[tool]
+        if "script" not in arguments and isinstance(arguments.get("code"), str):
+            arguments = {"script": {"language": "Python", "content": arguments.pop("code")}}
+    return toolset, tool, arguments
+
+
+def _parse_toolset_list(text):
+    """list_toolsets text ("- Name: description" plus continuation lines) -> {name: first line}."""
+    out = {}
+    for line in text.splitlines():
+        match = re.match(r"^- ([A-Za-z0-9_.]+):\s*(.*)$", line)
+        if match:
+            out[match.group(1)] = match.group(2).strip()
+    return out
+
+
+def _first_line(text):
+    text = (text or "").strip()
+    return text.splitlines()[0].strip() if text else ""
+
+
+def _matcher(pattern):
+    pattern = (pattern or "").lower()
+    if any(ch in pattern for ch in "*?["):
+        return lambda value: fnmatch.fnmatchcase((value or "").lower(), pattern)
+    return lambda value: pattern in (value or "").lower()
 
 
 def _parse_body(body, ctype, payload):
@@ -285,6 +586,7 @@ def _unwrap_call_tool_text(text):
 
 
 def main(argv=None):
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--url")
     parser.add_argument("--port", type=int, default=8000)
@@ -299,11 +601,17 @@ def main(argv=None):
     p_exec.add_argument("code")
     p_call = sub.add_parser("call")
     p_call.add_argument("toolset")
-    p_call.add_argument("tool")
+    p_call.add_argument("tool", nargs="?", default="")
     p_call.add_argument("arguments", nargs="?", default="{}")
     p_job = sub.add_parser("job")
     p_job.add_argument("key")
-    sub.add_parser("tools")
+    p_tools = sub.add_parser("tools")
+    p_tools.add_argument("pattern", nargs="?", default="")
+    p_tools.add_argument("--descriptions", action="store_true", help="search the descriptions too")
+    p_quit = sub.add_parser("quit")
+    p_quit.add_argument("--discard", action="store_true", help="quit even with unsaved packages (they are lost)")
+    p_quit.add_argument("--quit-wait", type=float, default=60.0, help="seconds to wait for the process to end")
+    p_quit.add_argument("--pid", type=int, help="refuse unless the editor on this port is this process")
     sub.add_parser("health")
     args = parser.parse_args(argv)
     if not args.command:
@@ -321,7 +629,22 @@ def main(argv=None):
             print(json.dumps(signal, indent=1))
             return EXIT_OK
         if args.command == "tools":
-            print(json.dumps(client.tools(), indent=1))
+            if not args.pattern:
+                print(json.dumps(client.tools(), indent=1))
+                return EXIT_OK
+            found = client.search(args.pattern, descriptions=args.descriptions)
+            if args.json:
+                print(json.dumps(found, indent=1))
+            else:
+                for entry in found:
+                    print("{:<7} {}{}".format(entry["kind"].replace("mcp-tool", "mcp"), entry["name"],
+                                              "  - " + entry["description"] if entry["description"] else ""))
+            if not found:
+                _log("nothing is named like '{}' (add --descriptions to search the descriptions too)".format(
+                    args.pattern))
+            return EXIT_OK if found else EXIT_FAILED
+        if args.command == "quit":
+            print(json.dumps(client.quit_editor(discard=args.discard, wait=args.quit_wait, expected_pid=args.pid)))
             return EXIT_OK
         if args.command == "py":
             with open(args.file, "r", encoding="utf-8") as handle:
@@ -332,12 +655,21 @@ def main(argv=None):
             text, is_error, raw = client.run_python(
                 "import vibeue\nvibeue.job_status({!r})".format(args.key))
         else:
+            toolset, tool, raw_arguments = args.toolset, args.tool, args.arguments
+            if not tool or tool.lstrip().startswith("{"):
+                # call TOOLSET.TOOL ['{json}']
+                if tool:
+                    raw_arguments = tool
+                if "." not in toolset:
+                    _log("call needs TOOLSET TOOL or TOOLSET.TOOL")
+                    return EXIT_USAGE
+                toolset, tool = toolset.rsplit(".", 1)
             try:
-                arguments = json.loads(args.arguments)
+                arguments = json.loads(raw_arguments)
             except ValueError as exc:
                 _log("arguments must be a JSON object: {}".format(exc))
                 return EXIT_USAGE
-            text, is_error, raw = client.call(args.toolset, args.tool, arguments)
+            text, is_error, raw = client.call(toolset, tool, arguments)
     except ClientError as exc:
         _log(str(exc))
         return exc.code

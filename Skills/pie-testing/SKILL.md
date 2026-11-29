@@ -181,6 +181,50 @@ Tested headless (`scripts/tests/vibeue_helpers_regression.py`): world and contro
 on both objects, the capture 1:1 with the viewport, PIE stopped and every setting restored after the
 block and after an exception inside it.
 
+## A script in a private editor: `scripts/run_isolated_editor.py`
+
+When the shared editor is busy, belongs to someone else, or a check must start from a clean editor, run the
+script in a private headless editor instead of writing a launcher (#720). Standard library only; it runs under
+the engine's own `Engine/Binaries/ThirdParty/Python3/Win64/python.exe`:
+
+```
+python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.uproject --map /Game/Maps/Test \
+       --script C:/Proj/Tools/check.py --args asset=/Game/X count=3 [--timeout 600] [--keep-userdir]
+```
+
+- It makes `<project>/Saved/VibeUE/IsolatedRuns/<stamp>-<id>/` with a private `-UserDir`, picks a free MCP port
+  (never 8000 nor any port in `--avoid-ports`; a lock per port, so parallel runs differ), starts `UnrealEditor.exe`
+  with `-unattended -nosplash -NoLiveCoding -NoCompile -RenderOffscreen -nosound`, waits for VibeUE's readiness
+  signal with `mcpListening` (and `--map` open), sends the script through `execute_python` (top-level `await`
+  works; the final expression is `result`), asks the editor to quit (unsaved packages are discarded: save in
+  the script), and deletes the UserDir. One JSON line on stdout: `status`, `exit_code`, `result`, `report`,
+  `error` (the traceback), `log`, `run_dir`, `port`, `timings`.
+- In the script: `vibeue.run_args()` is the `--args` dict; `vibeue.report(obj)` writes the run's report
+  atomically (temp file, then rename), so the runner never reads half a file; the last report wins.
+- Exit codes: 0 ok, 1 the script raised, 2 timeout (the editor is killed, its log kept), 3 the editor crashed or
+  exited during the script (log and `Crashes/` copied into the run folder), 4 it could not start, 64 usage.
+  A script that calls `quit_editor()` itself counts as ok when the editor exits cleanly.
+- Costs, measured on a blank 5.9 host: ready in 11-25 s (89 s once while the machine was loaded), then the
+  script, then about 5-11 s of engine shutdown. `--rhi null` uses `-nullrhi` (no GPU, faster, nothing renders).
+- **No pip install per run.** A new UserDir used to re-run the engine's pip install (250-400 MB each; 28.5 GB
+  after a day of agents). UE 5.9 has no `-NoPipInstall` switch: the runner passes
+  `-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup=False` and points
+  `UE_PIPINSTALL_PATH` at the project's own `Intermediate/PipInstall` (the packages the GUI editor installed), or
+  at one shared `<runs>/_pip`. If a script needs packages nothing installed yet, one run with `--pip-install` fills
+  that folder. `--gc 24` deletes finished run folders older than 24 hours.
+- **Launch flags known to fail** (Codex review, 2026-11): `-ExecutePythonScript=` quits as soon as the script
+  returns and exits 1 on any error (the runner, or `-ExecCmds="py <file>"`, instead); `-nullrhi` crashed one game
+  project at startup (`Null assigned to TNotNull`, NotNull.cpp line 12; fine on others); `-RenderOffscreen
+  -NoShaderCompile` asserts in `MaterialShader.cpp` (`AllowShaderCompiling`). Give every headless editor its own
+  `-ModelContextProtocolPort`, or two of them fight for one port.
+- **Captures offscreen.** A one-shot scene capture renders one frame with no history (no temporal AA, eye
+  adaptation at its start value, Lumen not converged); in a game project's offscreen editor such shots came back
+  nearly black. `r = await vibeue.capture_scene_warm(location, rotation, path, 1280, 720, warmup_frames=16)`
+  captures every frame with a persistent view state for `warmup_frames` rendered frames, writes the last to a PNG
+  and reports `mean_luma` (0-255) so a black shot is caught without opening it; `ev100=` fixes the exposure. It
+  leaves the level clean. On the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image
+  (mean luma 89.9) while `ViewportService.capture_scene` came out darker: the black case was not reproduced there.
+
 ## Looking at the game from named places, at a fixed size (capture_poses, contact_sheet)
 
 For "how does it look from here, and here, and here?" use `capture_poses`, not a hand-written camera
