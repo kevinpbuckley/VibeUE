@@ -173,6 +173,19 @@ its Windows audio session (in-engine recording still works), `-WaitForReady` wai
 editor shows signs of life, and `-WaitForIdle` also waits until the health file reports no slow task, no shader jobs
 and no assets compiling.
 
+**Build only: `-NoLaunch` (`-BuildOnly`; `--no-launch` on the `.sh`).** "Does it compile?" without an editor: it
+closes this project's editor only if one runs (same exit 5 refusal), builds, and exits 0 / 1 without launching. Use it
+instead of calling `Build.bat` / UBT yourself. Every build holds a lease, `Saved/VibeUE/Signals/build.json`
+(`status` `running` with `phase` `closing-editors` / `compiling`, then `succeeded` / `failed` / `refused` /
+`cancelled`; `pid`, `target`, `config`, `startedUtc`, `finishedUtc`, `exitCode`, `result` = UBT's `Result:` text,
+`errorsTail` = first compiler errors). A second invocation WAITS for it (`-LeaseTimeoutSec`, exit 7) and, when nothing
+changed since that build started, reports its result instead of building again: never start a parallel build or ask
+another agent "are you building?"; read the lease (`python scripts/vibeue_client.py --project <ProjectDir> build`,
+which works with no editor running and says `abandoned` when the builder died). The result is printed as
+`BUILD-RESULT: status=<succeeded|failed> exit=<n> ... errors=<n> reused=<bool> builtBy=<pid> ubt="..." lease="..." log="..."`
+plus one `BUILD-ERROR: <compiler error>` line each (`BUILD-OUTPUT:` lines, the end of UBT's output, when a failed
+build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`.
+
 They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON
 written atomically: `signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`, `currentMap`,
@@ -188,8 +201,14 @@ waiting on a hanging call (Epic's MCP endpoint runs on the game thread with no r
 ```json
 {"signal":"health","pid":21044,"updatedUtc":"2026-11-14T17:09:00.000Z","sessionStartUtc":"...",
  "gameThreadStallSeconds":0.03,"mcpPort":8000,"mcpListening":true,"shaderJobs":0,"assetCompilations":0,
- "slowTask":false,"slowTaskText":"","slowTaskSeconds":0,"modal":false,"modalTitle":"","modalSeconds":0}
+ "slowTask":false,"slowTaskText":"","slowTaskSeconds":0,"modal":false,"modalTitle":"","modalSeconds":0,
+ "build":{"lease":"C:/Projects/MyGame/Saved/VibeUE/Signals/build.json","status":"succeeded","pid":33876,"phase":"done",
+  "target":"MyGameEditor","config":"Development","startedUtc":"...","finishedUtc":"...","result":"Succeeded",
+  "exitCode":0,"errorCount":0}}
 ```
+
+`build` summarizes the build lease (see the build-only note above): `status` `none` when no build has been recorded,
+`abandoned` when the lease says `running` but its process is gone.
 
 `shaderJobs` / `assetCompilations` (-1 until first sampled) count the shader compile jobs and the assets still
 compiling in the background (textures, meshes, distance fields, Lumen cards). Above 0 the editor answers calls, but

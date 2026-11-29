@@ -5,8 +5,15 @@
 # unsaved packages; a clean editor is told to quit and exits on its own, an editor with unsaved work stops the
 # script with the list (exit 5) unless --force. Old logs are moved to Saved/Logs/Previous, not deleted.
 #
-# Exit codes: 0 done (ready, when waiting), 1 build or setup failure, 2 --wait-for-ready timed out, 3 the editor
-# exited before it was ready, 4 invalid --map, 5 refused to close a running editor, 6 --wait-for-idle timed out.
+# Build only (issue #721): --no-launch (alias --build-only) closes this project's editor only if one runs, builds, prints
+# the result and exits without launching. Every build holds a lease, Saved/VibeUE/Signals/build.json (state) with the
+# lock directory Saved/VibeUE/Signals/build.lock.d: a second invocation waits for it instead of starting a second UBT,
+# and reports the first one's result when nothing changed since that build started. The result is printed as one
+# "BUILD-RESULT: status=... exit=..." line plus "BUILD-ERROR: <compiler error>" lines.
+#
+# Exit codes: 0 done (ready, when waiting; built, with --no-launch), 1 build or setup failure, 2 --wait-for-ready timed
+# out, 3 the editor exited before it was ready, 4 invalid --map, 5 refused to close a running editor, 6 --wait-for-idle
+# timed out, 7 another invocation's build lease was not released in --lease-timeout seconds.
 set -euo pipefail
 
 mode="Development"
@@ -26,6 +33,8 @@ ready_timeout=180
 ready_max=3600
 idle_timeout=3600
 quit_timeout=120
+no_launch=false
+lease_timeout=3600
 
 usage() {
     cat <<'EOF'
@@ -37,6 +46,10 @@ Options:
   --clean                Remove project and plugin build artifacts before building.
   --strict-rebuild       Remove this plugin's build artifacts before building.
   --skip-build           Launch without building.
+  --no-launch            Build only (alias --build-only): close this project's editor if one runs (unsaved
+                         work still refuses, exit 5), build, print the result, exit 0 / 1 without launching.
+  --lease-timeout SEC    Wait this long for another invocation's build of this project (its lease
+                         Saved/VibeUE/Signals/build.json) before giving up with exit 7 (default: 3600).
   --map PATH             Map to open on launch (e.g. /Game/Maps/TrainingPool). Without it the
                          editor opens the project default map (issue #554).
   --port N               MCP port for the launched editor (-ModelContextProtocolPort=N). A second
@@ -73,6 +86,8 @@ while (($#)); do
         --clean) clean=true; shift ;;
         --strict-rebuild) strict_rebuild=true; shift ;;
         --skip-build) skip_build=true; shift ;;
+        --no-launch|--build-only) no_launch=true; shift ;;
+        --lease-timeout) lease_timeout="$2"; shift 2 ;;
         --stop-editor) stop_running=true; shift ;;
         --force) force=true; stop_running=true; shift ;;
         --port) port="$2"; shift 2 ;;
@@ -91,6 +106,20 @@ while (($#)); do
     esac
 done
 
+if [[ "$no_launch" == true ]]; then
+    if [[ "$skip_build" == true ]]; then
+        echo "ERROR: --no-launch with --skip-build has nothing to do." >&2
+        exit 1
+    fi
+    if [[ "$wait_ready" == true || -n "$map" || "$muted" == true ]]; then
+        echo "NOTE: --no-launch launches no editor; ignoring --wait-for-ready / --wait-for-idle / --map / --muted."
+    fi
+    wait_ready=false; wait_idle=false; map=""; muted=false
+fi
+if ! [[ "$lease_timeout" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --lease-timeout $lease_timeout is not a number of seconds." >&2
+    exit 1
+fi
 if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port > 65535)); then
     echo "ERROR: --port $port is not a valid TCP port." >&2
     exit 1
@@ -179,6 +208,164 @@ write_build_manifest() {
     printf '{"schema":"vibeue.build.v1","status":"%s","projectFile":"%s","engineRoot":"%s","target":"%s","platform":"%s","configuration":"%s","completedAtIso":%s,"exitCode":%s,"verdict":"%s","logPath":"","diagnostic":"%s"}\n' \
         "$status" "$project_path" "$engine_root" "$editor_target" "$platform" "$mode" "$completed" "$exit_code" "$status" "$diagnostic" > "$temp"
     mv -f -- "$temp" "$build_manifest"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Build lease (issue #721), same contract as BuildAndLaunchGame.ps1
+# ---------------------------------------------------------------------------------------------------------------
+# Saved/VibeUE/Signals/build.json says whether a build of this project is running, which invocation runs it and how the
+# last one ended. The lock is the directory Saved/VibeUE/Signals/build.lock.d (mkdir is atomic everywhere; flock is
+# not on macOS) holding the owner's pid; a lock whose owner is gone is taken over. An invocation that builds holds it
+# from before it closes the editor until its build has finished. A second invocation waits for it instead of starting
+# a parallel UBT; when the build it waited on finished meanwhile, for the same target and configuration, and no build
+# input changed after that build started (Signals/build.started is touched when it starts), it reports that build's
+# result instead of building again.
+build_lease="$signals_dir/build.json"
+build_lock="$signals_dir/build.lock.d"
+build_started_stamp="$signals_dir/build.started"
+build_output="$project_root/Saved/VibeUE/build-output.log"
+max_reported_errors=20
+holding_lock=false
+lease_status=""
+lease_started_utc=""
+lease_started_epoch=0
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/}"; s="${s//$'\n'/ }"
+    printf '%s' "$s"
+}
+
+# write_build_lease STATUS PHASE [EXIT_CODE RESULT ERROR_COUNT ERRORS_KIND ERRORS_FILE DIAGNOSTIC]. errorsTail is written
+# one element per line so that read_lease_errors can read it back without a JSON parser.
+write_build_lease() {
+    local status="$1" phase="$2" exit_code="${3:-null}" result="${4:-}" error_count="${5:-0}" errors_kind="${6:-none}"
+    local errors_file="${7:-}" diagnostic="${8:-}" finished="null" finished_epoch="null" seconds="null" launch=true
+    [[ "$no_launch" == true ]] && launch=false
+    if [[ "$status" != running ]]; then
+        finished_epoch="$(date +%s)"
+        finished="\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+        seconds="$((finished_epoch - lease_started_epoch))"
+    fi
+    mkdir -p -- "$signals_dir"
+    local temp="$build_lease.$$.tmp" line first=true
+    {
+        printf '{\n"schema": "vibeue.buildlease.v1",\n"status": "%s",\n"phase": "%s",\n"pid": %s,\n"host": "%s",\n' \
+            "$status" "$phase" "$$" "$(json_escape "$(hostname 2>/dev/null || echo unknown)")"
+        printf '"project": "%s",\n"target": "%s",\n"platform": "%s",\n"config": "%s",\n"launch": %s,\n' \
+            "$(json_escape "$project_path")" "$editor_target" "$platform" "$mode" "$launch"
+        printf '"startedUtc": "%s",\n"startedEpoch": %s,\n"finishedUtc": %s,\n"finishedEpoch": %s,\n"seconds": %s,\n' \
+            "$lease_started_utc" "$lease_started_epoch" "$finished" "$finished_epoch" "$seconds"
+        printf '"exitCode": %s,\n"result": "%s",\n"errorCount": %s,\n"errorsKind": "%s",\n"errorsTail": [\n' \
+            "$exit_code" "$(json_escape "$result")" "$error_count" "$errors_kind"
+        if [[ -n "$errors_file" && -f "$errors_file" ]]; then
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                [[ -n "$line" ]] || continue
+                if [[ "$first" == true ]]; then first=false; else printf ',\n'; fi
+                printf '"%s"' "$(json_escape "$line")"
+            done < "$errors_file"
+            [[ "$first" == true ]] || printf '\n'
+        fi
+        printf '],\n"diagnostic": "%s",\n"outputLog": "%s"\n}\n' "$(json_escape "$diagnostic")" "$(json_escape "$build_output")"
+    } > "$temp"
+    mv -f -- "$temp" "$build_lease"
+    lease_status="$status"
+}
+
+# The errorsTail elements of a lease written by write_build_lease, one per line.
+read_lease_errors() {
+    [[ -f "$1" ]] || return 0
+    sed -n '/^"errorsTail": \[/,/^\]/p' "$1" | sed '1d;$d' | sed 's/,$//; s/^"//; s/"$//; s/\\"/"/g; s/\\t/\t/g; s/\\\\/\\/g'
+}
+
+# Takes the lock: 0 taken, 1 held by a live process.
+try_build_lock() {
+    mkdir -p -- "$signals_dir"
+    if mkdir -- "$build_lock" 2>/dev/null; then
+        echo "$$" > "$build_lock/pid"
+        holding_lock=true
+        return 0
+    fi
+    local owner
+    owner="$(cat -- "$build_lock/pid" 2>/dev/null || true)"
+    # No pid yet: the owner is between its mkdir and its write; treat it as alive.
+    if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
+        echo "Taking over the build lock of PID $owner, which is no longer running."
+        rm -rf -- "$build_lock"
+        if mkdir -- "$build_lock" 2>/dev/null; then
+            echo "$$" > "$build_lock/pid"
+            holding_lock=true
+            return 0
+        fi
+    fi
+    return 1
+}
+
+release_build_lock() {
+    if [[ "$holding_lock" == true ]]; then
+        rm -rf -- "$build_lock"
+        holding_lock=false
+    fi
+}
+
+# On any exit: a lease this invocation left "running" (Ctrl+C, a failed command) is marked cancelled, then the lock goes.
+on_exit_release_lease() {
+    if [[ "$holding_lock" == true && "$lease_status" == running ]]; then
+        write_build_lease cancelled done null "" 0 none "" "The invocation stopped before its build finished." || true
+    fi
+    release_build_lock
+}
+trap on_exit_release_lease EXIT
+trap 'exit 130' INT TERM
+
+# Waits for the lock. Sets lease_waited (true/false) and lease_wait_start (epoch); returns 1 after --lease-timeout.
+enter_build_lease() {
+    lease_waited=false
+    lease_wait_start="$(date +%s)"
+    try_build_lock && return 0
+    lease_waited=true
+    local next_note=0 waited
+    while ! try_build_lock; do
+        waited=$(( $(date +%s) - lease_wait_start ))
+        if ((waited >= next_note)); then
+            echo "Another invocation holds the build lease of $project_name (PID $(json_field "$build_lease" pid), phase '$(json_field "$build_lease" phase)', started $(json_field "$build_lease" startedUtc)); waiting ($waited/$lease_timeout s)..."
+            next_note=$((next_note + 30))
+        fi
+        if ((waited >= lease_timeout)); then
+            echo "ERROR: the build lease $build_lease was not released within $lease_timeout s." >&2
+            return 1
+        fi
+        sleep 1
+    done
+    return 0
+}
+
+# The first build input under the project's Source and its plugins' Source folders newer than $1 (a file), or nothing.
+find_build_input_newer_than() {
+    local stamp="$1" dirs=() d
+    [[ "$project_path" -nt "$stamp" ]] && { echo "$project_path"; return 0; }
+    [[ -d "$project_root/Source" ]] && dirs+=("$project_root/Source")
+    while IFS= read -r -d '' d; do dirs+=("$d"); done < <(find "$project_root/Plugins" -mindepth 1 -maxdepth 3 \
+        \( -name Content -o -name Binaries -o -name Intermediate \) -prune -o \( -type d -name Source -print0 \) 2>/dev/null)
+    while IFS= read -r -d '' d; do dirs+=("$d"); done < <(find "$project_root/Plugins" -mindepth 2 -maxdepth 3 -name '*.uplugin' -print0 2>/dev/null)
+    ((${#dirs[@]})) || return 0
+    find "${dirs[@]}" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.inl' -o -name '*.c' \
+        -o -name '*.cc' -o -name '*.cs' -o -name '*.ispc' -o -name '*.uplugin' \) -newer "$stamp" -print 2>/dev/null | head -n 1 || true
+}
+
+# BUILD-RESULT line plus BUILD-ERROR (compiler errors) or BUILD-OUTPUT (end of the output) lines, from a lease file.
+write_build_report() {
+    local lease_file="$1" reused="$2" prefix=BUILD-ERROR ubt line
+    ubt="$(json_field "$lease_file" result)"; [[ -n "$ubt" ]] || ubt=none
+    [[ "$(json_field "$lease_file" errorsKind)" == outputTail ]] && prefix=BUILD-OUTPUT
+    printf 'BUILD-RESULT: status=%s exit=%s target=%s config=%s seconds=%s errors=%s reused=%s builtBy=%s ubt="%s" lease="%s" log="%s"\n' \
+        "$(json_field "$lease_file" status)" "$(json_field "$lease_file" exitCode)" "$(json_field "$lease_file" target)" \
+        "$(json_field "$lease_file" config)" "$(json_field "$lease_file" seconds)" "$(json_field "$lease_file" errorCount)" \
+        "$reused" "$(json_field "$lease_file" pid)" "$ubt" "$build_lease" "$build_output"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && printf '%s: %s\n' "$prefix" "$line"
+    done < <(read_lease_errors "$lease_file")
+    return 0
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -347,8 +534,15 @@ stop_editors() {
     while IFS= read -r pid; do
         [[ -n "$pid" ]] || continue
         echo "Closing the editor for $project_name (PID $pid)..."
-        close_editor "$pid" || exit 5
+        if ! close_editor "$pid"; then
+            if [[ "$holding_lock" == true ]]; then
+                write_build_lease refused done 5 "" 0 none "" "An editor of the project (PID $pid) has unsaved packages or could not be asked to quit; nothing was built."
+            fi
+            exit 5
+        fi
     done <<< "$pids"
+    [[ "$no_launch" == true ]] && echo "--no-launch: the closed editor is not relaunched."
+    return 0
 }
 
 remove_artifacts() {
@@ -436,6 +630,43 @@ echo "Project: $project_path"
 echo "Engine:  $engine_root"
 echo "Mode:    $mode"
 
+# The lease comes first, before any editor is closed: two invocations never close editors or run UBT at the same time.
+# A launch with --skip-build also waits for a running build (the editor would load half-written modules), then lets go.
+enter_build_lease || exit 7
+reused_build=false
+if [[ "$lease_waited" == true && "$skip_build" == false && "$clean" == false && "$strict_rebuild" == false ]]; then
+    other_status="$(json_field "$build_lease" status)"
+    other_finished="$(json_field "$build_lease" finishedEpoch)"
+    if [[ ( "$other_status" == succeeded || "$other_status" == failed ) && "$other_finished" =~ ^[0-9]+$ ]] &&
+       ((other_finished >= lease_wait_start)) && [[ "$(json_field "$build_lease" target)" == "$editor_target" &&
+       "$(json_field "$build_lease" config)" == "$mode" && -f "$build_started_stamp" ]]; then
+        changed_input="$(find_build_input_newer_than "$build_started_stamp")" || true
+        if [[ -n "$changed_input" ]]; then
+            echo "The build that finished while waiting (PID $(json_field "$build_lease" pid)) started before $changed_input changed: building again."
+        else
+            reused_build=true
+        fi
+    fi
+fi
+if [[ "$skip_build" == true || "$reused_build" == true ]]; then release_build_lock; fi
+
+if [[ "$reused_build" == true ]]; then
+    echo "Reusing the build of PID $(json_field "$build_lease" pid) that finished while this invocation waited ($other_status); no second UBT run."
+    write_build_report "$build_lease" true
+    if [[ "$other_status" != succeeded ]]; then
+        echo "Build failed (built by PID $(json_field "$build_lease" pid))! Exit code: $(json_field "$build_lease" exitCode)" >&2
+        exit 1
+    fi
+    [[ "$no_launch" == true ]] && exit 0
+fi
+
+if [[ "$holding_lock" == true ]]; then
+    lease_started_epoch="$(date +%s)"
+    lease_started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    touch -- "$build_started_stamp"
+    write_build_lease running closing-editors
+fi
+
 stop_editors
 
 if [[ "$clean" == true ]]; then
@@ -447,17 +678,55 @@ elif [[ "$strict_rebuild" == true ]]; then
     remove_artifacts "$script_dir/Binaries" "$script_dir/Intermediate"
 fi
 
-if [[ "$skip_build" == false ]]; then
+if [[ "$skip_build" == false && "$reused_build" == false ]]; then
     write_build_manifest running null
-    if "$build_script" "$editor_target" "$platform" "$mode" "${target_args[@]}" -waitmutex; then
-        write_build_manifest succeeded 0
-    else
-        code=$?
-        write_build_manifest failed "$code" "UnrealBuildTool returned a non-zero exit code."
-        exit "$code"
+    write_build_lease running compiling
+    # UBT's output goes to the terminal and to Saved/VibeUE/build-output.log (readable while the build runs); its
+    # "Result:" line and the compiler errors go into build.json and the BUILD-RESULT report.
+    mkdir -p -- "$(dirname -- "$build_output")"
+    set +e
+    "$build_script" "$editor_target" "$platform" "$mode" "${target_args[@]}" -waitmutex 2>&1 | tee "$build_output"
+    code="${PIPESTATUS[0]}"
+    set -e
+    ubt_result="$(sed -n 's/^[[:space:]]*Result:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$build_output" | tail -n 1)"
+    # MSVC / linker ("error C2065:", "fatal error LNK1104:"), clang and UHT ("file:12: error:", "file(12): Error:").
+    errors_file="$(mktemp)"
+    { grep -Ei '((^|[^A-Za-z])(fatal[[:space:]]+)?error[[:space:]]+[A-Za-z]{1,4}[0-9]{2,5}[[:space:]]*:|:[[:space:]]*(fatal[[:space:]]+)?error[[:space:]]*:)' "$build_output" || true; } |
+        sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | awk '!seen[$0]++' > "$errors_file.all"
+    error_count="$(wc -l < "$errors_file.all" | tr -d ' ')"
+    head -n "$max_reported_errors" "$errors_file.all" > "$errors_file"
+    errors_kind=none
+    if ((error_count > 0)); then
+        errors_kind=compiler
+    elif ((code != 0)); then
+        # No compiler error to show (UBT refused, a missing SDK...): the end of the output says why.
+        errors_kind=outputTail
+        grep -v '^[[:space:]]*$' "$build_output" | tail -n 15 > "$errors_file" || true
     fi
+    if ((code != 0)); then
+        write_build_manifest failed "$code" "UnrealBuildTool returned a non-zero exit code."
+        write_build_lease failed done "$code" "$ubt_result" "$error_count" "$errors_kind" "$errors_file" "UnrealBuildTool returned exit code $code."
+        rm -f -- "$errors_file" "$errors_file.all"
+        release_build_lock
+        echo "Build failed! Exit code: $code" >&2
+        write_build_report "$build_lease" false
+        exit 1
+    fi
+    write_build_manifest succeeded 0
+    write_build_lease succeeded done 0 "$ubt_result" "$error_count" "$errors_kind" "$errors_file"
+    rm -f -- "$errors_file" "$errors_file.all"
+    release_build_lock
+    write_build_report "$build_lease" false
+elif [[ "$reused_build" == true ]]; then
+    echo "Build reused from PID $(json_field "$build_lease" pid); launching."
 else
     write_build_manifest skipped null "Build was skipped by caller; this is not compile verification."
+fi
+release_build_lock
+
+if [[ "$no_launch" == true ]]; then
+    echo "=== --no-launch: built, no editor launched ==="
+    exit 0
 fi
 
 rotate_logs

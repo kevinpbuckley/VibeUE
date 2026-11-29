@@ -6,14 +6,27 @@
 # packages; a clean editor is told to quit and exits on its own (no kill), an editor with unsaved work stops the
 # script with the list (exit 5) unless -Force. Old logs are moved to Saved/Logs/Previous, not deleted.
 #
-# Exit codes: 0 done (ready, when waiting), 1 build or setup failure, 2 -WaitForReady timed out, 3 the editor exited
-# before it was ready, 4 invalid -Map, 5 refused to close a running editor (unsaved work, or it would not quit),
-# 6 -WaitForIdle timed out.
+# Build only (issue #721): -NoLaunch (alias -BuildOnly) closes this project's editor only if one runs, builds, prints
+# the result and exits without launching anything. Every build holds a lease, Saved/VibeUE/Signals/build.json (state)
+# with Saved/VibeUE/Signals/build.lock (the lock): a second invocation waits for it instead of starting a second UBT,
+# and reports the first one's result when nothing changed since that build started. The result is printed as one
+# "BUILD-RESULT: status=... exit=..." line plus "BUILD-ERROR: <compiler error>" lines.
+#
+# Exit codes: 0 done (ready, when waiting; built, with -NoLaunch), 1 build or setup failure, 2 -WaitForReady timed
+# out, 3 the editor exited before it was ready, 4 invalid -Map, 5 refused to close a running editor (unsaved work, or
+# it would not quit), 6 -WaitForIdle timed out, 7 another invocation's build lease was not released in -LeaseTimeoutSec.
 
 param(
     [string]$Mode = "Development",
     [switch]$Clean,
     [switch]$SkipBuild,
+    # Build only (issue #721): close this project's editor if one runs (with the unsaved-work refusal, exit 5), build,
+    # record the result and exit 0 (succeeded) or 1 (failed) without launching an editor. With no editor of the project
+    # running nothing else is touched (no helper processes closed, Saved/Logs left alone).
+    [Alias("BuildOnly")][switch]$NoLaunch,
+    # Seconds to wait for another invocation's build of this project (its lease, Saved/VibeUE/Signals/build.json)
+    # before giving up with exit 7.
+    [int]$LeaseTimeoutSec = 3600,
     # Force a full recompile of the VibeUE plugin under strict settings.
     # Strict compilation (warnings-as-errors / deprecation-as-error) is enforced
     # module-wide via VibeUE.Build.cs (bWarningsAsErrors = true), so every build is
@@ -323,6 +336,23 @@ $projectPath = $uprojectFile.FullName
 $projectName = $uprojectFile.BaseName
 $projectRoot = $uprojectFile.DirectoryName
 
+if ($NoLaunch) {
+    if ($SkipBuild) {
+        Write-Host "ERROR: -NoLaunch with -SkipBuild has nothing to do." -ForegroundColor Red
+        exit 1
+    }
+    $ignored = @()
+    if ($WaitForReady -or $WaitForIdle) { $ignored += "-WaitForReady / -WaitForIdle" }
+    if ($Map) { $ignored += "-Map" }
+    if ($Muted) { $ignored += "-Muted" }
+    if ($ignored.Count -gt 0) {
+        Write-Host "NOTE: -NoLaunch launches no editor; ignoring $($ignored -join ', ')." -ForegroundColor Gray
+    }
+    $WaitForReady = $false
+    $WaitForIdle = $false
+    $Map = ""
+    $Muted = $false
+}
 if ($WaitForIdle) { $WaitForReady = $true }
 if ($Port -lt 0 -or $Port -gt 65535) {
     Write-Host "ERROR: -Port $Port is not a valid TCP port." -ForegroundColor Red
@@ -732,6 +762,209 @@ function Close-Editor($Process) {
     return $false
 }
 
+# ============================================================================
+# Build lease (issue #721)
+# ============================================================================
+# Saved/VibeUE/Signals/build.json says whether a build of this project is running, which invocation runs it and how
+# the last one ended. Saved/VibeUE/Signals/build.lock is the lock itself: an invocation that builds holds it open with
+# no sharing from before it closes the editor until its build has finished and build.json says how. Windows releases
+# the handle when the process ends, so a crashed or killed invocation leaves no lock behind (its build.json may still
+# say "running"; the editor's health file then reports the build as "abandoned"). A second invocation waits for the
+# lock instead of starting a parallel UBT; when the build it waited on finished meanwhile, for the same target and
+# configuration, and no build input changed after that build started, it reports that build's result instead of
+# building again. last-build.json (WorkflowService.get_environment) still records the last real build only.
+$signalsDir = Join-Path $projectRoot "Saved\VibeUE\Signals"
+$buildLeasePath = Join-Path $signalsDir "build.json"
+$buildLockPath = Join-Path $signalsDir "build.lock"
+$buildOutputPath = Join-Path $projectRoot "Saved\VibeUE\build-output.log"
+$script:BuildLock = $null
+$script:LeaseState = $null
+$MaxReportedErrors = 20
+
+# Writes JSON (UTF-8 without a BOM, for jq and Python's json) with write-then-replace, so a reader never sees a partial
+# file. A reader holding the file open makes the replace fail for a moment: retried.
+function Save-JsonFileAtomic([string]$Path, $Payload) {
+    $temp = "$Path.$PID.tmp"
+    [IO.File]::WriteAllText($temp, ($Payload | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+    for ($i = 0; $i -lt 50; $i++) {
+        try {
+            if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp, $Path, [NullString]::Value) } else { [IO.File]::Move($temp, $Path) }
+            return
+        } catch { Start-Sleep -Milliseconds 100 }
+    }
+    Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+    Write-Host "WARNING: could not write $Path" -ForegroundColor Yellow
+}
+
+# A timestamp from build.json as UTC (Windows PowerShell keeps it a string, PowerShell 7 may already parse it).
+function ConvertTo-UtcTime($Value) {
+    if (-not $Value) { return $null }
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime() }
+    try { return [DateTime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } catch { return $null }
+}
+
+# Records this invocation's build state in build.json. The first call fills in who, what and when.
+function Write-BuildLease([string]$Status, [string]$Phase, [hashtable]$Fields = @{}) {
+    if (-not $script:LeaseState) {
+        $script:LeaseState = [ordered]@{
+            schema = "vibeue.buildlease.v1"
+            status = $Status
+            phase = $Phase
+            pid = $PID
+            host = $env:COMPUTERNAME
+            project = $projectPath
+            target = $editorTarget
+            platform = "Win64"
+            config = $Mode
+            command = "Build.bat $editorTarget Win64 $Mode $quotedTargetArgs -waitmutex"
+            launch = -not [bool]$NoLaunch
+            startedUtc = [DateTime]::UtcNow.ToString("o")
+            finishedUtc = $null
+            seconds = $null
+            exitCode = $null
+            result = ""
+            errorCount = 0
+            errorsKind = "none"
+            errorsTail = @()
+            diagnostic = ""
+            outputLog = $buildOutputPath
+        }
+    }
+    $script:LeaseState.status = $Status
+    $script:LeaseState.phase = $Phase
+    foreach ($key in $Fields.Keys) { $script:LeaseState[$key] = $Fields[$key] }
+    if ($Status -ne "running" -and -not $script:LeaseState.finishedUtc) {
+        $finished = [DateTime]::UtcNow
+        $script:LeaseState.finishedUtc = $finished.ToString("o")
+        $started = ConvertTo-UtcTime $script:LeaseState.startedUtc
+        if ($started) { $script:LeaseState.seconds = [math]::Round(($finished - $started).TotalSeconds, 1) }
+    }
+    Save-JsonFileAtomic $buildLeasePath $script:LeaseState
+}
+
+# Opens build.lock with no sharing. $true: this invocation holds the lease; $false: another process holds it.
+function Open-BuildLock {
+    New-Item -ItemType Directory -Path $signalsDir -Force | Out-Null
+    try {
+        $script:BuildLock = [IO.File]::Open($buildLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        return $true
+    } catch {
+        $inner = $_.Exception
+        while ($inner.InnerException) { $inner = $inner.InnerException }
+        # ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION: someone else holds it. Anything else is a real failure.
+        if ($inner.HResult -eq -2147024864 -or $inner.HResult -eq -2147024863) { return $false }
+        throw
+    }
+}
+
+function Close-BuildLock {
+    if ($script:BuildLock) {
+        $script:BuildLock.Dispose()
+        $script:BuildLock = $null
+    }
+}
+
+# Waits until this invocation holds the lock. Returns $null after -LeaseTimeoutSec, otherwise
+# @{ Waited = <bool>; WaitStartUtc = <when the wait began>; Lease = <build.json as found once the lock was ours> }.
+function Enter-BuildLease {
+    if (Open-BuildLock) { return @{ Waited = $false; WaitStartUtc = $null; Lease = $null } }
+    $waitStart = [DateTime]::UtcNow
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $nextNote = 0
+    while (-not (Open-BuildLock)) {
+        if ($clock.Elapsed.TotalSeconds -ge $nextNote) {
+            $holder = Read-JsonFile $buildLeasePath
+            $who = if ($holder -and $holder.status -eq "running") {
+                "PID $($holder.pid), $($holder.target) $($holder.config), phase '$($holder.phase)', started $($holder.startedUtc)"
+            } else { "build.json not written yet" }
+            Write-Host "Another invocation holds the build lease of $projectName ($who); waiting ($([int]$clock.Elapsed.TotalSeconds)/$LeaseTimeoutSec s)..." -ForegroundColor Yellow
+            $nextNote += 30
+        }
+        if ($clock.Elapsed.TotalSeconds -ge $LeaseTimeoutSec) {
+            Write-Host "ERROR: the build lease $buildLeasePath was not released within $LeaseTimeoutSec s." -ForegroundColor Red
+            return $null
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return @{ Waited = $true; WaitStartUtc = $waitStart; Lease = (Read-JsonFile $buildLeasePath) }
+}
+
+# The first build input (C++, C#, .uplugin, .uproject) under the project's Source and its plugins' Source folders that
+# changed after $SinceUtc, or $null.
+function Find-BuildInputChangedSince([DateTime]$SinceUtc) {
+    if ((Get-Item -LiteralPath $projectPath).LastWriteTimeUtc -gt $SinceUtc) { return $projectPath }
+    $roots = @(Join-Path $projectRoot "Source")
+    $pluginRoot = Join-Path $projectRoot "Plugins"
+    foreach ($plugin in @(Get-ChildItem -LiteralPath $pluginRoot -Directory -ErrorAction SilentlyContinue)) {
+        $roots += $plugin.FullName
+        # Plugins grouped one level deeper (Plugins/<Group>/<Plugin>).
+        foreach ($nested in @(Get-ChildItem -LiteralPath $plugin.FullName -Directory -ErrorAction SilentlyContinue)) {
+            if ($nested.Name -notin @("Source", "Content", "Binaries", "Intermediate", "Resources", "Config", "Saved")) { $roots += $nested.FullName }
+        }
+    }
+    $inputs = @("*.cpp", "*.h", "*.hpp", "*.inl", "*.c", "*.cc", "*.cs", "*.ispc")
+    foreach ($root in $roots) {
+        foreach ($uplugin in @(Get-ChildItem -LiteralPath $root -Filter "*.uplugin" -File -ErrorAction SilentlyContinue)) {
+            if ($uplugin.LastWriteTimeUtc -gt $SinceUtc) { return $uplugin.FullName }
+        }
+        $source = if ((Split-Path $root -Leaf) -eq "Source") { $root } else { Join-Path $root "Source" }
+        if (-not (Test-Path -LiteralPath $source)) { continue }
+        $changed = Get-ChildItem -LiteralPath $source -Recurse -File -Include $inputs -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -gt $SinceUtc } | Select-Object -First 1
+        if ($changed) { return $changed.FullName }
+    }
+    return $null
+}
+
+# The parseable result (issue #721): one BUILD-RESULT line, then one BUILD-ERROR line per compiler error (or
+# BUILD-OUTPUT lines, the end of UBT's output, when a failed build printed no compiler error).
+function Write-BuildReport($Lease, [bool]$Reused) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ubt = if ($Lease.result) { [string]$Lease.result } else { "none" }
+    $seconds = if ($null -ne $Lease.seconds) { ([double]$Lease.seconds).ToString("0.0", $inv) } else { "0.0" }
+    $exitCode = if ($null -ne $Lease.exitCode) { $Lease.exitCode } else { -1 }
+    Write-Output ("BUILD-RESULT: status={0} exit={1} target={2} config={3} seconds={4} errors={5} reused={6} builtBy={7} ubt=`"{8}`" lease=`"{9}`" log=`"{10}`"" -f
+        $Lease.status, $exitCode, $Lease.target, $Lease.config, $seconds, [int]$Lease.errorCount,
+        $(if ($Reused) { "true" } else { "false" }), $Lease.pid, $ubt, $buildLeasePath, $Lease.outputLog)
+    $prefix = if ($Lease.errorsKind -eq "outputTail") { "BUILD-OUTPUT" } else { "BUILD-ERROR" }
+    foreach ($line in @($Lease.errorsTail)) { if ($line) { Write-Output "${prefix}: $line" } }
+}
+
+# The lease comes first, before any editor is closed: two invocations never close editors or run UBT at the same time.
+# A launch with -SkipBuild also waits for a running build (the editor would load half-written modules), then lets go.
+$lease = Enter-BuildLease
+if (-not $lease) { exit 7 }
+$reusedBuild = $null
+if ($lease.Waited -and -not $SkipBuild) {
+    $other = $lease.Lease
+    $otherFinished = ConvertTo-UtcTime $other.finishedUtc
+    $otherStarted = ConvertTo-UtcTime $other.startedUtc
+    if ($other -and $other.status -in @("succeeded", "failed") -and $otherFinished -and $otherStarted -and
+        $otherFinished -ge $lease.WaitStartUtc -and $other.target -eq $editorTarget -and $other.config -eq $Mode -and
+        -not $Clean -and -not $StrictRebuild) {
+        $changedInput = Find-BuildInputChangedSince $otherStarted
+        if ($changedInput) {
+            Write-Host "The build that finished while waiting (PID $($other.pid)) started before $changedInput changed: building again." -ForegroundColor Yellow
+        } else {
+            $reusedBuild = $other
+        }
+    }
+}
+if ($SkipBuild -or $reusedBuild) { Close-BuildLock }
+
+if ($reusedBuild) {
+    Write-Host "Reusing the build of PID $($reusedBuild.pid) that finished while this invocation waited ($($reusedBuild.status)); no second UBT run." -ForegroundColor Cyan
+    Write-BuildReport $reusedBuild $true
+    if ($reusedBuild.status -ne "succeeded") {
+        Write-Host "Build failed (built by PID $($reusedBuild.pid))! Exit code: $($reusedBuild.exitCode)" -ForegroundColor Red
+        exit 1
+    }
+    if ($NoLaunch) { exit 0 }
+}
+
+try {
+if ($script:BuildLock) { Write-BuildLease "running" "closing-editors" }
+
 $allEditors = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "UnrealEditor*" })
 $ownEditors = @($allEditors | Where-Object { Test-OwnEditor $_ })
 $foreignEditors = @($allEditors | Where-Object { $ownEditors.Id -notcontains $_.Id })
@@ -742,15 +975,22 @@ foreach ($f in $foreignEditors) {
 if ($ownEditors.Count -gt 0) {
     foreach ($editor in $ownEditors) {
         if ($editor.HasExited) { continue }
-        if (-not (Close-Editor $editor)) { exit 5 }
+        if (-not (Close-Editor $editor)) {
+            if ($script:BuildLock) {
+                Write-BuildLease "refused" "done" @{ exitCode = 5; diagnostic = "An editor of the project (PID $($editor.Id)) has unsaved packages or could not be asked to quit; nothing was built." }
+            }
+            exit 5
+        }
     }
     Write-Host "All of $projectName's editors are closed." -ForegroundColor Green
+    if ($NoLaunch) { Write-Host "-NoLaunch: the closed editor is not relaunched." -ForegroundColor Gray }
 } else {
     Write-Host "No running Unreal Engine processes of $projectName found." -ForegroundColor Gray
 }
 
 # Shared helpers have no unsaved state: closed (then killed) as before, and only when no other project's editor uses them.
-if ($foreignEditors.Count -eq 0) {
+# -NoLaunch leaves them alone (it touches nothing but this project's editor and build).
+if ($foreignEditors.Count -eq 0 -and -not $NoLaunch) {
     $helpers = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ProcessName -like "CrashReportClient*" -or
         $_.ProcessName -eq "UnrealTraceServer" -or
@@ -793,9 +1033,10 @@ if ($StrictRebuild -and -not $Clean) {
 }
 
 # Build the project
-if (-not $SkipBuild) {
+if (-not $SkipBuild -and -not $reusedBuild) {
     Write-Host "Building $projectName in $Mode mode (strict: warnings-as-errors via VibeUE.Build.cs)..." -ForegroundColor Yellow
     Write-BuildManifest "running" $null
+    Write-BuildLease "running" "compiling"
 
     # UBT refuses to build while ANY editor of this engine install has a Live Coding session (the mutex is
     # keyed on the engine's UnrealEditor.exe). This project's editors are closed by now, so a remaining
@@ -805,18 +1046,83 @@ if (-not $SkipBuild) {
         Write-Host "Another project's editor is running: building with -NoHotReloadFromIDE" -ForegroundColor Gray
         $ubtExtra += "-NoHotReloadFromIDE"
     }
-    & $buildBat $editorTarget Win64 $Mode @targetArgs -waitmutex @ubtExtra
 
-    if ($LASTEXITCODE -ne 0) {
-        Write-BuildManifest "failed" $LASTEXITCODE "UnrealBuildTool returned a non-zero exit code."
-        Write-Host "Build failed! Exit code: $LASTEXITCODE" -ForegroundColor Red
+    # UBT's output goes to the console as before and to Saved/VibeUE/build-output.log (written as it comes, readable
+    # while the build runs); its "Result:" line and the compiler errors go into build.json and the BUILD-RESULT report.
+    New-Item -ItemType Directory -Path (Split-Path $buildOutputPath -Parent) -Force | Out-Null
+    $outputWriter = New-Object IO.StreamWriter($buildOutputPath, $false, (New-Object Text.UTF8Encoding($false)))
+    $outputWriter.AutoFlush = $true
+    $ubtResult = ""
+    $compilerErrors = New-Object Collections.Generic.List[string]
+    $errorCount = 0
+    $recentLines = New-Object Collections.Generic.Queue[string]
+    # MSVC / linker ("error C2065:", "fatal error LNK1104:"), clang and UHT ("file:12: error:", "file(12): Error:").
+    $errorPattern = '(?i)(\b(fatal\s+)?error\s+[A-Z]{1,4}\d{2,5}\s*:|:\s*(fatal\s+)?error\s*:)'
+    try {
+        & $buildBat $editorTarget Win64 $Mode @targetArgs -waitmutex @ubtExtra 2>&1 | ForEach-Object {
+            $line = "$_"
+            Write-Host $line
+            $outputWriter.WriteLine($line)
+            $resultMatch = [regex]::Match($line, '^\s*Result:\s*(.+?)\s*$')
+            if ($resultMatch.Success) { $ubtResult = $resultMatch.Groups[1].Value }
+            if ($line -match $errorPattern) {
+                $trimmed = $line.Trim()
+                if (-not $compilerErrors.Contains($trimmed)) {
+                    $errorCount++
+                    if ($compilerErrors.Count -lt $MaxReportedErrors) { $compilerErrors.Add($trimmed) }
+                }
+            }
+            if ($line.Trim()) {
+                $recentLines.Enqueue($line.TrimEnd())
+                while ($recentLines.Count -gt 15) { [void]$recentLines.Dequeue() }
+            }
+        }
+        $buildExit = $LASTEXITCODE
+    } finally {
+        $outputWriter.Dispose()
+    }
+
+    $leaseFields = @{ exitCode = $buildExit; result = $ubtResult; errorCount = $errorCount; errorsKind = "none"; errorsTail = @() }
+    if ($compilerErrors.Count -gt 0) {
+        $leaseFields.errorsKind = "compiler"
+        $leaseFields.errorsTail = @($compilerErrors)
+    } elseif ($buildExit -ne 0) {
+        # No compiler error to show (UBT refused, a missing SDK, a Live Coding session...): the end of the output says why.
+        $leaseFields.errorsKind = "outputTail"
+        $leaseFields.errorsTail = @($recentLines)
+    }
+    if ($buildExit -ne 0) {
+        $leaseFields.diagnostic = "UnrealBuildTool returned exit code $buildExit."
+        Write-BuildManifest "failed" $buildExit "UnrealBuildTool returned a non-zero exit code."
+        Write-BuildLease "failed" "done" $leaseFields
+        Close-BuildLock
+        Write-Host "Build failed! Exit code: $buildExit" -ForegroundColor Red
+        Write-BuildReport $script:LeaseState $false
         exit 1
     }
     Write-BuildManifest "succeeded" 0
+    Write-BuildLease "succeeded" "done" $leaseFields
+    Close-BuildLock
     Write-Host "Build completed successfully!" -ForegroundColor Green
+    Write-BuildReport $script:LeaseState $false
+} elseif ($reusedBuild) {
+    Write-Host "Build reused from PID $($reusedBuild.pid); launching." -ForegroundColor Yellow
 } else {
     Write-BuildManifest "skipped" $null "Build was skipped by caller; this is not compile verification."
     Write-Host "Skipping build..." -ForegroundColor Yellow
+}
+} finally {
+    # Ctrl+C, an exception or an exit before the build ended: never leave build.json saying "running" for a lock
+    # nobody holds.
+    if ($script:BuildLock -and $script:LeaseState -and $script:LeaseState.status -eq "running") {
+        Write-BuildLease "cancelled" "done" @{ diagnostic = "The invocation stopped before its build finished." }
+    }
+    Close-BuildLock
+}
+
+if ($NoLaunch) {
+    Write-Host "=== -NoLaunch: built, no editor launched ===" -ForegroundColor Green
+    exit 0
 }
 
 # ============================================================================
