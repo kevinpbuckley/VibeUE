@@ -27,9 +27,13 @@
 #include "UObject/ReferencerFinder.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectHash.h"
 #include "BlueprintActionDatabase.h"   // A13 false-refusal fix: clear transient node spawners like the engine's own delete path
 #include "BlueprintAssetHandler.h"     // A13: engine fallback for a non-Blueprint asset that still owns a UBlueprint
 #include "Engine/Blueprint.h"          // A13: complete UBlueprint type for the UBlueprint* -> UObject* base conversion above
+#include "Engine/Level.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
 #include "UObject/GCObject.h"          // A13: UGCObjectReferencer — the native GC root a Python global appears as (refusal signal)
 #include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
@@ -624,14 +628,60 @@ FUnattendedDeleteResult UAssetDiscoveryService::DeleteAssetUnattended(const FStr
 
 	// The registry lags a freshly saved referencer (a montage built on this clip seconds ago is
 	// not in its dependency map yet), so also ask memory: every loaded asset package that holds
-	// a pointer to this object counts. Transient / compiled-in outers are the Python wrapper and
-	// the editor itself, not references worth refusing over.
-	const TArray<UObject*> Referencees = { Asset };
-	for (UObject* Referencer : FReferencerFinder::GetAllReferencers(Referencees, nullptr))
+	// a pointer to this object or its owned subobjects counts.
+	TArray<UObject*> Referencees;
+	GetObjectsWithOuter(Asset, Referencees);
+	Referencees.Add(Asset);
+	if (const UBlueprint* Blueprint = Cast<UBlueprint>(Asset))
 	{
-		UPackage* Package = Referencer ? Referencer->GetOutermost() : nullptr;
-		if (!Package || Package == Asset->GetOutermost() || Package == GetTransientPackage() || Package->HasAnyPackageFlags(PKG_CompiledIn))
+		if (Blueprint->GeneratedClass)
 		{
+			Referencees.Add(Blueprint->GeneratedClass);
+		}
+	}
+	// Match the engine's delete check: weak caches such as Blueprint
+	// CachedDependents do not keep an asset alive. Strong references to a
+	// Blueprint's generated class still count, including unsaved child assets.
+	for (UObject* Referencer : FReferencerFinder::GetAllReferencers(
+		Referencees, nullptr, EReferencerFinderFlags::SkipWeakReferences))
+	{
+		if (!IsValid(Referencer))
+		{
+			continue;
+		}
+		UPackage* Package = Referencer->GetOutermost();
+		if (!Package || Package == Asset->GetOutermost())
+		{
+			continue;
+		}
+		// Unsaved editor maps use transient package paths. Their placed actors still
+		// own references which a non-forced delete must preserve.
+		AActor* Actor = Cast<AActor>(Referencer);
+		if (!Actor) Actor = Referencer->GetTypedOuter<AActor>();
+		UWorld* EditorWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (IsValid(Actor) && !Actor->IsTemplate() && EditorWorld
+			&& EditorWorld->WorldType == EWorldType::Editor && Actor->GetWorld() == EditorWorld
+			&& Actor->GetLevel() && Actor->GetLevel()->Actors.Contains(Actor))
+		{
+			Result.Referencers.AddUnique(Referencer->GetPathName());
+			continue;
+		}
+		if (Package == GetTransientPackage())
+		{
+			continue;
+		}
+		if (Package->HasAnyPackageFlags(PKG_CompiledIn))
+		{
+			// A native class default or one of its subobjects can hold the asset
+			// without appearing in the asset registry.
+			for (UObject* Outer = Referencer; Outer && Outer != Package; Outer = Outer->GetOuter())
+			{
+				if (Outer->HasAnyFlags(RF_ClassDefaultObject))
+				{
+					Result.Referencers.AddUnique(Referencer->GetPathName());
+					break;
+				}
+			}
 			continue;
 		}
 		const FString ReferencerPackage = Package->GetName();

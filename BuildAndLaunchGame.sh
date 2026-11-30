@@ -102,7 +102,7 @@ if ((${#target_files[@]} == 0)); then
     editor_target="UnrealEditor"
     target_args=(-Project="$project_path")
 fi
-for target_file in "${target_files[@]}"; do
+for target_file in ${target_files[@]+"${target_files[@]}"}; do
     if [[ "$(<"$target_file")" =~ class[[:space:]]+([A-Za-z0-9_]+)EditorTarget[[:space:]]*:[[:space:]]*TargetRules ]]; then
         editor_target="${BASH_REMATCH[1]}Editor"
         break
@@ -121,9 +121,38 @@ write_build_manifest() {
     mv -f -- "$temp" "$build_manifest"
 }
 
+# True when a process's argument string names this .uproject as a whole argument (or as the value of
+# -opt=PATH). The path is compared literally: it may hold regex or glob characters (. + ( ) [ * ?), and a
+# project whose path merely ends or begins with this one's (/backup/home/u/Game/Game.uproject,
+# .../Game.uproject.orig) or differs only where a regex '.' would match (My.Game vs My-Game) is not ours.
+names_this_project() {
+    local padded=" $1 " before after
+    for before in ' ' '=' '"' "'"; do
+        for after in ' ' '"' "'"; do
+            [[ "$padded" == *"$before$project_path$after"* ]] && return 0
+        done
+    done
+    return 1
+}
+
+# PIDs of this project's editors (UnrealEditor, UnrealEditor-Cmd, ...), one per line. Only processes whose
+# EXECUTABLE is UnrealEditor* are considered (Linux comm is the name cut to 15 characters, macOS comm is the
+# full path), so a shell, tail or IDE whose command line mentions the editor and the project is left alone.
+# Editors of other projects are never touched, like BuildAndLaunchGame.ps1.
+own_editor_pids() {
+    local pid comm args
+    while read -r pid comm; do
+        [[ -n "$pid" && -n "$comm" ]] || continue
+        [[ "${comm##*/}" == UnrealEditor* ]] || continue
+        args="$(ps -o args= -p "$pid" 2>/dev/null)" || continue
+        names_this_project "$args" && echo "$pid"
+    done < <(ps -Ao pid=,comm= 2>/dev/null)
+    return 0
+}
+
 stop_editor() {
     local pids
-    pids="$(pgrep -f "UnrealEditor.*$project_path" || true)"
+    pids="$(own_editor_pids)"
     [[ -z "$pids" ]] && return
 
     if [[ "$stop_running" != true ]]; then
@@ -143,7 +172,7 @@ stop_editor() {
     done <<< "$pids"
     for _ in {1..15}; do
         sleep 1
-        pids="$(pgrep -f "UnrealEditor.*$project_path" || true)"
+        pids="$(own_editor_pids)"
         [[ -z "$pids" ]] && return
     done
     echo "Editor did not exit gracefully; terminating it."
@@ -177,7 +206,8 @@ fi
 
 if [[ "$skip_build" == false ]]; then
     write_build_manifest running null
-    if "$build_script" "$editor_target" "$platform" "$mode" "${target_args[@]}" -waitmutex; then
+    # Another project's editor can make UBT choose hot reload for this engine installation.
+    if "$build_script" "$editor_target" "$platform" "$mode" "${target_args[@]}" -waitmutex -NoHotReloadFromIDE; then
         write_build_manifest succeeded 0
     else
         code=$?
