@@ -60,13 +60,17 @@ rot = unreal.Rotator(roll=0.0,
 When the user asks to **create a new level** (especially "Basic", "Default", or with a sky/floor), **always** use `new_level_from_template`:
 
 ```python
-subsys = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+import vibeue
 # ❌ WRONG — creates a completely empty level with no content
-subsys.new_level("/Game/Maps/MyLevel")
+vibeue.safe_new_level("/Game/Maps/MyLevel")
 
 # ✅ CORRECT — creates level with floor, sky, lighting, player start
-subsys.new_level_from_template("/Game/Maps/MyLevel", "/Engine/Maps/Templates/Template_Default")
+vibeue.safe_new_level("/Game/Maps/MyLevel", template="/Engine/Maps/Templates/Template_Default")
 ```
+
+Call `vibeue.safe_new_level`, not the bare `LevelEditorSubsystem.new_level` / `new_level_from_template`: those can
+return True with the editor left on `/Temp/Untitled_N` and the new map resident (the next level change then
+fatals the editor), and they throw away the open level's unsaved changes. See the `vibeue` skill, section 4.
 
 **Template names:** `Template_Default` = Basic, `OpenWorld`, `TimeOfDay_Default`, `VR-Basic`
 
@@ -236,32 +240,29 @@ level_subsys.editor_invalidate_viewports()
 
 **Pattern: Create a new level from the Basic template**
 ```python
-import unreal
+import vibeue
 
-subsys = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
-save_path  = "/Game/Maps/MyLevel"
-template   = "/Engine/Maps/Templates/Template_Default"
+save_path = "/Game/Maps/MyLevel"
+template  = "/Engine/Maps/Templates/Template_Default"
 
-# new_level_from_template: closes current level, creates from template, saves + loads
-result = subsys.new_level_from_template(save_path, template)
-print(f"Created: {result}")  # True on success
+# closes the current level, creates from the template, saves, opens it, and checks nothing was left resident
+result = vibeue.safe_new_level(save_path, template=template)
+result["level"]        # "/Game/Maps/MyLevel"; raises vibeue.LevelLoadRefused / NewLevelIncomplete instead of failing quietly
 ```
 
-> ⚠️ **Cannot delete the currently-loaded level.** If the target path already exists and is loaded, you must first switch away using `new_level()` to a temp path, then create from template:
+> ⚠️ **The target must not exist.** `new_level` and `new_level_from_template` (and `safe_new_level`) refuse a path that already holds an asset; they never overwrite. To replace a map, open another one, delete the old map, then create it again:
 ```python
+import asyncio
 import unreal
+import vibeue
 
-subsys = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+await asyncio.sleep(0)    # leave the script's editor transaction, or the delete refuses
 target   = "/Game/Maps/MyLevel"
 template = "/Engine/Maps/Templates/Template_Default"
 
-# 1. Switch to temp level to unload target (so it can be overwritten)
-subsys.new_level("/Game/Maps/__TempSwitch")
-
-# 2. Create the actual level from template (overwrites any existing asset at target)
-result = subsys.new_level_from_template(target, template)
-print(f"Created from template: {result}")
-# Note: __TempSwitch is automatically replaced/closed — no manual cleanup needed
+vibeue.safe_load_level("/Game/Maps/SomeOtherMap")                       # the target must not be the open level
+reply = unreal.AssetDiscoveryService.delete_asset_unattended(target, False)   # refuses and names referencers
+vibeue.safe_new_level(target, template=template)
 ```
 
 ---

@@ -136,7 +136,8 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
 - **Levels:** change level with `vibeue.safe_load_level(path)`. A map loaded as an asset stays resident
   and the next level load is fatal; `safe_load_level` refuses instead, and discards a dirty never-saved
   `/Temp/` level (`unreal.LevelEditorUnsavedChangesPolicy.DISCARD`) but never a dirty real map. Never
-  `load_asset` a map to look at it.
+  `load_asset` a map to look at it. Create a level with `vibeue.safe_new_level(path)` (`template=` for a
+  lit one), not a bare `new_level`: that can return True with the new map left resident.
 - **PIE:** `async with vibeue.pie_session(1280, 720) as s:` sets up and restores everything;
   `await vibeue.capture_game(path)` saves a screenshot (UMG included) and returns the path. Drive a live UI
   with `SlateInspectorToolset.SlateInspectorToolset` (`Click`, `Drag`, `Type`); see `pie-testing`.

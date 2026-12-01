@@ -21,6 +21,8 @@ this page is rendered from the file itself. Back to the [API index](index.md).
 - [`release_globals`](#release_globals)
 - class [`LevelLoadRefused`](#levelloadrefused)
 - [`safe_load_level`](#safe_load_level)
+- class [`NewLevelIncomplete`](#newlevelincomplete)
+- [`safe_new_level`](#safe_new_level)
 - class [`JobRefused`](#jobrefused)
 - class [`Job`](#job)
 - [`start_job`](#start_job)
@@ -115,6 +117,11 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   open level is resident, or when the target does not exist. Discards a dirty never-saved /Temp/
   open level (LevelEditorUnsavedChangesPolicy.DISCARD), never a dirty real map. Returns load_level's
   bool.
+- safe_new_level(level_path, *, template=None, partitioned=False, discard_temp=True, recover=True) —
+  LevelEditorSubsystem.new_level / new_level_from_template behind the same kind of checks (no PIE, no
+  resident map, no dirty real map, nothing at the path), then read back: when the engine left the editor
+  on /Temp/Untitled_N with the new map resident (a Saved/Untitled_N.umap on disk turns its save into a
+  Save-As duplicate), it unloads the leftover and opens the new map, or raises NewLevelIncomplete.
 - start_job() / job_status() / jobs() / cancel_job() / wait_job() / job_progress() — run a coroutine
   beyond the call that starts it, on the editor's asyncio loop, and read its progress, result or error
   from any later call (or Saved/VibeUE/Jobs/<key>.json). wait_idle() / editor_busy() — await no slow
@@ -374,6 +381,68 @@ instead: this function never discards a dirty real map, and reload_packages() on
 
     import unreal, vibeue
     vibeue.safe_load_level("/Game/Maps/RunMap_01")
+```
+
+### NewLevelIncomplete
+
+```python
+class NewLevelIncomplete(RuntimeError)
+```
+
+```text
+safe_new_level() called new_level, but the editor did not end on the new map with nothing resident.
+
+.state is the read-back: {"created": False, "target", "level", "engine_result", "on_disk", "recovered",
+"released", "resident_maps", "stale_temp_maps", "notes"}. Load NO level while state["resident_maps"] is
+not empty: release them (unreal.EditorLoadingAndSavingUtils.unload_packages([unreal.find_package(path)])
+once no Python variable holds them) or relaunch the editor onto the target map.
+```
+
+#### NewLevelIncomplete.__init__
+
+```python
+def __init__(self, message, state=None)
+```
+
+### safe_new_level
+
+```python
+def safe_new_level(level_path, *, template=None, partitioned=False, discard_temp=True, recover=True)
+```
+
+```text
+Create, save and open a new map, refusing what would lose work or crash, and proving the result.
+
+Uses LevelEditorSubsystem.new_level(level_path, partitioned), or new_level_from_template(level_path,
+template) when template is given (e.g. "/Engine/Maps/Templates/Template_Default": floor, sky, light,
+player start). Raises LevelLoadRefused, creating and changing nothing, when:
+  - PIE is running;
+  - level_path is empty, not a long package path, or under /Temp/;
+  - an asset already exists at level_path (new_level never overwrites);
+  - template is given and the asset registry has no map there;
+  - any map is resident besides the open level (unreal.PythonTools.get_resident_maps()): destroying the
+    open world can then FATAL the editor. Unlike safe_load_level this does not defer to
+    VibeUE.HostReleasesResidentMaps, because new_level does not go through the host's map load;
+  - a real map has unsaved changes (new_level throws the open level away without asking), or the open
+    /Temp/ level has unsaved changes and discard_temp=False.
+
+Then it reads back the open level, the resident maps and the asset registry. The engine can return True
+and still leave the editor on /Temp/Untitled_N with the new map resident: its save becomes a Save-As
+duplicate when Saved/Untitled_N.umap exists on disk. With recover=True (default) it unloads the
+leftover maps (none has unsaved changes: that was refused above) and opens the new map with load_level
+(DISCARD for the scratch /Temp level). Returns
+
+    {"created": True, "target", "level": <the new map>, "engine_result", "on_disk": True,
+     "recovered": bool, "released": [packages unloaded], "resident_maps": [],
+     "stale_temp_maps": ["Untitled_2.umap", ...], "notes": [...]}
+
+and raises NewLevelIncomplete (its .state has the same keys) when the editor does not end on the new
+map with nothing resident, or at once with recover=False. Then load no level while
+.state["resident_maps"] is not empty; relaunch the editor onto the map if they cannot be released.
+
+    import vibeue
+    vibeue.safe_new_level("/Game/Maps/Test_01")
+    vibeue.safe_new_level("/Game/Maps/Test_02", template="/Engine/Maps/Templates/Template_Default")
 ```
 
 ### JobRefused

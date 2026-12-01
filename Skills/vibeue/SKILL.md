@@ -311,6 +311,18 @@ Change level with **`vibeue.safe_load_level(path)`**:
   and no real map is dirty. A dirty real map is never discarded: save it, or pass the policy yourself if
   losing the changes is intended.
 
+Create a level with **`vibeue.safe_new_level(path)`** (`template="/Engine/Maps/Templates/Template_Default"`
+for floor, sky, light and player start), never a bare `LevelEditorSubsystem.new_level` /
+`new_level_from_template`. Those build the world as `/Temp/Untitled_N` and save it; when `Saved/Untitled_N.umap`
+exists on disk (`/Temp/` is the project's `Saved/` folder) the save is a Save-As DUPLICATE: they return True,
+the editor stays on `/Temp/Untitled_N` and the new map is resident, so the next level change is fatal. They
+also throw the open level's unsaved changes away without asking. `safe_new_level` raises
+`vibeue.LevelLoadRefused`, creating nothing, during PIE, while any map is resident (it does not defer to
+`VibeUE.HostReleasesResidentMaps`: new_level is not a host map load), while a real map is dirty, or when the
+path is taken. Afterwards it reads back the open level and the resident maps: it unloads what the engine left
+and opens the new map (`"recovered": True` in its reply), or raises `vibeue.NewLevelIncomplete` (`.state`)
+when it cannot. Then load no level; relaunch the editor onto the new map.
+
 To drop unsaved changes of the OPEN map, reload it with **`vibeue.safe_reload_level(confirm_discard=True)`**,
 never `reload_packages()` on the open map's package (that crashed an editor with "World Memory Leaks" while
 Python still held one of the map's actors). It raises `vibeue.LevelReloadRefused`, changing nothing, while
@@ -388,7 +400,7 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
   entry, and restoring the person's camera, throttling, PIE settings and selection. Section 1.
 - `start_job` / `job_status` / `jobs` / `cancel_job` / `wait_job` / `job_progress`, and `wait_idle` /
   `editor_busy`: work that outlives a call, and waiting for compiles. Section 3.
-- `safe_load_level`, `safe_reload_level`, `python_holders_of_level`, `python_globals_holding`,
+- `safe_load_level`, `safe_new_level`, `safe_reload_level`, `python_holders_of_level`, `python_globals_holding`,
   `release_globals`: section 4.
 - `require_no_pie(operation)` raises `vibeue.PIEActiveError` ("PIE_ACTIVE: ... Stop PIE first") while PIE runs:
   put it at the top of any script that imports, creates, edits or saves assets (section 8).
