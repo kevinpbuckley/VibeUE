@@ -269,6 +269,25 @@ There is **no `save_dirty_assets`** (`AttributeError`). The real options:
 `save_loaded_assets([objs])`. To save everything dirty, iterate or use the engine `AssetTools`
 toolset's save action.
 
+### ⚠️ A mesh saved while it is still building keeps a BLANK thumbnail
+
+The editor renders an asset's thumbnail when it saves the package and does not wait for the asset's
+builds to finish. A static or skeletal mesh saved straight after a rebuild (a collision, Nanite, LOD or
+build-settings change, a move, any batch edit that saves meshes) stores the thumbnail of an empty scene,
+a dark checker. The mesh itself is fine; the Content Browser and every later saved-thumbnail read show an
+empty square, and nothing reports it. After such a batch, fix the folder once and look at the result:
+
+```python
+import unreal
+r = unreal.FabPreviewService.refresh_thumbnails("/Game/MyFolder")   # finishes the builds, re-renders,
+print(r.summary, r.refreshed, r.failed, r.saved_packages)            # saves ONLY the blank thumbnails
+sheet = unreal.FabPreviewService.pack_sheet("/Game/MyFolder", save_image_path="C:/Temp/folder_sheet.png")
+```
+
+`refresh_thumbnails(content_path, class_names="StaticMesh,SkeletalMesh", only_blank=True, save=True)`
+handles up to 256 assets per call; `save=False` leaves the packages dirty instead. A cell's image origin
+alone does not prove a picture: open the sheet. Both tools are documented in `/Skills/VibeUE/fab-content`.
+
 ### ⚠️ `EditorAssetLibrary.list_assets` Has No Class Filter
 
 `unreal.EditorAssetLibrary.list_assets(directory_path, recursive=True, include_folder=False)`
