@@ -93,6 +93,104 @@ struct FUnattendedDeleteResult
 	FString Message;
 };
 
+/**
+ * What one source -> destination pair of MoveAssetsClean / CheckMovedAsset ended as, read back from the registry, the
+ * disk and memory instead of trusting AssetTools.rename_assets' bare True.
+ */
+USTRUCT(BlueprintType)
+struct FVibeUEAssetMoveEntry
+{
+	GENERATED_BODY()
+
+	/** Source package path (/Game/Folder/Asset), as resolved from the argument */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Source;
+
+	/** Destination package path (/Game/NewFolder/NewName) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Destination;
+
+	/**
+	 * "moved": the asset is at Destination and nothing of it is left at Source (no file, no registry entry, nothing live
+	 * in memory). "redirector_left": an ObjectRedirector is still at Source (a referencer could not be re-saved, e.g. a
+	 * read-only file; RedirectorReferencers lists them). "twin_left": a real asset (not a redirector) is still at Source
+	 * beside the one at Destination: a live object held it during the move and the engine copied it. "failed": nothing
+	 * usable arrived at Destination. "refused": the call refused before moving anything (Message says why).
+	 * "not_attempted": another pair was refused, so this one was not moved either.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Status;
+
+	/** Class of the asset at Destination after the move ("" when there is none) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString DestinationClass;
+
+	/** True when a package file is still on disk at Source */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bSourceFileOnDisk = false;
+
+	/** Classes the asset registry lists at Source after the move (after a rescan of the file when there is one) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> SourceClasses;
+
+	/** Packages that still reference Source (they hold the redirector in place) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> RedirectorReferencers;
+
+	/**
+	 * True when the Source package was dirty in memory with a twin in it and its dirty flag was cleared, so that a later
+	 * save-all cannot write the stale twin back over the move. The package is never saved by this service.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bSourceDirtyFlagCleared = false;
+
+	/** What to do next for anything but "moved"; empty otherwise */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Message;
+};
+
+/** Result of MoveAssetsClean: one entry per pair, plus the engine's own answer for comparison */
+USTRUCT(BlueprintType)
+struct FVibeUEMoveAssetsResult
+{
+	GENERATED_BODY()
+
+	/** True only when every pair ended "moved" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bSuccess = false;
+
+	/** What IAssetTools::RenameAssets returned (true does not mean the move is clean; Entries do) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bEngineRenameReturned = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUEAssetMoveEntry> Entries;
+
+	/** Redirectors the move left behind and then fixed up (deleted) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 RedirectorsFixedUp = 0;
+
+	/** Entries with Status "redirector_left" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 RedirectorsLeft = 0;
+
+	/** Entries with Status "twin_left" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 TwinsLeft = 0;
+
+	/** Maps loaded as assets after the call (GetResidentMaps): non-empty means the next level load can be fatal */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> ResidentMaps;
+
+	/** "INVALID_ARGUMENTS", "TRANSACTION_OPEN" or "REFUSED" when nothing was moved; empty otherwise */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ErrorCode;
+
+	/** Why nothing was moved, or a summary of what was left; empty on a clean move */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ErrorMessage;
+};
+
 /** One LOD of a static mesh's render data (a Nanite mesh: its fallback mesh) */
 USTRUCT(BlueprintType)
 struct FVibeUEMeshLodSummary
@@ -202,6 +300,11 @@ struct FVibeUEMeshSummary
  * What is left besides is four calls. Two are MCP tools: ReimportAsset, because nothing in the engine
  * surface reimports an asset, and ExportTexture, because the engine's export is PNG-only while
  * this picks a registered exporter that accepts the texture (PNG, TGA, BMP, EXR, HDR, DDS, JPG).
+ *
+ * MoveAssetsClean and CheckMovedAsset (MCP tools, AB#273) move assets and READ THE RESULT BACK: Epic's AssetToolset
+ * Move and AssetTools.rename_assets return success while leaving redirectors (unloaded referencing maps) or a twin
+ * copy (an asset a live object held) at the old path; MoveAssetsClean fixes up the redirectors it caused and reports
+ * every pair as moved / redirector_left / twin_left / failed.
  *
  * Two are DEMOTED -- no longer MCP tools, still callable from execute_python:
  *   path, err = unreal.AssetDiscoveryService.import_asset(
@@ -388,6 +491,51 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
 	static FVibeUEMeshSummary MeshSummary(const FString& MeshPath);
+
+	/**
+	 * Move (or rename) assets and prove the result, for unattended sessions. AssetTools.rename_assets returns True while
+	 * leaving a move half done: a map that references the asset is not loaded, so an ObjectRedirector stays at the old
+	 * path; a referencer that cannot be saved (read-only) does the same; and an asset a live object holds can be copied,
+	 * leaving the old package on disk, missing from the registry and dirty in memory, where a save-all brings the
+	 * duplicate back. This call:
+	 *   1. refuses before touching anything when an argument is wrong (lengths differ, a source missing or already a
+	 *      redirector, a destination already taken or invalid, two pairs to one destination), during PIE, or while an
+	 *      editor transaction is open (ErrorCode TRANSACTION_OPEN);
+	 *   2. renames every pair in one IAssetTools::RenameAssets call, with editor prompts suppressed;
+	 *   3. fixes up every redirector the rename left at an old path (IAssetTools::FixupReferencersForScript: loads the
+	 *      referencers, maps included, re-saves them, deletes the redirector, unloads what it loaded);
+	 *   4. reads each old and new path back from the disk, the registry (after a rescan of any file still at the old
+	 *      path) and memory, and reports each pair as moved, redirector_left, twin_left or failed;
+	 *   5. never saves an old package; a dirty old package holding a twin gets its dirty flag cleared so a later
+	 *      save-all cannot write it back.
+	 * Only the redirectors this move created are fixed up; older ones in the same folders are left alone.
+	 *
+	 * @param SourcePaths      - Assets to move: /Game/Folder/Asset or /Game/Folder/Asset.Asset
+	 * @param DestinationPaths - Same length: the new package path of each (/Game/NewFolder/NewName), or a folder ending
+	 *                           in "/" to keep the asset's name
+	 * @return FVibeUEMoveAssetsResult: bSuccess (every pair "moved"), Entries, RedirectorsLeft, TwinsLeft, ResidentMaps
+	 *
+	 * Python usage:
+	 *   r = unreal.AssetDiscoveryService.move_assets_clean(["/Game/Old/M_Rock"], ["/Game/Env/Materials/M_Rock"])
+	 *   for e in r.entries:
+	 *       print(e.source, "->", e.destination, e.status, e.message)
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	static FVibeUEMoveAssetsResult MoveAssetsClean(const TArray<FString>& SourcePaths, const TArray<FString>& DestinationPaths);
+
+	/**
+	 * Re-check a move made earlier (by MoveAssetsClean, rename_assets or the Content Browser), e.g. after an editor
+	 * relaunch: the same read-back as MoveAssetsClean's step 4, nothing is changed except clearing a twin's dirty flag.
+	 *
+	 * @param SourcePath      - The old package path
+	 * @param DestinationPath - The new package path
+	 * @return The pair's entry: Status moved / redirector_left / twin_left / failed
+	 *
+	 * Python usage:
+	 *   e = unreal.AssetDiscoveryService.check_moved_asset("/Game/Old/M_Rock", "/Game/Env/Materials/M_Rock")
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	static FVibeUEAssetMoveEntry CheckMovedAsset(const FString& SourcePath, const FString& DestinationPath);
 
 	/** C++ form of ExportTexture: false with the reason on failure. Not reflected (#687). */
 	static bool ExportTexture(const FString& AssetPath, const FString& ExportFilePath, FString& OutWrittenPath, FString& OutError);

@@ -116,4 +116,5 @@ s = unreal.FabPreviewService.pack_sheet("/Game/<PackRoot>/<Pack>", "StaticMesh,S
   listings. Install only from those two searches; never buy.
 - Look at the picture before choosing. A keyword match is not a fit.
 - After an install, apply the project's content layout (move what is used, delete the rest) through
-  `AssetTools.rename_assets` - never by moving files on disk.
+  `unreal.AssetDiscoveryService.move_assets_clean` (it fixes up the redirectors and reports a twin left at the old
+  path; a bare `rename_assets` returns True either way) - never by moving files on disk.

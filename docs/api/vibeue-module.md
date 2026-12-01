@@ -1278,7 +1278,7 @@ everything start() changed, also after a start() that failed half-way.
 #### PieSession.__init__
 
 ```python
-def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True)
+def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None)
 ```
 
 #### PieSession.start
@@ -1304,7 +1304,7 @@ StopPIE (if this session started it), then put back messages, window size and se
 ### pie_session
 
 ```python
-def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True) -> PieSession
+def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None) -> PieSession
 ```
 
 ```text
@@ -1336,6 +1336,12 @@ When PIE ends, the engine itself writes the floating window's last size and posi
 LevelEditorPlaySettings CDO and saves EditorPerProjectUserSettings.ini (PlayLevel.cpp). The
 in-memory settings are put back after that, so the next PIE opens at the old size, but the ini
 file keeps this session's size until the editor next saves its play settings.
+
+game_mode runs the level under another game mode (an alias such as "Coop", or a Blueprint / class
+path): StartPIE is replaced by EngineSettingsService.start_pie_with_game_mode, the editor's own
+FRequestPlaySessionParams::GameModeOverride, in-process, in new windows (play_mode and warmup_s
+do not apply). The resolved class path is in the yielded dict's "game_mode". With clients=2,
+net_mode="ListenServer" this runs a map whose own mode is single-player as a co-op session.
 
 The whole block runs inside one execute_python call, so keep it short (a client times out after
 roughly a minute while the script keeps running). The yielded world and controller are dropped
