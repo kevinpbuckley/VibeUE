@@ -151,7 +151,8 @@ async with vibeue.pie_session(1280, 720) as s:          # hide_screen_messages=T
 
 - **`vibeue.pie_session(width=1280, height=720, hide_screen_messages=True, *, position=(0, 0),
   play_mode="PlayMode_InEditorFloating", warmup_s=2.0, timeout_s=30.0, clients=None, net_mode=None,
-  stop_on_exit=True)`**. On enter: background throttling off (and the PIE net mode, when `clients` /
+  stop_on_exit=True, game_mode=None)`**. `game_mode` plays under another game mode (see "PIE under
+  another game mode" below). On enter: background throttling off (and the PIE net mode, when `clients` /
   `net_mode` are given, through `gate_session`); the window size and position on BOTH play-settings
   objects; `StartPIE`; an awaited wait (never `time.sleep`) for player 0's controller, `TimeoutError`
   after `timeout_s`; `DisableAllScreenMessages`. It yields `{"world", "player_controller",
@@ -280,6 +281,33 @@ assert unreal.EngineSettingsService.get_pie_settings().net_mode == "Client"
 - **These are per-USER config, not project config** — they live in
   `Saved/Config/<Platform>/EditorPerProjectUserSettings.ini` and follow the machine, not the repo.
   Do not expect a teammate or CI to inherit them; set them from the gate itself.
+
+### PIE under another game mode — `start_pie_with_game_mode`
+
+`StartPIE` cannot override the game mode, and the play settings' `AdditionalServerGameOptions`
+(`?game=...`) reach only a NEW-PROCESS server. A map whose own mode is single-player (it refuses a
+second player in `PreLogin`) therefore cannot be a listen-server session in in-process PIE, unless
+the session is started with the editor's own `FRequestPlaySessionParams::GameModeOverride`:
+
+```python
+import unreal, vibeue
+async with vibeue.pie_session(clients=2, net_mode="ListenServer", game_mode="Coop") as s:
+    s["game_mode"]          # the resolved class path
+    vibeue.player_ids()     # wait for 2: the client joins a second or two after player 0
+```
+
+- `unreal.EngineSettingsService.start_pie_with_game_mode(game_mode)` is the raw call: in-process PIE,
+  new windows, the saved net mode and client count (set them first), every PIE world's
+  `DefaultGameMode` set to the class before begin play. It returns the resolved class path; the
+  session starts on a later tick, like the Play button.
+- `game_mode` is a Maps & Modes alias (`GameModeClassAliases`, the table `?game=` reads), a
+  Blueprint asset path (`/Game/Modes/BP_Coop`), a generated class path (`...BP_Coop.BP_Coop_C`) or a
+  native class (`/Script/Engine.GameModeBase`). Anything else, or a call while PIE runs or is queued,
+  raises (a Python exception, the reason in the text) and starts nothing.
+- In `pie_session`, `game_mode` replaces StartPIE, so `play_mode` and `warmup_s` do not apply.
+- Tested in a game project (2026-12-01): a 2-player listen-server session of a single-player map under
+  its co-op mode (log `Game class is '<mode>'`, both players possessed pawns, the client "Welcomed by
+  server ... Game: <mode>"); a bad name and a second start while PIE ran were refused.
 
 ## Validating widgets in PIE — `WidgetService`
 

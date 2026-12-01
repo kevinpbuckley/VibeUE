@@ -1480,7 +1480,8 @@ class PieSession(object):
     def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *,
                  position=(0, 0), play_mode: str = "PlayMode_InEditorFloating",
                  warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None,
-                 net_mode: Optional[str] = None, stop_on_exit: bool = True):
+                 net_mode: Optional[str] = None, stop_on_exit: bool = True,
+                 game_mode: Optional[str] = None):
         self.width = int(width)
         self.height = int(height)
         self.hide_screen_messages = bool(hide_screen_messages)
@@ -1489,8 +1490,9 @@ class PieSession(object):
         self.warmup_s = float(warmup_s)
         self.timeout_s = float(timeout_s)
         self.stop_on_exit = bool(stop_on_exit)
+        self.game_mode = game_mode or None
         self.state = {"world": None, "player_controller": None, "started_pie": False,
-                      "window": (self.width, self.height), "gate": None, "notes": []}
+                      "window": (self.width, self.height), "gate": None, "game_mode": None, "notes": []}
         self._gate = GateSession(clients=clients, net_mode=net_mode, throttle=False)
         self._window_before = []      # [(settings object, {field: value}), ...]
         self._hid_messages = False
@@ -1540,8 +1542,12 @@ class PieSession(object):
             self.state["gate"] = self._gate.enter()
             self._apply_window()
             self._requested_pie = True
-            await exec_tool_await(_EDITOR_APP, "StartPIE", {
-                "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
+            if self.game_mode:
+                # The editor's own GameModeOverride (in-process PIE, new windows); raises on a bad class.
+                self.state["game_mode"] = unreal.EngineSettingsService.start_pie_with_game_mode(self.game_mode)
+            else:
+                await exec_tool_await(_EDITOR_APP, "StartPIE", {
+                    "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
             self.state["started_pie"] = True
 
             def _player():
@@ -1599,7 +1605,8 @@ class PieSession(object):
 def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *,
                 position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0,
                 timeout_s: float = 30.0, clients: Optional[int] = None,
-                net_mode: Optional[str] = None, stop_on_exit: bool = True) -> PieSession:
+                net_mode: Optional[str] = None, stop_on_exit: bool = True,
+                game_mode: Optional[str] = None) -> PieSession:
     """Start a PIE session set up for an agent, and put the editor back afterwards.
 
     An async context manager, for an execute_python script with top-level await:
@@ -1629,13 +1636,19 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     in-memory settings are put back after that, so the next PIE opens at the old size, but the ini
     file keeps this session's size until the editor next saves its play settings.
 
+    game_mode runs the level under another game mode (an alias such as "Coop", or a Blueprint / class
+    path): StartPIE is replaced by EngineSettingsService.start_pie_with_game_mode, the editor's own
+    FRequestPlaySessionParams::GameModeOverride, in-process, in new windows (play_mode and warmup_s
+    do not apply). The resolved class path is in the yielded dict's "game_mode". With clients=2,
+    net_mode="ListenServer" this runs a map whose own mode is single-player as a co-op session.
+
     The whole block runs inside one execute_python call, so keep it short (a client times out after
     roughly a minute while the script keeps running). The yielded world and controller are dropped
     on exit; do not keep PIE objects in a module past the block.
     """
     return PieSession(width, height, hide_screen_messages, position=position, play_mode=play_mode,
                       warmup_s=warmup_s, timeout_s=timeout_s, clients=clients, net_mode=net_mode,
-                      stop_on_exit=stop_on_exit)
+                      stop_on_exit=stop_on_exit, game_mode=game_mode)
 
 
 async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> str:

@@ -62,10 +62,12 @@ struct FPIESettingsInfo
  * ObjectToolset: a UDeveloperSettings object is a native CDO, which SetProperties refuses. See the
  * `engine-settings` skill.
  *
- * What is left is two DEMOTED helpers, not tools. GetPIESettings / SetPIESettings are no longer
- * MCP tools and will not appear in list_toolsets, but are still callable as
+ * What is left is three Python-only PIE helpers, not tools. GetPIESettings / SetPIESettings are no
+ * longer MCP tools and will not appear in list_toolsets, but are still callable as
  * `unreal.EngineSettingsService.get_pie_settings()` and
  * `.set_pie_settings(net_mode, num_clients, run_under_one_process)` from inside execute_python.
+ * `.start_pie_with_game_mode(game_mode)` starts in-process PIE under a game mode override, which
+ * Epic's StartPIE tool cannot do (vibeue.pie_session(game_mode=...) wraps it).
  * They exist for exactly one caller: Content/Python/vibeue.py's GateSession, which reads, applies
  * and restores the PIE net mode from inside execute_python, where Epic's toolsets are unreachable
  * (none of those three carry PythonCallable). For ordinary PIE configuration use
@@ -139,6 +141,28 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category ="VibeUE|EngineSettings")
 	static bool SetPIESettings(const FString& NetMode, int32 NumClients, bool bRunUnderOneProcess);
+
+	/**
+	 * Start an in-process Play-In-Editor session of the open level under another game mode, the way
+	 * the World Settings "GameMode Override" would, without touching the level. It is the editor's own
+	 * FRequestPlaySessionParams::GameModeOverride: every PIE world (server and clients) gets the class as
+	 * its DefaultGameMode before it begins play. The net mode and client count are the saved PIE
+	 * settings (set_pie_settings first); the project's AdditionalServerGameOptions (?game=...) only
+	 * reach a NEW-PROCESS server, so this is the only way to run a map whose own mode refuses extra
+	 * players (a single-player mode) as a listen-server co-op session in one editor process.
+	 *
+	 * The request is queued like the editor's Play button: PIE starts on a following tick, so wait
+	 * for the PIE world / players afterwards (vibeue.pie_session(game_mode=...) does both).
+	 *
+	 * @param GameMode - A game mode class: a Maps & Modes alias ("Coop", from GameModeClassAliases), a
+	 *                   Blueprint asset path ("/Game/Modes/BP_Coop" or "/Game/Modes/BP_Coop.BP_Coop"),
+	 *                   a generated class path ("/Game/Modes/BP_Coop.BP_Coop_C") or a native class
+	 *                   ("/Script/Engine.GameModeBase").
+	 * @return The resolved class path. Raises a script error when PIE is already running or queued,
+	 *         or when GameMode does not name a loadable AGameModeBase subclass.
+	 */
+	UFUNCTION(BlueprintCallable, Category ="VibeUE|EngineSettings")
+	static FString StartPIEWithGameMode(const FString& GameMode);
 
 	// =================================================================
 	// Persistence

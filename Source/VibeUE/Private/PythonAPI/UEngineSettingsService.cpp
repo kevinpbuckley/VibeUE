@@ -13,6 +13,13 @@
 #include "GameFramework/GameUserSettings.h"
 #include "Scalability.h"
 #include "Settings/LevelEditorPlaySettings.h"
+#include "Editor.h"
+#include "PlayInEditorDataTypes.h"
+#include "GameMapsSettings.h"
+#include "GameFramework/GameModeBase.h"
+#include "Engine/Blueprint.h"
+#include "Misc/PackageName.h"
+#include "Utils/VibeUEToolError.h"
 #include "HAL/IConsoleManager.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -282,6 +289,98 @@ bool UEngineSettingsService::SetPIESettings(const FString& NetMode, int32 NumCli
 		TEXT("SetPIESettings: NetMode=%s, NumClients=%d, RunUnderOneProcess=%s (saved to EditorPerProjectUserSettings.ini)"),
 		*PlayNetModeToString(TargetMode), NumClients, bRunUnderOneProcess ? TEXT("true") : TEXT("false"));
 	return true;
+}
+
+namespace
+{
+	/** A game mode class from a class path, a generated class path or a Blueprint asset path; null if none. */
+	UClass* LoadGameModeClassForPIE(const FString& Path)
+	{
+		const uint32 Flags = LOAD_NoWarn | LOAD_Quiet;
+		if (UClass* Class = StaticLoadClass(AGameModeBase::StaticClass(), nullptr, *Path, nullptr, Flags, nullptr))
+		{
+			return Class;
+		}
+
+		// A Blueprint asset path: "/Game/X/BP_Name" or "/Game/X/BP_Name.BP_Name".
+		FString PackagePath = Path;
+		FString ObjectName;
+		if (!Path.Split(TEXT("."), &PackagePath, &ObjectName))
+		{
+			ObjectName = FPackageName::GetShortName(Path);
+		}
+		if (PackagePath.IsEmpty() || ObjectName.IsEmpty() || !PackagePath.StartsWith(TEXT("/")))
+		{
+			return nullptr;
+		}
+		if (!ObjectName.EndsWith(TEXT("_C")))
+		{
+			const FString Generated = PackagePath + TEXT(".") + ObjectName + TEXT("_C");
+			if (UClass* Class = StaticLoadClass(AGameModeBase::StaticClass(), nullptr, *Generated, nullptr, Flags, nullptr))
+			{
+				return Class;
+			}
+		}
+		if (const UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, *(PackagePath + TEXT(".") + ObjectName), nullptr, Flags))
+		{
+			UClass* Generated = Blueprint->GeneratedClass;
+			return Generated && Generated->IsChildOf(AGameModeBase::StaticClass()) ? Generated : nullptr;
+		}
+		return nullptr;
+	}
+}
+
+FString UEngineSettingsService::StartPIEWithGameMode(const FString& GameMode)
+{
+	static const TCHAR* Tool = TEXT("StartPIEWithGameMode");
+
+	if (!GEditor)
+	{
+		VibeUE::RaiseToolError(Tool, TEXT("there is no editor engine"));
+		return FString();
+	}
+	if (GEditor->PlayWorld || GEditor->IsPlaySessionInProgress())
+	{
+		VibeUE::RaiseToolError(Tool, TEXT("a PIE session is already running or queued; stop it first (EditorToolset.EditorAppToolset.StopPIE)"));
+		return FString();
+	}
+
+	const FString Requested = GameMode.TrimStartAndEnd();
+	if (Requested.IsEmpty())
+	{
+		VibeUE::RaiseToolError(Tool, TEXT("GameMode is empty: pass an alias (\"Coop\"), a Blueprint path or a class path"));
+		return FString();
+	}
+
+	// An alias from Project Settings > Maps & Modes > Game Mode Class Aliases, the same table a ?game= URL option reads;
+	// any other text comes back unchanged.
+	const FString Path = UGameMapsSettings::GetGameModeForName(Requested);
+	UClass* GameModeClass = LoadGameModeClassForPIE(Path);
+	if (!GameModeClass)
+	{
+		VibeUE::RaiseToolError(Tool, FString::Printf(
+			TEXT("'%s'%s is not a loadable AGameModeBase subclass"),
+			*Requested, Path != Requested ? *FString::Printf(TEXT(" (alias of '%s')"), *Path) : TEXT("")));
+		return FString();
+	}
+
+	FRequestPlaySessionParams Params;
+	Params.WorldType = EPlaySessionWorldType::PlayInEditor;
+	Params.SessionDestination = EPlaySessionDestinationType::InProcess;
+	Params.GameModeOverride = GameModeClass;
+	GEditor->RequestPlaySession(Params);
+
+	EPlayNetMode NetMode = PIE_Standalone;
+	int32 NumClients = 1;
+	if (const ULevelEditorPlaySettings* Settings = GetDefault<ULevelEditorPlaySettings>())
+	{
+		Settings->GetPlayNetMode(NetMode);
+		Settings->GetPlayNumberOfClients(NumClients);
+	}
+	const FString Resolved = GameModeClass->GetPathName();
+	UE_LOG(LogEngineSettingsService, Log, TEXT("StartPIEWithGameMode: PIE requested with game mode %s (NetMode=%s, NumClients=%d)"),
+		*Resolved, *PlayNetModeToString(NetMode), NumClients);
+	return Resolved;
 }
 
 // =================================================================
