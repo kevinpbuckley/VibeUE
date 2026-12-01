@@ -93,6 +93,88 @@ struct FUnattendedDeleteResult
 	FString Message;
 };
 
+/** One LOD of a static mesh's render data (a Nanite mesh: its fallback mesh) */
+USTRUCT(BlueprintType)
+struct FVibeUEMeshLodSummary
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 Triangles = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 Vertices = 0;
+
+	/** Screen size this LOD starts at (the render data's, i.e. the auto-computed one when auto compute is on) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	float ScreenSize = 0.0f;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 Sections = 0;
+};
+
+/** One material slot of a static mesh */
+USTRUCT(BlueprintType)
+struct FVibeUEMeshSlotSummary
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Slot;
+
+	/** Object path of the slot's material, "None" when empty */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Material;
+};
+
+/** A one-screen summary of a static mesh (#706): what agents ask of a mesh, without reading every property */
+USTRUCT(BlueprintType)
+struct FVibeUEMeshSummary
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Mesh;
+
+	/** Local bounding box (cm, rounded to 0.01): the editor's Approx Size is Max - Min */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FVector BoundsMin = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FVector BoundsMax = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bAutoComputeLodScreenSize = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUEMeshLodSummary> Lods;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bNanite = false;
+
+	/** Nanite triangles (0 when Nanite is off) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 NaniteTriangles = 0;
+
+	/** Nanite settings that differ from the defaults, as "Name=Value" (e.g. "KeepPercentTriangles=0.500000") */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> NaniteSettings;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUEMeshSlotSummary> Slots;
+
+	/** UseDefault, SimpleAndComplex, UseSimpleAsComplex or UseComplexAsSimple */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString CollisionComplexity;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString CollisionProfile;
+
+	/** Simple collision shapes, e.g. "1 box, 3 convex"; "none" when the mesh has none */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString SimpleCollision;
+};
+
 /**
  * Asset Service - reimport, texture export, any-format import, and a dialog-free delete.
  *
@@ -112,9 +194,14 @@ struct FUnattendedDeleteResult
  *    SetContentBrowserPath / GetOpenAssets)
  *  - files on disk: `FileSystemToolset` (ReadTextFile / WriteTextFile / ListDirectory / DeleteFile)
  *
- * What is left is four calls. Two are MCP tools: ReimportAsset, because nothing in the engine
+ * MeshSummary (an MCP tool) answers what agents ask of a static mesh in one small result; Epic's
+ * `EditorToolset.StaticMeshToolset` has the same numbers as one call each (GetBounds, GetLodCount, GetTriangleCount,
+ * GetLodThresholds, GetMaterialSlots, IsNaniteMesh, GetCollisionComplexity) and nothing for Nanite settings or
+ * simple-collision shapes.
+ *
+ * What is left besides is four calls. Two are MCP tools: ReimportAsset, because nothing in the engine
  * surface reimports an asset, and ExportTexture, because the engine's export is PNG-only while
- * this goes through the asset's registered exporter.
+ * this picks a registered exporter that accepts the texture (PNG, TGA, BMP, EXR, HDR, DDS, JPG).
  *
  * Two are DEMOTED -- no longer MCP tools, still callable from execute_python:
  *   path, err = unreal.AssetDiscoveryService.import_asset(
@@ -259,20 +346,50 @@ public:
 	static bool ReimportAsset(const FString& AssetPath, const FString& NewSourcePath, FString& OutSourceFileUsed, FString& OutError);
 
 	/**
-	 * Export a texture to the file system for external analysis, through the asset's registered
-	 * exporter (AssetTools::ExportAssets). For a plain PNG the engine's
-	 * `EditorToolset.TextureToolset` ExportPng does the same job; this one survives because the
-	 * exporter also writes the formats ExportPng cannot.
+	 * Export a texture's source image to exactly the file asked for. The format is the file's extension (png, tga,
+	 * bmp, exr, hdr, dds, jpg); the exporter is a registered one whose SupportsObject accepts THIS texture, so a
+	 * format the texture cannot be written as is refused with the formats it can be written as, instead of reaching
+	 * the engine's check(SupportsTexture(Texture)) in UTextureExporterGeneric::ExportBinary (an editor crash that
+	 * AssetExportTask + TextureExporterPNG hits on an HDR source, e.g. some virtual textures). Which exporter takes
+	 * which source format: PNG every 8 / 16-bit format, TGA and BMP only BGRA8 and G8, EXR every float format, HDR
+	 * only BGRE8, DDS any texture, JPG only a texture imported from a JPEG (its stored bits, no re-compression).
 	 *
-	 * @param AssetPath - Path to the texture asset
-	 * @param ExportFilePath - Absolute path in the target directory. Only its DIRECTORY is used
-	 *        (created if missing); the exporter names the file after the asset and its own format.
-	 * @return True if export was successful
+	 * Refused with a reason (a script error: a Python exception, an MCP tool error): no texture at AssetPath, no
+	 * source data (a texture made at run time or cooked; render targets excepted), no or an unsupported extension,
+	 * a source that would need several files (UDIM blocks or several layers), the exporter producing nothing, or the
+	 * file not being on disk afterwards. Existing files are overwritten.
+	 *
+	 * Changed on 5-9 (#696): it used to take only the directory of ExportFilePath, name the file itself, and return
+	 * true whatever happened.
+	 *
+	 * @param AssetPath - Texture asset (/Game/T_Name or /Game/T_Name.T_Name), an in-memory texture's object path,
+	 *        or a VirtualTextureBuilder asset
+	 * @param ExportFilePath - The file to write, with its extension; absolute, or relative to the project directory.
+	 *        The directory is created when missing.
+	 * @return The absolute path of the file written
 	 *
 	 * Example:
-	 *   unreal.AssetDiscoveryService.export_texture("/Game/Textures/MyTexture", "C:/Exports/texture.png")
+	 *   path = unreal.AssetDiscoveryService.export_texture("/Game/Textures/T_Rock_N", "C:/Exports/T_Rock_N.png")
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
-	static bool ExportTexture(const FString& AssetPath, const FString& ExportFilePath);
+	static FString ExportTexture(const FString& AssetPath, const FString& ExportFilePath);
+
+	/**
+	 * A compact summary of a static mesh: bounds, every LOD's triangles / vertices / screen size / sections, Nanite
+	 * (on or off, Nanite triangles, the settings that differ from the defaults), material slots, and collision
+	 * (complexity, profile, simple shapes). About 0.5-1 KB for a typical mesh.
+	 *
+	 * @param MeshPath - StaticMesh asset path
+	 * @return The summary. Raises a script error when the path is not a StaticMesh.
+	 *
+	 * Example:
+	 *   s = unreal.AssetDiscoveryService.mesh_summary("/Game/Foliage/SM_Oak_A")
+	 *   print(s.b_nanite, s.nanite_triangles, [(l.triangles, l.screen_size) for l in s.lods])
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	static FVibeUEMeshSummary MeshSummary(const FString& MeshPath);
+
+	/** C++ form of ExportTexture: false with the reason on failure. Not reflected (#687). */
+	static bool ExportTexture(const FString& AssetPath, const FString& ExportFilePath, FString& OutWrittenPath, FString& OutError);
 
 };

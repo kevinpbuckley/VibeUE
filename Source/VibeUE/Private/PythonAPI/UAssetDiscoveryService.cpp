@@ -1,6 +1,7 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/UAssetDiscoveryService.h"
+#include "Utils/VibeUEPIEGuard.h"
 #include "Utils/VibeUEToolError.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
@@ -14,6 +15,13 @@
 #include "InterchangeResult.h"
 #include "InterchangeResultsContainer.h"
 #include "Engine/Texture2D.h"
+#include "Engine/TextureRenderTarget.h"     // ExportTexture: render targets have no source and are still exportable
+#include "VT/VirtualTextureBuilder.h"        // ExportTexture: a builder exports its UVirtualTexture2D
+#include "VT/VirtualTexture.h"                // UVirtualTexture2D (a UTexture2D)
+#include "Exporters/Exporter.h"
+#include "Serialization/BufferArchive.h"
+#include "UObject/UObjectIterator.h"
+#include "Misc/FeedbackContext.h"
 #include "HAL/PlatformFileManager.h"
 #include "ContentBrowserModule.h"
 #include "IContentBrowserSingleton.h"
@@ -40,6 +48,9 @@
 #include "AssetImportTask.h"           // Meshes and other non-image files through AssetImportTask
 #include "Async/TaskGraphInterfaces.h" // IsThreadProcessingTasks, the RecursionGuard check
 #include "Engine/StaticMesh.h"         // ranking what a multi-asset import returns
+#include "StaticMeshResources.h"       // MeshSummary: LOD render data
+#include "StaticMeshCompiler.h"        // MeshSummary: finish an async build before reading render data
+#include "PhysicsEngine/BodySetup.h"   // MeshSummary: simple collision and profile
 #include "Engine/SkeletalMesh.h"
 #include "Animation/Skeleton.h"
 #include "Animation/AnimSequence.h"    // wait out in-flight async compression before force-deleting a clip
@@ -183,6 +194,7 @@ FString UAssetDiscoveryService::ImportAsset(
 	const FString& AssetName,
 	FString& OutError)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.import_asset");
 	OutError.Empty();
 
 	if (SourceFilePath.IsEmpty() || DestinationFolder.IsEmpty())
@@ -297,6 +309,7 @@ FString UAssetDiscoveryService::ImportAsset(
 
 FFreshMeshImportResult UAssetDiscoveryService::ImportMeshIntoFreshFolder(const FString& SourceFilePath, const FString& DestinationFolder)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.import_mesh_into_fresh_folder");
 	FFreshMeshImportResult Result;
 	FString Folder = DestinationFolder;
 	Folder.RemoveFromEnd(TEXT("/"));
@@ -398,6 +411,7 @@ bool UAssetDiscoveryService::ReimportAsset(
 	FString& OutSourceFileUsed,
 	FString& OutError)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.reimport_asset");
 	OutSourceFileUsed.Empty();
 	OutError.Empty();
 
@@ -413,7 +427,7 @@ bool UAssetDiscoveryService::ReimportAsset(
 		return false;
 	}
 
-	UObject* Asset = UEditorAssetLibrary::LoadAsset(AssetPath);
+	UObject* Asset = VibeUE::LoadAssetAnyState(AssetPath);
 	if (!Asset)
 	{
 		OutError = FString::Printf(TEXT("Asset was not found or could not be loaded: %s"), *AssetPath);
@@ -506,45 +520,341 @@ bool UAssetDiscoveryService::ReimportAsset(
 	return true;
 }
 
-bool UAssetDiscoveryService::ExportTexture(const FString& AssetPath, const FString& ExportFilePath)
+namespace VibeUETextureExport
 {
+	/** The texture whose source an exporter would read (a VirtualTextureBuilder exports its built texture) */
+	UTexture* TextureOf(UObject* Object)
+	{
+		if (UVirtualTextureBuilder* Builder = Cast<UVirtualTextureBuilder>(Object))
+		{
+			return Builder->Texture;
+		}
+		return Cast<UTexture>(Object);
+	}
+
+	struct FFormat
+	{
+		UClass* ExporterClass = nullptr;
+		FString Extension;
+	};
+
+	/**
+	 * Every binary exporter whose SupportsObject accepts Object, with each of its extensions. Callers must have
+	 * ruled out a texture without source data first: UTextureExporterGeneric::SupportsObject does check(0) on a
+	 * UTexture2D whose Source is not valid (EditorFactories.cpp), and UExporter::FindExporter asks every registered
+	 * exporter, so even AssetTools' export of such a texture asserts.
+	 */
+	TArray<FFormat> FindFormats(UObject* Object)
+	{
+		TArray<FFormat> Formats;
+		for (TObjectIterator<UClass> It; It; ++It)
+		{
+			UClass* Class = *It;
+			if (!Class->IsChildOf(UExporter::StaticClass())
+				|| Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+			{
+				continue;
+			}
+			const UExporter* Default = Class->GetDefaultObject<UExporter>();
+			if (!Default || Default->bText || !Default->SupportedClass || !Object->IsA(Default->SupportedClass)
+				|| !Default->SupportsObject(Object))
+			{
+				continue;
+			}
+			for (const FString& Extension : Default->FormatExtension)
+			{
+				if (!Extension.IsEmpty() && Extension != TEXT("*"))
+				{
+					Formats.Add({ Class, Extension });
+				}
+			}
+		}
+		return Formats;
+	}
+
+	FString DescribeFormats(const TArray<FFormat>& Formats)
+	{
+		TArray<FString> Names;
+		for (const FFormat& Format : Formats)
+		{
+			Names.AddUnique(Format.Extension.ToLower());
+		}
+		Names.Sort();
+		return Names.Num() > 0 ? FString::Join(Names, TEXT(", ")) : FString(TEXT("none"));
+	}
+
+	FString DescribeSource(const UTexture* Texture)
+	{
+		if (!Texture || !Texture->Source.IsValid())
+		{
+			return TEXT("no source");
+		}
+		const UEnum* FormatEnum = StaticEnum<ETextureSourceFormat>();
+		const FString Format = FormatEnum ? FormatEnum->GetNameStringByValue(static_cast<int64>(Texture->Source.GetFormat())) : FString();
+		return FString::Printf(TEXT("source %s %lldx%lld%s"), *Format, Texture->Source.GetSizeX(), Texture->Source.GetSizeY(),
+			Texture->VirtualTextureStreaming ? TEXT(", virtual texture") : TEXT(""));
+	}
+
+	UObject* LoadExportable(const FString& AssetPath)
+	{
+		// An object path finds in-memory objects too (a texture made in this session); a package path finds the package,
+		// which is not exportable, so fall through to the asset load
+		if (UObject* Found = StaticFindObject(UObject::StaticClass(), nullptr, *AssetPath))
+		{
+			if (TextureOf(Found))
+			{
+				return Found;
+			}
+		}
+		return VibeUE::LoadAssetAnyState(AssetPath);   // PIE-safe (#705)
+	}
+}
+
+bool UAssetDiscoveryService::ExportTexture(const FString& AssetPath, const FString& ExportFilePath, FString& OutWrittenPath, FString& OutError)
+{
+	OutWrittenPath.Reset();
+	OutError.Reset();
 	if (AssetPath.IsEmpty() || ExportFilePath.IsEmpty())
 	{
-		UE_LOG(LogTemp, Warning, TEXT("UAssetDiscoveryService::ExportTexture: AssetPath or ExportFilePath is empty"));
+		OutError = TEXT("AssetPath and ExportFilePath must both be given");
 		return false;
 	}
 
-	// Load the texture
-	UObject* LoadedAsset = UEditorAssetLibrary::LoadAsset(AssetPath);
-	UTexture2D* Texture = Cast<UTexture2D>(LoadedAsset);
+	UObject* Object = VibeUETextureExport::LoadExportable(AssetPath);
+	UTexture* Texture = Object ? VibeUETextureExport::TextureOf(Object) : nullptr;
 	if (!Texture)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("UAssetDiscoveryService::ExportTexture: Failed to load texture: %s"), *AssetPath);
+		OutError = Object
+			? FString::Printf(TEXT("'%s' is a %s, not a texture"), *AssetPath, *Object->GetClass()->GetName())
+			: FString::Printf(TEXT("no texture at '%s'"), *AssetPath);
+		return false;
+	}
+	if (Object->GetPackage()->HasAnyPackageFlags(PKG_DisallowExport))
+	{
+		OutError = FString::Printf(TEXT("'%s' is in a package that disallows export"), *AssetPath);
 		return false;
 	}
 
-	// Use Unreal's built-in export via asset tools
-	FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools");
-	IAssetTools& AssetTools = AssetToolsModule.Get();
-
-	// Get the export path directory
-	FString ExportDir = FPaths::GetPath(ExportFilePath);
-	
-	// Ensure directory exists
-	if (!FPaths::DirectoryExists(ExportDir))
+	// Before any SupportsObject call: the generic texture exporters check(0) on a Texture2D without source data
+	if (!Texture->Source.IsValid() && !Texture->IsA<UTextureRenderTarget>())
 	{
-		IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-		PlatformFile.CreateDirectoryTree(*ExportDir);
+		OutError = FString::Printf(TEXT("'%s' has no source data to export (made at run time, cooked, or its source was stripped)"), *AssetPath);
+		return false;
 	}
 
-	// Export the asset
-	TArray<UObject*> AssetsToExport;
-	AssetsToExport.Add(Texture);
-	
-	AssetTools.ExportAssets(AssetsToExport, ExportDir);
+	FString FilePath = ExportFilePath;
+	if (FPaths::IsRelative(FilePath))
+	{
+		FilePath = FPaths::Combine(FPaths::ProjectDir(), FilePath);
+	}
+	FilePath = FPaths::ConvertRelativePathToFull(FilePath);
+	FPaths::NormalizeFilename(FilePath);
+	const FString Extension = FPaths::GetExtension(FilePath);
 
-	UE_LOG(LogTemp, Log, TEXT("UAssetDiscoveryService::ExportTexture: Exported texture to %s"), *ExportDir);
+	const TArray<VibeUETextureExport::FFormat> Formats = VibeUETextureExport::FindFormats(Object);
+	if (Extension.IsEmpty())
+	{
+		OutError = FString::Printf(TEXT("'%s' has no extension; this texture (%s) can be written as: %s"),
+			*ExportFilePath, *VibeUETextureExport::DescribeSource(Texture), *VibeUETextureExport::DescribeFormats(Formats));
+		return false;
+	}
+	const VibeUETextureExport::FFormat* Chosen = Formats.FindByPredicate([&Extension](const VibeUETextureExport::FFormat& Format)
+	{
+		return Format.Extension.Equals(Extension, ESearchCase::IgnoreCase);
+	});
+	if (!Chosen)
+	{
+		OutError = FString::Printf(TEXT("no exporter writes this texture (%s) as .%s; it can be written as: %s"),
+			*VibeUETextureExport::DescribeSource(Texture), *Extension.ToLower(), *VibeUETextureExport::DescribeFormats(Formats));
+		return false;
+	}
+
+	UExporter* Exporter = NewObject<UExporter>(GetTransientPackage(), Chosen->ExporterClass);
+	const int32 FileCount = Exporter->GetFileCount(Object);
+	if (FileCount != 1)
+	{
+		OutError = FString::Printf(TEXT("this texture's source is %d images (UDIM blocks x layers) and would need %d files; ExportTexture writes one file"),
+			FileCount, FileCount);
+		return false;
+	}
+
+	FBufferArchive64 Buffer;
+	const bool bExported = Exporter->ExportBinary(Object, *Chosen->Extension, Buffer, GWarn, 0, 0);
+	if (!bExported || Buffer.Num() == 0)
+	{
+		OutError = FString::Printf(TEXT("%s produced no data for '%s'"), *Chosen->ExporterClass->GetName(), *AssetPath);
+		return false;
+	}
+
+	const FString Directory = FPaths::GetPath(FilePath);
+	if (!Directory.IsEmpty() && !IFileManager::Get().DirectoryExists(*Directory) && !IFileManager::Get().MakeDirectory(*Directory, true))
+	{
+		OutError = FString::Printf(TEXT("could not create directory '%s'"), *Directory);
+		return false;
+	}
+	if (!FFileHelper::SaveArrayToFile(Buffer, *FilePath))
+	{
+		OutError = FString::Printf(TEXT("could not write '%s'"), *FilePath);
+		return false;
+	}
+	const int64 WrittenSize = IFileManager::Get().FileSize(*FilePath);
+	if (WrittenSize != Buffer.Num())
+	{
+		OutError = FString::Printf(TEXT("'%s' is %lld bytes on disk after writing %lld"), *FilePath, WrittenSize, static_cast<int64>(Buffer.Num()));
+		return false;
+	}
+
+	OutWrittenPath = FilePath;
+	UE_LOG(LogTemp, Log, TEXT("UAssetDiscoveryService::ExportTexture: %s -> %s (%s, %lld bytes)"),
+		*AssetPath, *FilePath, *Chosen->ExporterClass->GetName(), WrittenSize);
 	return true;
+}
+
+namespace VibeUEMeshSummary
+{
+	double Round2(double Value)
+	{
+		return FMath::RoundToDouble(Value * 100.0) / 100.0;
+	}
+
+	FVector Round2(const FVector& Value)
+	{
+		return FVector(Round2(Value.X), Round2(Value.Y), Round2(Value.Z));
+	}
+
+	FString TraceFlagName(ECollisionTraceFlag Flag)
+	{
+		switch (Flag)
+		{
+		case CTF_UseDefault: return TEXT("UseDefault");
+		case CTF_UseSimpleAndComplex: return TEXT("SimpleAndComplex");
+		case CTF_UseSimpleAsComplex: return TEXT("UseSimpleAsComplex");
+		case CTF_UseComplexAsSimple: return TEXT("UseComplexAsSimple");
+		default: return TEXT("?");
+		}
+	}
+
+	/** The Nanite settings that differ from a default FMeshNaniteSettings, as "Name=Value" (reflection, so new
+	 *  engine fields are covered without a code change) */
+	TArray<FString> ChangedNaniteSettings(const FMeshNaniteSettings& Settings)
+	{
+		TArray<FString> Changed;
+		const FMeshNaniteSettings Defaults;
+		const UScriptStruct* Struct = FMeshNaniteSettings::StaticStruct();
+		for (TFieldIterator<FProperty> It(Struct); It; ++It)
+		{
+			const FProperty* Property = *It;
+			if (Property->GetFName() == TEXT("bEnabled"))
+			{
+				continue; // reported as bNanite
+			}
+			const void* Value = Property->ContainerPtrToValuePtr<void>(&Settings);
+			const void* Default = Property->ContainerPtrToValuePtr<void>(&Defaults);
+			if (!Property->Identical(Value, Default))
+			{
+				FString Text;
+				Property->ExportTextItem_Direct(Text, Value, Default, nullptr, PPF_None);
+				if (Text.Len() > 120)
+				{
+					Text = Text.Left(117) + TEXT("...");
+				}
+				Changed.Add(FString::Printf(TEXT("%s=%s"), *Property->GetName(), *Text));
+			}
+		}
+		return Changed;
+	}
+}
+
+FVibeUEMeshSummary UAssetDiscoveryService::MeshSummary(const FString& MeshPath)
+{
+	FVibeUEMeshSummary Summary;
+	UObject* Loaded = VibeUE::LoadAssetAnyState(MeshPath);   // PIE-safe (#705)
+	UStaticMesh* Mesh = Cast<UStaticMesh>(Loaded);
+	if (!Mesh)
+	{
+		VibeUE::RaiseToolError(TEXT("MeshSummary"), Loaded
+			? FString::Printf(TEXT("'%s' is a %s, not a StaticMesh"), *MeshPath, *Loaded->GetClass()->GetName())
+			: FString::Printf(TEXT("no StaticMesh at '%s'"), *MeshPath));
+		return Summary;
+	}
+
+	// Render data is rebuilt asynchronously after an edit: read it once it is there
+	FStaticMeshCompilingManager::Get().FinishCompilation({ Mesh });
+
+	Summary.Mesh = Mesh->GetPathName();
+	const FBox Box = Mesh->GetBoundingBox();
+	Summary.BoundsMin = VibeUEMeshSummary::Round2(Box.Min);
+	Summary.BoundsMax = VibeUEMeshSummary::Round2(Box.Max);
+	Summary.bAutoComputeLodScreenSize = Mesh->GetAutoComputeLODScreenSize();
+
+	if (const FStaticMeshRenderData* RenderData = Mesh->GetRenderData())
+	{
+		for (int32 LodIndex = 0; LodIndex < RenderData->LODResources.Num(); ++LodIndex)
+		{
+			const FStaticMeshLODResources& Lod = RenderData->LODResources[LodIndex];
+			FVibeUEMeshLodSummary LodSummary;
+			LodSummary.Triangles = Lod.GetNumTriangles();
+			LodSummary.Vertices = Lod.GetNumVertices();
+			LodSummary.Sections = Lod.Sections.Num();
+			LodSummary.ScreenSize = LodIndex < MAX_STATIC_MESH_LODS
+				? static_cast<float>(VibeUEMeshSummary::Round2(RenderData->ScreenSize[LodIndex].Default * 10000.0) / 10000.0)
+				: 0.0f;
+			Summary.Lods.Add(LodSummary);
+		}
+	}
+
+	const FMeshNaniteSettings& Nanite = Mesh->GetNaniteSettings();
+	Summary.bNanite = Nanite.bEnabled;
+	Summary.NaniteTriangles = Nanite.bEnabled ? Mesh->GetNumNaniteTriangles() : 0;
+	Summary.NaniteSettings = VibeUEMeshSummary::ChangedNaniteSettings(Nanite);
+
+	for (const FStaticMaterial& Material : Mesh->GetStaticMaterials())
+	{
+		FVibeUEMeshSlotSummary Slot;
+		Slot.Slot = Material.MaterialSlotName.ToString();
+		Slot.Material = Material.MaterialInterface ? Material.MaterialInterface->GetPathName() : FString(TEXT("None"));
+		Summary.Slots.Add(Slot);
+	}
+
+	if (const UBodySetup* Body = Mesh->GetBodySetup())
+	{
+		Summary.CollisionComplexity = VibeUEMeshSummary::TraceFlagName(Body->CollisionTraceFlag);
+		Summary.CollisionProfile = Body->DefaultInstance.GetCollisionProfileName().ToString();
+		TArray<FString> Shapes;
+		const FKAggregateGeom& Geom = Body->AggGeom;
+		const auto AddShapes = [&Shapes](int32 Count, const TCHAR* Name)
+		{
+			if (Count > 0)
+			{
+				Shapes.Add(FString::Printf(TEXT("%d %s"), Count, Name));
+			}
+		};
+		AddShapes(Geom.BoxElems.Num(), TEXT("box"));
+		AddShapes(Geom.SphereElems.Num(), TEXT("sphere"));
+		AddShapes(Geom.SphylElems.Num(), TEXT("capsule"));
+		AddShapes(Geom.TaperedCapsuleElems.Num(), TEXT("tapered capsule"));
+		AddShapes(Geom.ConvexElems.Num(), TEXT("convex"));
+		AddShapes(Geom.LevelSetElems.Num(), TEXT("level set"));
+		Summary.SimpleCollision = Shapes.Num() > 0 ? FString::Join(Shapes, TEXT(", ")) : FString(TEXT("none"));
+	}
+	else
+	{
+		Summary.CollisionComplexity = TEXT("no body setup");
+		Summary.SimpleCollision = TEXT("none");
+	}
+	return Summary;
+}
+
+FString UAssetDiscoveryService::ExportTexture(const FString& AssetPath, const FString& ExportFilePath)
+{
+	VibeUE::FToolFailureLog FailureLog;
+	FString WrittenPath;
+	FString Error;
+	if (!ExportTexture(AssetPath, ExportFilePath, WrittenPath, Error))
+	{
+		VibeUE::RaiseToolError(TEXT("ExportTexture"), Error, FailureLog);
+	}
+	return WrittenPath;
 }
 
 // ========== Open Assets & Content Browser ==========
@@ -552,6 +862,7 @@ bool UAssetDiscoveryService::ExportTexture(const FString& AssetPath, const FStri
 
 FUnattendedDeleteResult UAssetDiscoveryService::DeleteAssetUnattended(const FString& AssetPath, bool bForceEvenIfReferenced)
 {
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.delete_asset_unattended");
 	FUnattendedDeleteResult Result;
 	if (AssetPath.IsEmpty())
 	{
@@ -594,7 +905,7 @@ FUnattendedDeleteResult UAssetDiscoveryService::DeleteAssetUnattended(const FStr
 			Result.Referencers.Add(ReferencerString);
 		}
 	}
-	UObject* Asset = UEditorAssetLibrary::LoadAsset(AssetPath);
+	UObject* Asset = VibeUE::LoadAssetAnyState(AssetPath);
 	if (!Asset)
 	{
 		Result.ErrorMessage = FString::Printf(TEXT("Failed to load asset: %s"), *AssetPath);

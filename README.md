@@ -1,7 +1,6 @@
-> [!WARNING]
-> **Unreal Engine 5.9 build: not fully tested yet.** This `5-9` branch builds and loads in UE 5.9, and
-> its tool surface was verified against the live 5.9 registry, but it has not been tested end to end.
-> Expect rough edges and report problems as issues. For production work, use the stable `master` branch.
+> [!NOTE]
+> **This branch targets Unreal Engine 5.9** (`master` and `5-9`). UE 5.9 is still in preview, so expect rough
+> edges and report problems as issues. **For Unreal Engine 5.8, use the [`5-8`](https://github.com/kevinpbuckley/VibeUE/tree/5-8) branch.**
 
 <div align="center">
 
@@ -176,7 +175,12 @@ Plugins/VibeUE/BuildAndLaunchGame.ps1                  # builds + launches the e
 Plugins/VibeUE/BuildAndLaunchGame.ps1 -StrictRebuild   # full recompile (warnings-as-errors)
 Plugins/VibeUE/BuildAndLaunchGame.ps1 -Map /Game/Maps/MyMap   # open a specific map (issue #554)
 Plugins/VibeUE/BuildAndLaunchGame.ps1 -AllUnrealProcesses      # also close other projects' editors (old behaviour)
+Plugins/VibeUE/BuildAndLaunchGame.ps1 -SkipBuild -Port 8011 -Muted -WaitForIdle   # second editor, silent, wait until idle
+Plugins/VibeUE/BuildAndLaunchGame.ps1 -NoLaunch       # build only ("does it compile?"); no editor is started
 ```
+A running editor of the project is asked to quit over MCP and exits by itself; if it has unsaved packages the
+script stops and lists them (`-Force` closes it anyway). Old logs move to `Saved/Logs/Previous`. Details and every
+switch: [Build & launch script](#️-build--launch-script).
 The Windows script closes only the editors of THIS project (their command line names its `.uproject`); an
 editor of another project on the same machine keeps running. Because UBT's Live Coding guard is keyed on the
 engine's `UnrealEditor.exe`, not the project, the script then builds with `-NoHotReloadFromIDE` so that
@@ -187,9 +191,12 @@ Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5
 Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5 --strict-rebuild
 Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5 --map /Game/Maps/MyMap
 Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5 --stop-editor   # close this project's editor without asking
+Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5 --no-launch     # build only
 ```
-If an editor of this project is running, the shell script asks before closing it and refuses when there is no
-terminal to ask on (an agent, CI); `--stop-editor` gives that consent up front. A Blueprint-only project (no
+If an editor of this project is running, the shell script asks it over MCP (`curl`) to quit when nothing is
+unsaved and stops with the list when something is (`--force` closes it anyway). Only an editor that cannot be asked
+gets the old treatment: the script asks on a terminal and refuses when there is none (an agent, CI);
+`--stop-editor` gives that consent up front. A Blueprint-only project (no
 `Source/*Editor.Target.cs`) is built through the engine's `UnrealEditor` target with `-Project=`, which
 compiles the project's plugins, so it works with the Epic binary install as well as a source build.
 Then **Edit → Plugins** → enable **VibeUE** and restart. Its services, tools, and skills now register
@@ -290,11 +297,107 @@ VibeUE's skills route to**:
 
 ## 🛠️ Build & launch script
 
-`BuildAndLaunchGame.ps1` (project root or `Plugins/VibeUE/`) stops the running editor, builds, and
+`BuildAndLaunchGame.ps1` (project root or `Plugins/VibeUE/`) closes the running editor, builds, and
 relaunches:
 - `-StrictRebuild` — full plugin recompile under warnings-as-errors
 - `-Clean` — wipe intermediate/binaries first
 - `-SkipBuild` — relaunch only
+- `-NoLaunch` (alias `-BuildOnly`) — build only, see "Build only and the build lease" below
+- `-Map /Game/Maps/MyMap` — open that level (the readiness signal's `currentMap` is checked against it)
+- `-Mode DebugGame` etc. — build configuration (default `Development`)
+- `-AllUnrealProcesses` — also close other projects' editors (by default only editors whose command line names
+  this `.uproject` are closed)
+
+**Closing the running editor.** Each editor of the project is asked over MCP (`execute_python`) for its unsaved
+packages. With none, it is told to quit (`unreal.SystemLibrary.quit_editor()`) and exits by itself: no kill, so its
+log is complete. With unsaved packages the script stops (exit 5) and lists them; save or discard them, or pass
+`-Force` to close it anyway and lose them. The script waits (`-QuitTimeoutSec`, default 120) while the editor runs a
+slow task or shows a modal dialog. The Python checks its own process id first, so a wrong port never closes another
+editor. An editor that cannot be asked (no MCP, wedged) gets the old main-window close, which lets the editor ask
+about unsaved work itself; if it is still running after 15 s the script refuses (exit 5) unless `-Force`, which
+kills it.
+
+**Logs.** The files in `Saved/Logs` (and `Saved/Logs/AgentConversations`) move to
+`Saved/Logs/Previous/<yyyyMMdd-HHmmss>/` instead of being deleted, so the log of a session that just crashed
+survives the relaunch; the newest `-LogGenerations` (default 5) folders are kept. `-KeepLogs` leaves `Saved/Logs`
+alone.
+
+**Port.** `-Port 8011` passes `-ModelContextProtocolPort=8011` to the editor and warns when the editor reports
+another port. A second editor on the machine needs its own port (every editor defaults to 8000).
+
+**Waiting.** `-WaitForReady` returns once VibeUE's readiness signal is written (exit 0; 2 timed out, 3 the editor
+exited first). It gives up only after `-ReadyTimeoutSec` (default 180) seconds WITHOUT a sign of life (the
+editor's CPU time, its log and its health file all unchanged), or after `-ReadyMaxSec` (default 3600) in all, so a
+cold start after a reboot is not reported as a failure. `-WaitForIdle` then also waits for the health file to show
+no slow task, no modal dialog, no shader jobs and no assets compiling (textures, meshes, distance fields, Lumen
+cards) on two heartbeats in a row (exit 6 after `-IdleTimeoutSec`, default 3600).
+
+**Muted.** `-Muted` mutes the editor's Windows audio session(s) through Core Audio (`ISimpleAudioVolume`), from a
+hidden watcher that keeps them muted for the editor's lifetime (log `Saved/VibeUE/audio-session-<pid>.log`). The
+engine still renders audio, so recording a submix and `au.DumpActiveSounds` keep working; only the speakers are
+silent. Windows remembers a session's mute per executable: after a `-Muted` run, an editor started from the same
+`UnrealEditor.exe` (any project, also from the launcher) starts muted too. The script records what it muted in
+`%LOCALAPPDATA%\VibeUE\muted-editor-executables.txt`, and its next launch without `-Muted` un-mutes the new editor
+once and clears the record; otherwise un-mute it in the Windows Volume Mixer.
+
+**Build only and the build lease (issue #721).** `-NoLaunch` (alias `-BuildOnly`) closes this project's editor only
+if one runs (with the unsaved-work refusal above, exit 5), builds, and exits 0 (succeeded) or 1 (failed) without
+starting an editor. With no editor of the project running it touches nothing else: no helper process is closed and
+`Saved/Logs` stays as it is. Use it for "does it compile?" instead of calling `Build.bat` yourself, which skips the
+editor check, the Live Coding handling and the lease.
+
+Every build holds a lease. `Saved/VibeUE/Signals/build.json` (UTF-8 JSON, replaced atomically) says what is happening:
+
+```json
+{"schema":"vibeue.buildlease.v1","status":"running","phase":"compiling","pid":33876,"host":"BUILDBOX",
+ "project":"C:\\Projects\\MyGame\\MyGame.uproject","target":"MyGameEditor","platform":"Win64","config":"Development",
+ "launch":false,"startedUtc":"2026-11-29T16:15:42.5Z","finishedUtc":null,"seconds":null,"exitCode":null,"result":"",
+ "errorCount":0,"errorsKind":"none","errorsTail":[],"diagnostic":"",
+ "outputLog":"C:\\Projects\\MyGame\\Saved\\VibeUE\\build-output.log"}
+```
+
+`status` is `running` (`phase` `closing-editors`, then `compiling`), then `succeeded`, `failed`, `refused` (a running
+editor had unsaved work: nothing was built) or `cancelled` (the invocation stopped before its build ended). `result`
+is UBT's `Result:` text (`Succeeded`, `Failed (OtherCompilationError)`), `errorsTail` the first 20 compiler errors
+(`errorsKind` `compiler`), or the last lines of UBT's output when a build failed without one (`outputTail`). The full
+output of the last build is in `Saved/VibeUE/build-output.log`, written as it comes. The lock itself is
+`Signals/build.lock`, held open by the building invocation; Windows releases it when that process ends, so a killed
+invocation never blocks the next one (its `build.json` still says `running`: the editor's health file and
+`vibeue_client.py build` report that as `abandoned`). `last-build.json` (what `WorkflowService.get_environment()`
+reports) still records only the last real build.
+
+A second invocation (an agent in another shell, a teammate) waits for the lease (`-LeaseTimeoutSec`, default 3600,
+then exit 7) instead of starting a second UBT. When the build it waited on finished meanwhile, for the same target and
+configuration, and no build input (`*.cpp`, `*.h`, `*.cs`, `.uplugin`, `.uproject` under the project's and its
+plugins' `Source`) changed after that build started, it reports that build's result and exits with it (`-NoLaunch`)
+or launches on it; otherwise it builds itself. `-SkipBuild` also waits for a running build before launching.
+
+Each build ends with lines in a fixed form, written to the output stream:
+
+```
+BUILD-RESULT: status=failed exit=6 target=MyGameEditor config=Development seconds=8.1 errors=1 reused=false builtBy=53800 ubt="Failed (OtherCompilationError)" lease="C:\Projects\MyGame\Saved\VibeUE\Signals\build.json" log="C:\Projects\MyGame\Saved\VibeUE\build-output.log"
+BUILD-ERROR: C:\Projects\MyGame\Source\MyGame\Foo.cpp(4,31): error C2065: 'Bar': undeclared identifier
+```
+
+`reused=true` means this invocation reports another one's build (`builtBy` is that invocation's pid).
+`BUILD-OUTPUT:` lines replace `BUILD-ERROR:` lines when a failed build printed no compiler error. Without an editor,
+read the lease with `python scripts/vibeue_client.py --project <ProjectDir> build`; with one, its health file carries
+it as `build` (section "Editor readiness and health" of the `vibeue` skill). Tests: `scripts/tests/build_lease_launcher_test.ps1`
+and `.sh` run both scripts offline against a fake engine (one UBT run for two invocations, errors, an edit during a
+build, timeouts); `scripts/tests/build_lease_regression.py` checks the health file's `build` field in a live editor.
+
+Exit codes: 0 done (built, with `-NoLaunch`), 1 build or setup failure, 2 not ready in time, 3 the editor exited
+before it was ready, 4 invalid `-Map`, 5 refused to close a running editor, 6 not idle in time, 7 another
+invocation's build lease was not released within `-LeaseTimeoutSec`.
+
+`BuildAndLaunchGame.sh` (Linux, macOS) has the same behaviour with `--force`, `--port`, `--keep-logs`,
+`--log-generations`, `--wait-for-ready`, `--ready-timeout`, `--ready-max`, `--wait-for-idle`, `--idle-timeout`,
+`--quit-timeout`, `--no-launch` (`--build-only`), `--lease-timeout` (`--help` lists them). It asks the editor over MCP
+with `curl`. Its lease is the same `build.json`; the lock is the directory `Signals/build.lock.d` holding its owner's
+pid (mkdir is atomic everywhere, `flock` is not on macOS), taken over when that process is gone. `--muted` works on Linux through
+`pactl` (PulseAudio or PipeWire; their stream-restore remembers the mute per application too, handled the same way);
+macOS has no per-application mute, so there it only prints a note. Without `--wait-for-ready` the `.sh` still waits
+for the editor to exit, as before.
 
 ---
 

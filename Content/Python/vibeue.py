@@ -35,10 +35,31 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   open level is resident, or when the target does not exist. Discards a dirty never-saved /Temp/
   open level (LevelEditorUnsavedChangesPolicy.DISCARD), never a dirty real map. Returns load_level's
   bool.
+- start_job() / job_status() / jobs() / cancel_job() / wait_job() / job_progress() — run a coroutine
+  beyond the call that starts it, on the editor's asyncio loop, and read its progress, result or error
+  from any later call (or Saved/VibeUE/Jobs/<key>.json). wait_idle() / editor_busy() — await no slow
+  task, no modal, no shader jobs and no asset compiling. (#700)
+- editor_state() / recent_transactions() / preserve_editor() — the first call of a session: world, PIE,
+  dirty and resident maps, selection, viewport camera, throttling and the undo history split into the
+  person's edits ("user_edits") and the scripts'; and a bracket that puts the person's camera,
+  throttling, PIE settings and selection back. (#701)
+- safe_reload_level(confirm_discard=True) / python_holders_of_level() — reload the open map from disk
+  without the "World Memory Leaks" fatal: refuses PIE, a /Temp level, the person's unsaved edits, other
+  resident maps; drops or purges the Python references into the map first. (#702)
+- require_no_pie(operation) — raise PIEActiveError ("PIE_ACTIVE: ... Stop PIE first") while PIE runs, the
+  refusal VibeUE's asset-writing services give; put it at the top of asset-writing scripts. (#705)
 - pie_session() / capture_game() / game_world() — `async with vibeue.pie_session(1280, 720) as s:`
   sets throttling, the PIE window size (in both places it must go), starts PIE, waits for the player
   controller and hides screen messages, and restores all of it on exit; `await
   vibeue.capture_game(path)` writes CaptureGameViewport to a PNG and returns the path.
+- capture_poses() / contact_sheet() / PoseCamera — `await vibeue.capture_poses({name: (location,
+  yaw, pitch)}, folder, size=(1920, 1080))` captures the running game from named camera poses at a
+  fixed size whatever the window size (HighResShot), optionally with buffer views (Epic's
+  SceneCaptureToolset.Capture), and restores the view target, HUD and cvars; contact_sheet() tiles
+  the PNGs into one labelled image with the engine (no Python packages).
+- measure_ab() / measure_ab_jobs() — GPU, game-thread and render-thread medians, spread and paired
+  differences for two or more states alternated inside one PIE session, split across calls, with
+  the first state, screen percentage and view always restored.
 - wait_for() / wait_until() / wait_for_players() / waits() / cancel_all_waits() — non-blocking
   waits for gate harnesses (a Slate post-tick callback with a wall-clock deadline; never sleep on
   the game thread), and player_ids() for the PIE server's PlayerState ids.
@@ -49,11 +70,16 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
 - mapping_context_priority() / canvas_slot() / set_canvas_slot() — small API-trap wrappers.
+- run_args() / report() / report_path() / quit_editor() — for scripts run by
+  scripts/run_isolated_editor.py: its --args as a dict, a JSON report written atomically (temp file, then
+  rename), and a quit that answers its caller first and quits a tick later, refusing while packages are
+  unsaved unless discard=True. (#720, #722)
 """
 
 import asyncio
 import base64
 import contextlib
+import gc
 import inspect
 import json
 import math
@@ -606,6 +632,9 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
     or call load_level(path, unreal.LevelEditorUnsavedChangesPolicy.SAVE / DISCARD) yourself.
     Otherwise calls load_level and returns its bool.
 
+    To reload the OPEN map from disk (dropping its unsaved changes), use safe_reload_level(confirm_discard=True)
+    instead: this function never discards a dirty real map, and reload_packages() on the open map can fatal.
+
         import unreal, vibeue
         vibeue.safe_load_level("/Game/Maps/RunMap_01")
     """
@@ -657,6 +686,1111 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
         return subsystem.load_level(level_path)
     unreal.log("vibeue.safe_load_level: {}".format(note))
     return subsystem.load_level(level_path, policy)
+
+
+# --- Long-running jobs and waiting for an idle editor (issue #700) -----------------------------
+#
+# A call that outlives the MCP client's timeout ("The operation timed out") leaves the agent not knowing
+# whether the work happened, and a resend can do it twice. start_job() runs the work as a task on the
+# editor's own asyncio loop, the loop execute_python scripts run on. The engine polls that loop from its
+# core ticker for as long as the loop has a task, so a job keeps running after the call that started it
+# has returned, between calls and while no script runs (measured on UE 5.9: a task awaiting
+# asyncio.sleep and one awaiting call_tool both advanced between calls). A job's state lives in a registry
+# on the unreal module, so it survives importlib.reload(vibeue) and the fresh namespace of every call, and
+# in Saved/VibeUE/Jobs/<key>.json, which a later editor session (or a shell) can still read.
+#
+# A job shares the game thread with the editor: it runs only while it awaits. Give a long loop an
+# `await asyncio.sleep(0)` per step, or the editor (and every MCP call) waits for the step to finish.
+
+_JOB_LOG_KEPT = 50
+_JOB_FINISHED_KEPT = 50
+_JOB_WRITE_INTERVAL_S = 1.0
+
+
+class JobRefused(RuntimeError):
+    """start_job() refused: a job with that key is already running."""
+
+
+def _job_registry():
+    """The live {"jobs": {key: Job}, "next_id": int, "current": ContextVar}, kept on the unreal module."""
+    reg = getattr(unreal, "_vibeue_job_registry", None)
+    if reg is None:
+        import contextvars
+        reg = {"jobs": {}, "next_id": 1, "current": contextvars.ContextVar("vibeue_current_job", default=None)}
+        unreal._vibeue_job_registry = reg
+    return reg
+
+
+def _editor_loop():
+    """The editor's asyncio loop: the running one inside a script, else the engine's shared editor loop."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    from _editor_asyncio.editor_event_loop_manager import EditorEventLoopManager
+    return EditorEventLoopManager.get_or_create_loop()
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _json_safe(value, depth: int = 0):
+    """A JSON-ready copy: Unreal objects as their path, structs as text, containers recursively."""
+    if depth > 8:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)) or isinstance(value, unreal.Array):
+        return [_json_safe(v, depth + 1) for v in value]
+    if isinstance(value, unreal.Object):
+        try:
+            return value.get_path_name()
+        except Exception:
+            return str(value)
+    if isinstance(value, unreal.StructBase):
+        try:
+            return value.export_text()
+        except Exception:
+            return str(value)
+    return str(value)
+
+
+def _jobs_dir() -> str:
+    saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+    return os.path.normpath(os.path.join(saved, "VibeUE", "Jobs"))
+
+
+def _job_file(key: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in key)
+    return os.path.join(_jobs_dir(), safe + ".json")
+
+
+class Job(object):
+    """One start_job() run. Read it with job_status(key); report from inside with job_progress().
+
+    Attributes: key, description, status ("running", "done", "failed", "cancelled"), progress (any
+    number you report, e.g. 0..1 or a step count), message, result (JSON-ready copy of what the coroutine
+    returned), error (traceback text), started / finished (UTC), elapsed_s, and the last 50 log lines.
+    """
+
+    def __init__(self, key: str, description: str = ""):
+        self.key = key
+        self.description = description
+        self.status = "running"
+        self.progress = None
+        self.message = ""
+        self.result = None
+        self.error = ""
+        self.started = _utc_now()
+        self.finished = ""
+        self.file = _job_file(key)
+        self._t0 = time.monotonic()
+        self._t1 = None
+        self._log = []
+        self._task = None
+        self._last_write = 0.0
+
+    @property
+    def elapsed_s(self) -> float:
+        end = self._t1 if self._t1 is not None else time.monotonic()
+        return round(end - self._t0, 2)
+
+    @property
+    def done(self) -> bool:
+        return self.status != "running"
+
+    def report(self, progress=None, message: Optional[str] = None) -> None:
+        """Record progress and / or a status message (also written to the job file, at most once a second)."""
+        if progress is not None:
+            self.progress = progress
+        if message is not None:
+            self.message = str(message)
+        self._write()
+
+    def log(self, text: str) -> None:
+        """Append a line to the job's log (the last 50 are kept) and to the Output Log."""
+        line = "{} {}".format(time.strftime("%H:%M:%S"), text)
+        self._log.append(line)
+        del self._log[:-_JOB_LOG_KEPT]
+        unreal.log("vibeue job {}: {}".format(self.key, text))
+        self._write()
+
+    def cancel(self) -> bool:
+        """Cancel the job's task (it sees asyncio.CancelledError at its next await). False if already done."""
+        if self.done or self._task is None:
+            return False
+        self._task.cancel()
+        return True
+
+    def to_dict(self, log_lines: int = 10) -> dict:
+        return {"key": self.key, "description": self.description, "status": self.status,
+                "progress": _json_safe(self.progress), "message": self.message, "result": self.result,
+                "error": self.error, "started": self.started, "finished": self.finished,
+                "elapsed_s": self.elapsed_s, "log": list(self._log[-log_lines:]) if log_lines else [],
+                "file": self.file}
+
+    def _write(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_write < _JOB_WRITE_INTERVAL_S:
+            return
+        self._last_write = now
+        try:
+            os.makedirs(os.path.dirname(self.file), exist_ok=True)
+            data = self.to_dict(log_lines=_JOB_LOG_KEPT)
+            data["pid"] = os.getpid()
+            temp = self.file + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=1, default=str)
+            os.replace(temp, self.file)
+        except Exception as exc:
+            unreal.log_warning("vibeue job {}: could not write {}: {}".format(self.key, self.file, exc))
+
+    def __repr__(self) -> str:
+        return "<vibeue.Job {!r} {} after {:.1f}s>".format(self.key, self.status, self.elapsed_s)
+
+
+async def _run_job(job: Job, coro) -> None:
+    reg = _job_registry()
+    reg["current"].set(job)    # the task runs in its own context copy, so this marks only this job
+    unreal.log("vibeue job {}: started".format(job.key))
+    try:
+        value = await coro
+        job.result = _json_safe(value)
+        job.status = "done"
+    except asyncio.CancelledError:
+        job.status = "cancelled"
+        job.error = "cancelled"
+    except Exception:
+        import traceback
+        job.status = "failed"
+        job.error = traceback.format_exc()[-4000:]
+    finally:
+        job._t1 = time.monotonic()
+        job.finished = _utc_now()
+        job._task = None
+        job._write(force=True)
+        unreal.log("vibeue job {}: {} after {:.1f} s".format(job.key, job.status, job.elapsed_s))
+        finished = [k for k, j in reg["jobs"].items() if j.done]
+        for old in finished[:-_JOB_FINISHED_KEPT]:
+            reg["jobs"].pop(old, None)
+
+
+def start_job(work, key: Optional[str] = None, *, description: str = "", replace: bool = False) -> dict:
+    """Run a coroutine in the editor beyond the call that starts it, and return at once.
+
+    work is a coroutine object (`build_level()`), or an async function, called as work(job) when it takes
+    a parameter (so it can report progress) and as work() otherwise. The job runs on the editor's asyncio
+    loop: it keeps running after this call returns, and every later call can read it by key.
+    Returns job_status(key) right after the start. Raises JobRefused when a job with this key is still
+    running, unless replace=True (the old one is cancelled first).
+
+        import vibeue
+        async def rebuild(job):
+            for i, path in enumerate(paths):
+                ...                                    # one step of real work
+                job.report(i / len(paths), path)       # progress, message
+                await asyncio.sleep(0)                 # let the editor tick between steps
+            return {"rebuilt": len(paths)}
+        vibeue.start_job(rebuild, "rebuild-materials")
+        # ... any later call:
+        vibeue.job_status("rebuild-materials")   # {"status": "running", "progress": 0.4, ...}
+
+    From a shell: `python scripts/vibeue_client.py job rebuild-materials`. job_status() also reads
+    Saved/VibeUE/Jobs/<key>.json, so a job's last state is readable after an editor restart (it then
+    reads "lost" if it was still running). The result is kept as a JSON-ready copy (objects as paths),
+    so a finished job never pins Unreal objects. Inside the work, job_progress() / current_job() reach
+    the job without a parameter. A job runs only while it awaits: give long loops an
+    `await asyncio.sleep(0)` per step. Never time.sleep in a job.
+    """
+    reg = _job_registry()
+    if key is None:
+        key = "job-{}".format(reg["next_id"])
+    key = str(key)
+    reg["next_id"] += 1
+    existing = reg["jobs"].get(key)
+    if existing is not None and not existing.done:
+        if not replace:
+            if inspect.iscoroutine(work):
+                work.close()   # never awaited otherwise: Python would warn about it
+            raise JobRefused(
+                "vibeue.start_job: a job '{}' is already running ({:.0f} s, status: {}). Read it with "
+                "vibeue.job_status('{}'), stop it with vibeue.cancel_job('{}'), or pass replace=True.".format(
+                    key, existing.elapsed_s, existing.message or existing.status, key, key))
+        existing.cancel()
+
+    coro = work
+    if not inspect.iscoroutine(work):
+        if not callable(work):
+            raise TypeError("vibeue.start_job: work must be a coroutine or an async function, got {!r}".format(work))
+        job_arg = False
+        try:
+            params = [p for p in inspect.signature(work).parameters.values()
+                      if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+            job_arg = bool(params)
+        except (TypeError, ValueError):
+            pass
+        job_holder = Job(key, description)
+        coro = work(job_holder) if job_arg else work()
+        if not inspect.iscoroutine(coro):
+            raise TypeError("vibeue.start_job: {!r} did not return a coroutine (is it `async def`?)".format(work))
+        job = job_holder
+    else:
+        job = Job(key, description)
+
+    reg["jobs"][key] = job
+    job._write(force=True)
+    job._task = _editor_loop().create_task(_run_job(job, coro))
+    return job.to_dict()
+
+
+def current_job() -> Optional[Job]:
+    """The Job whose code is running right now (inside start_job work), else None."""
+    return _job_registry()["current"].get()
+
+
+def job_progress(progress=None, message: Optional[str] = None) -> bool:
+    """Report progress on the current job from anywhere in its code; False outside a job."""
+    job = current_job()
+    if job is None:
+        return False
+    job.report(progress, message)
+    return True
+
+
+def job_status(key: str, log_lines: int = 10) -> dict:
+    """The state of a start_job() job: {"key", "status", "progress", "message", "result", "error",
+    "started", "finished", "elapsed_s", "log", "file"}.
+
+    A job this editor session does not know is read from Saved/VibeUE/Jobs/<key>.json; one that was still
+    "running" there reads "lost" (the editor restarted while it ran). Unknown everywhere: status "unknown".
+    """
+    job = _job_registry()["jobs"].get(str(key))
+    if job is not None:
+        return job.to_dict(log_lines=log_lines)
+    path = _job_file(str(key))
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"key": key, "status": "unknown", "error": "no job '{}' in this session and no {}".format(key, path)}
+    if data.get("status") == "running":
+        data["status"] = "lost"
+        data["error"] = ("this editor session has no such job running: the editor restarted (pid {} wrote the "
+                         "file) while it ran, or its registry was cleared".format(data.get("pid")))
+    data["log"] = (data.get("log") or [])[-log_lines:] if log_lines else []
+    return data
+
+
+def jobs() -> list:
+    """Every job this session knows (running and the last 50 finished), as short dicts, oldest first."""
+    return [{"key": j.key, "status": j.status, "progress": _json_safe(j.progress), "message": j.message,
+             "elapsed_s": j.elapsed_s} for j in _job_registry()["jobs"].values()]
+
+
+def cancel_job(key: str) -> bool:
+    """Cancel a running job (it gets asyncio.CancelledError at its next await). False if not running."""
+    job = _job_registry()["jobs"].get(str(key))
+    return bool(job and job.cancel())
+
+
+async def wait_job(key: str, timeout_s: float = 45.0, poll_s: float = 0.2) -> dict:
+    """Await a job for up to timeout_s inside one call, then return job_status(key) (done or not)."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        job = _job_registry()["jobs"].get(str(key))
+        if job is None or job.done or time.monotonic() >= deadline:
+            return job_status(key)
+        await asyncio.sleep(poll_s)
+
+
+def editor_busy() -> dict:
+    """What the editor is busy with right now: {"idle", "slow_task", "slow_task_text", "modal",
+    "modal_title", "shader_jobs", "asset_compile_jobs"} (unreal.PythonTools.get_editor_busy_state)."""
+    state = unreal.PythonTools.get_editor_busy_state()
+    return {"idle": bool(state.idle), "slow_task": bool(state.slow_task), "slow_task_text": str(state.slow_task_text),
+            "modal": bool(state.modal), "modal_title": str(state.modal_title),
+            "shader_jobs": int(state.shader_jobs), "asset_compile_jobs": int(state.asset_compile_jobs)}
+
+
+async def wait_idle(timeout_s: float = 60.0, *, settle_s: float = 0.5, poll_s: float = 0.1,
+                    shaders: bool = True, assets: bool = True) -> dict:
+    """Await until the editor is idle: no slow task, no modal window, no shader compile jobs and no asset
+    still compiling (each of the last two can be ignored), for settle_s in a row (shader jobs arrive in
+    bursts). Gives up after timeout_s. Returns {"idle": bool, "timed_out": bool, "waited_s", "state"}.
+
+        await call_tool("EditorToolset.MaterialToolset.CompileMaterial", ...)
+        r = await vibeue.wait_idle(120)      # shaders done before the capture
+        if not r["idle"]: ...               # r["state"]["shader_jobs"] still pending
+
+    The editor ticks while this awaits, which is what lets the compiles finish. Keep timeout_s under the
+    client's limit (about 50 s per call), or run the wait inside a start_job() job.
+    """
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, float(timeout_s))
+    idle_since = None
+    while True:
+        state = editor_busy()
+        busy = (state["slow_task"] or state["modal"] or (shaders and state["shader_jobs"] > 0)
+                or (assets and state["asset_compile_jobs"] > 0))
+        now = time.monotonic()
+        if busy:
+            idle_since = None
+        elif idle_since is None:
+            idle_since = now
+        if idle_since is not None and now - idle_since >= settle_s:
+            return {"idle": True, "timed_out": False, "waited_s": round(now - t0, 2), "state": state}
+        if now >= deadline:
+            return {"idle": False, "timed_out": True, "waited_s": round(now - t0, 2), "state": state}
+        await asyncio.sleep(poll_s)
+
+
+# --- Isolated runs: arguments in, a report out, and a quit that answers first (#720, #722) -----
+#
+# scripts/run_isolated_editor.py starts a private editor, runs one script in it and reads the script's
+# result back. It hands the script its --args and the report path through environment variables, which
+# the editor process inherits; outside such a run the defaults below apply, so the same script also runs
+# in a GUI editor.
+
+_RUN_ARGS_ENV = "VIBEUE_RUN_ARGS"
+_RUN_REPORT_ENV = "VIBEUE_REPORT_PATH"
+_RUN_DIR_ENV = "VIBEUE_RUN_DIR"
+
+
+def run_args() -> dict:
+    """The --args k=v pairs of run_isolated_editor.py as a dict of strings ({} outside such a run)."""
+    raw = os.environ.get(_RUN_ARGS_ENV, "")
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def report_path() -> str:
+    """Where report() writes: the isolated run's report file, else Saved/VibeUE/Reports/report.json."""
+    path = os.environ.get(_RUN_REPORT_ENV, "")
+    if path:
+        return os.path.normpath(path)
+    saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+    return os.path.normpath(os.path.join(saved, "VibeUE", "Reports", "report.json"))
+
+
+def report(obj, path: Optional[str] = None) -> str:
+    """Write obj as JSON for whoever runs this script, atomically, and return the file's path.
+
+    The file is written beside its final name and then renamed over it (os.replace), so a reader never
+    sees a half-written report (a fixture once read `latest.json` while the editor was still writing it:
+    "[WinError 32] ... being used by another process"). Unreal objects become their path, structs their
+    text, as in job results. Call it as often as you like: the last report wins.
+
+        import vibeue
+        args = vibeue.run_args()                    # {"asset": "/Game/X"} from --args asset=/Game/X
+        vibeue.report({"ok": True, "count": 12})    # run_isolated_editor.py prints this as "report"
+    """
+    target = os.path.normpath(path) if path else report_path()
+    folder = os.path.dirname(target)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    temp = "{}.{}.tmp".format(target, os.getpid())
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(_json_safe(obj), handle, indent=1)
+        handle.flush()
+        os.fsync(handle.fileno())
+    # A reader that has the old report open without FILE_SHARE_DELETE blocks the rename on Windows for a
+    # moment; retry briefly instead of failing the script.
+    for attempt in range(40):
+        try:
+            os.replace(temp, target)
+            return target
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
+    return target
+
+
+def _quit_state():
+    state = getattr(unreal, "_vibeue_quit_state", None)
+    if state is None:
+        state = {"handle": None, "requested": None}
+        unreal._vibeue_quit_state = state
+    return state
+
+
+def quit_editor(*, discard: bool = False, delay_s: float = 0.5, expected_pid: Optional[int] = None) -> dict:
+    """Quit the editor on a LATER tick, so the call that asks for it gets its answer first.
+
+    `unreal.SystemLibrary.quit_editor()` inside an execute_python script ends the engine loop before
+    the reply leaves: the caller gets `isError: true, "Canceled"` although the work succeeded and the
+    editor exited. This returns at once and quits delay_s (at least two ticks) later. The editor's quit
+    path (UUnrealEdEngine::CloseEditor) never prompts to save: unsaved packages are simply lost. So it
+    refuses while any package is dirty, unless discard=True. expected_pid guards a caller that found the
+    editor by port: a different pid refuses.
+
+    Returns {"pid", "project", "dirty", "quitting", "discarded", "reason"}; "quitting" False means nothing
+    was scheduled ("reason" says why). A second call while a quit is pending answers the same way.
+
+        vibeue.quit_editor()                 # from a shell: python scripts/vibeue_client.py quit
+    """
+    pid = os.getpid()
+    try:
+        dirty = sorted(str(p) for p in unreal.PythonTools.get_dirty_packages())
+    except AttributeError:
+        dirty = sorted(dirty_snapshot())
+    result = {"pid": pid,
+              "project": unreal.Paths.convert_relative_path_to_full(unreal.Paths.get_project_file_path()),
+              "dirty": dirty, "quitting": False, "discarded": [], "reason": ""}
+    if expected_pid is not None and int(expected_pid) != pid:
+        result["reason"] = "this editor is pid {}, not {}".format(pid, expected_pid)
+        return result
+    if dirty and not discard:
+        result["reason"] = ("{} unsaved package(s) would be lost: save them "
+                            "(unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)) or pass "
+                            "discard=True".format(len(dirty)))
+        return result
+    result["discarded"] = dirty if discard else []
+    result["quitting"] = True
+    state = _quit_state()
+    if state["requested"] is not None:
+        result["reason"] = "a quit was already requested"
+        return result
+    state["requested"] = time.monotonic()
+    delay = max(0.0, float(delay_s))
+    unreal.log("vibeue.quit_editor: quitting in {:.1f} s (discarded {} dirty package(s))".format(
+        delay, len(result["discarded"])))
+    if not _slate_running():
+        # No Slate, no post-tick callbacks: quit now (the caller sees the cancellation instead of an answer).
+        unreal.SystemLibrary.quit_editor()
+        return result
+    ticks = [0]
+
+    def _tick(_delta_seconds):
+        ticks[0] += 1
+        if ticks[0] < 2 or time.monotonic() - state["requested"] < delay:
+            return
+        _unregister_handle(state["handle"])
+        state["handle"] = None
+        unreal.SystemLibrary.quit_editor()
+
+    state["handle"] = unreal.register_slate_post_tick_callback(_tick)
+    return result
+
+
+async def capture_scene_warm(location, rotation, path: str, width: int = 1280, height: int = 720, *,
+                             fov: float = 90.0, warmup_frames: int = 16, ev100: Optional[float] = None,
+                             timeout_s: float = 30.0, world=None) -> dict:
+    """A scene capture of the editor world that has rendered warmup_frames frames before the shot.
+
+    A one-shot capture (ViewportService.capture_scene, SceneCaptureToolset.Capture) renders one frame
+    with no history: no temporal anti-aliasing history, eye adaptation at its starting value, Lumen
+    not converged. In an offscreen editor (an isolated run with -RenderOffscreen) such shots came back
+    nearly black. This spawns a transient SceneCapture2D that captures every frame with a persistent
+    view state, awaits warmup_frames rendered frames (the editor ticks while it awaits), writes the
+    last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
+    automatic one, as capture_scene's does (higher is darker).
+
+    Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
+    sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
+    """
+    world = world or unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    if world is None:
+        raise RuntimeError("capture_scene_warm: no editor world")
+    path = os.path.normpath(os.path.abspath(path if path.lower().endswith(".png") else path + ".png"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    t0 = time.monotonic()
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    actor = actors.spawn_actor_from_class(unreal.SceneCapture2D, location, rotation, True)
+    if actor is None:
+        raise RuntimeError("capture_scene_warm: could not spawn a SceneCapture2D")
+    try:
+        target = unreal.RenderingLibrary.create_render_target2d(
+            world, int(width), int(height), unreal.TextureRenderTargetFormat.RTF_RGBA8)
+        comp = actor.capture_component2d
+        comp.set_editor_property("texture_target", target)
+        comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
+        comp.set_editor_property("fov_angle", float(fov))
+        comp.set_editor_property("always_persist_rendering_state", True)
+        comp.set_editor_property("capture_every_frame", True)
+        if ev100 is not None:
+            settings = comp.get_editor_property("post_process_settings")
+            settings.set_editor_property("override_auto_exposure_method", True)
+            settings.set_editor_property("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL)
+            settings.set_editor_property("override_auto_exposure_apply_physical_camera_exposure", True)
+            settings.set_editor_property("auto_exposure_apply_physical_camera_exposure", False)
+            settings.set_editor_property("override_auto_exposure_bias", True)
+            settings.set_editor_property("auto_exposure_bias", float(ev100))
+            comp.set_editor_property("post_process_settings", settings)
+        start = unreal.SystemLibrary.get_frame_count()
+        deadline = time.monotonic() + float(timeout_s)
+        while unreal.SystemLibrary.get_frame_count() - start < max(1, int(warmup_frames)):
+            if time.monotonic() > deadline:
+                raise RuntimeError("capture_scene_warm: only {} of {} frames in {} s".format(
+                    unreal.SystemLibrary.get_frame_count() - start, warmup_frames, timeout_s))
+            await asyncio.sleep(0.01)
+        frames = unreal.SystemLibrary.get_frame_count() - start
+        comp.set_editor_property("capture_every_frame", False)
+        comp.capture_scene()
+        unreal.RenderingLibrary.export_render_target(world, target, os.path.dirname(path), os.path.basename(path))
+        mean = None
+        samples = unreal.RenderingLibrary.read_render_target(world, target, False)
+        if samples:
+            step = max(1, len(samples) // 4096)
+            picked = [samples[i] for i in range(0, len(samples), step)]   # unreal.Array slices take no step
+            mean = round(sum(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b for c in picked) / len(picked), 2)
+    finally:
+        actors.destroy_actor(actor)
+    return {"path": path, "width": int(width), "height": int(height), "frames": int(frames),
+            "seconds": round(time.monotonic() - t0, 2), "mean_luma": mean}
+
+
+# --- Editor state in one call, and putting the user's editor back (issue #701) ----------------
+#
+# Agents checked dirty packages in 597 calls and resident maps in 359 of one week's transcripts, with
+# hand-written snippets around every step, and read the undo history to tell the person's edits from
+# their own. editor_state() is all of it in one call. Who made a transaction is recorded by VibeUE as it
+# begins (unreal.TransactionService.get_transaction_origin): "user" when Slate was dispatching an input
+# event at that moment (a gizmo drag, a details-panel edit, a menu entry or hotkey), "script" when it
+# began anywhere else (execute_python, an MCP tool call, a timer), "unknown" when it began before VibeUE
+# started tracking. The labels and undo state come from Epic's EditorToolset.UndoHistoryToolset.
+#
+# Two limits of the input rule: a key or click an agent injects through Slate (SlateInspectorToolset
+# PressKey / Click) counts as "user", because to the editor it is input; and a person's edit that the
+# editor commits later from a timer (rare) counts as "script".
+
+_UNDO_TOOLSET = "EditorToolset.UndoHistoryToolset"
+
+
+def _field(entry, *names, default=None):
+    """The first of names present in a tool result dict (tool field names are camelCase with surprises)."""
+    if isinstance(entry, dict):
+        for name in names:
+            if name in entry:
+                return entry[name]
+    return default
+
+
+def _guid_text(value) -> str:
+    """A transaction id from a tool result as text FGuid::Parse accepts (a string, or {a, b, c, d})."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and all(k in value for k in ("a", "b", "c", "d")):
+        return "".join("{:08X}".format(int(value[k]) & 0xFFFFFFFF) for k in ("a", "b", "c", "d"))
+    return str(value)
+
+
+def _path_text(value) -> str:
+    """An object path from a tool result: a plain string or an object reference {"refPath": path}."""
+    if isinstance(value, dict):
+        value = value.get("refPath") or value.get("assetPath") or ""
+    return str(value or "")
+
+
+def recent_transactions(count: int = 20) -> list:
+    """The newest `count` undo-history entries, newest first, each with who made it:
+    [{"label", "id", "origin" ("user" / "script" / "unknown"), "undone", "recency", "objects"}].
+
+    "objects" is up to five object paths the transaction modified (the primary object first). Undone
+    entries (the redo side of the buffer) are listed with undone True.
+    """
+    entries = exec_tool(_UNDO_TOOLSET, "GetRecentTransactions", {"count": int(count), "offset": 0}) or []
+    out = []
+    for recency, entry in enumerate(entries):
+        tid = _guid_text(_field(entry, "transactionId", "TransactionId", default=""))
+        item = {"label": str(_field(entry, "label", "Label", default="")), "id": tid,
+                "origin": unreal.TransactionService.get_transaction_origin(tid), "undone": False,
+                "recency": recency, "objects": []}
+        try:
+            details = exec_tool(_UNDO_TOOLSET, "GetTransactionDetails", {"transactionId": tid, "maxObjects": 5})
+            item["undone"] = bool(_field(details, "bIsUndone", "isUndone", default=False))
+            primary = _path_text(_field(details, "primaryObject", "PrimaryObject", default=""))
+            objects = [_path_text(_field(o, "object", "Object", default="")) for o in
+                       (_field(details, "modifiedObjects", "ModifiedObjects", default=[]) or [])]
+            if primary:
+                objects.insert(0, primary)
+            seen = []
+            for path in objects:
+                if path and path not in seen:
+                    seen.append(path)
+            item["objects"] = seen[:5]
+        except Exception as exc:
+            item["details_error"] = str(exc)
+        out.append(item)
+    return out
+
+
+def _since_recency(entries, since) -> Optional[int]:
+    """How many of `entries` (newest first) are newer than `since` (a previous editor_state() dict or a
+    transaction id). None = no cut-off (since not given or not found in the buffer)."""
+    if since is None:
+        return None
+    marker = since.get("undo", {}).get("newest_id", "") if isinstance(since, dict) else str(since)
+    if not marker:
+        return 0 if isinstance(since, dict) else None   # the earlier state had an empty buffer
+    for index, entry in enumerate(entries):
+        if entry["id"] == marker:
+            return index
+    return None
+
+
+def _viewport_state_dict():
+    try:
+        info = unreal.ViewportService.get_viewport_info()
+    except Exception:
+        return None
+    if not get_prop(info, "viewport_type", ""):
+        return None
+    return _viewport_state_dict_from(info)
+
+
+def _selection_dict() -> dict:
+    out = {"actors": [], "assets": []}
+    try:
+        for actor in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_selected_level_actors() or []:
+            out["actors"].append({"label": actor.get_actor_label(), "path": actor.get_path_name()})
+    except Exception:
+        pass
+    try:
+        for data in unreal.EditorUtilityLibrary.get_selected_asset_data() or []:
+            out["assets"].append(str(data.package_name))
+    except Exception:
+        pass
+    return out
+
+
+def _throttling_enabled():
+    reply = _decode_json_reply(unreal.PerformanceService.get_background_throttling())
+    return bool(reply.get("throttling_enabled", True)) if reply.get("success") else None
+
+
+def editor_state(*, undo_count: int = 20, since=None) -> dict:
+    """Everything an agent checks before and after a step, in one call. Call it first in a session.
+
+    Returns {
+      "world": the editor world path, "level": the open level package, "level_dirty": bool,
+      "pie": {"running": bool, "worlds": [PIE world paths]},
+      "dirty": {"maps": [...], "content": [...]}, "resident_maps": [maps a level load would trip over],
+      "selection": {"actors": [{"label", "path"}], "assets": [package names]},
+      "viewport": {"location", "rotation", "fov", "exposure_fixed", "ev100", "type"} or None,
+      "background_throttling": bool or None,
+      "undo": {"from_user": [...], "from_scripts": [...], "unknown": [...], "newest_id": str,
+               "tracking": bool},
+      "user_edits": [{"label", "id", "objects"}],
+      "notes": [...] }
+
+    The undo lists hold the newest undo_count transactions (see recent_transactions()). "user_edits" is
+    the person's transactions that are still applied: after a script-only change it is empty; after a
+    gizmo move it names "Move Actors" (or whatever the editor titled it). Pass since=<an earlier
+    editor_state()> (or a transaction id) to count only what happened after it, e.g. to see whether the
+    person edited anything while your job ran.
+
+        import vibeue
+        s = vibeue.editor_state()
+        if s["pie"]["running"] or s["user_edits"] or s["dirty"]["maps"]:
+            ...   # the person is working: do not reload, discard or load a level
+    """
+    notes = []
+    world = None
+    try:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    except Exception:
+        pass
+    level = _open_level_package()
+    dirty_maps = _dirty_map_package_names()
+    try:
+        dirty_content = sorted(str(p.get_name()) for p in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages())
+    except Exception:
+        dirty_content = []
+    worlds = pie_worlds()
+    pie_paths = [w.get_path_name() for w in worlds["all"]]
+    running = bool(pie_paths) or game_world() is not None
+
+    undo = {"from_user": [], "from_scripts": [], "unknown": [], "newest_id": "", "tracking": False}
+    user_edits = []
+    try:
+        undo["tracking"] = bool(unreal.TransactionService.is_tracking_origins())
+        entries = recent_transactions(undo_count)
+        undo["newest_id"] = entries[0]["id"] if entries else ""
+        cut = _since_recency(entries, since)
+        if cut is not None:
+            entries = entries[:cut]
+        bucket = {"user": "from_user", "script": "from_scripts"}
+        for entry in entries:
+            undo[bucket.get(entry["origin"], "unknown")].append(entry)
+            if entry["origin"] == "user" and not entry["undone"]:
+                user_edits.append({"label": entry["label"], "id": entry["id"], "objects": entry["objects"]})
+        if since is not None and cut is None:
+            notes.append("since: that transaction is no longer in the undo buffer; all {} listed".format(undo_count))
+    except Exception as exc:
+        notes.append("undo history unavailable: {}".format(exc))
+
+    return {
+        "world": world.get_path_name() if world is not None else "",
+        "level": level,
+        "level_dirty": level in dirty_maps,
+        "pie": {"running": running, "worlds": pie_paths},
+        "dirty": {"maps": dirty_maps, "content": dirty_content},
+        "resident_maps": [str(m) for m in unreal.PythonTools.get_resident_maps()],
+        "selection": _selection_dict(),
+        "viewport": _viewport_state_dict(),
+        "background_throttling": _throttling_enabled(),
+        "undo": undo,
+        "user_edits": user_edits,
+        "notes": notes,
+    }
+
+
+class PreserveEditor(object):
+    """The person's editor settings, recorded by enter() and put back by exit(); see preserve_editor()."""
+
+    def __init__(self, camera: bool = True, throttling: bool = True, pie_settings: bool = True,
+                 selection: bool = True):
+        self.flags = {"camera": camera, "throttling": throttling, "pie_settings": pie_settings,
+                      "selection": selection}
+        self.state = {"restored": [], "notes": []}
+        self._viewport = None
+        self._throttle = None
+        self._pie = None
+        self._selection = None
+        self.entered = False
+        self.exited = False
+
+    def enter(self) -> dict:
+        if self.entered:
+            return self.state
+        self.entered = True
+        if self.flags["camera"]:
+            try:
+                info = unreal.ViewportService.get_viewport_info()
+                self._viewport = info if get_prop(info, "viewport_type", "") else None
+            except Exception as exc:
+                self.state["notes"].append("camera not recorded: {}".format(exc))
+        if self.flags["throttling"]:
+            self._throttle = _throttling_enabled()
+        if self.flags["pie_settings"]:
+            try:
+                pie = unreal.EngineSettingsService.get_pie_settings()
+                if get_prop(pie, "success", False):
+                    self._pie = (pie.net_mode, int(pie.num_clients), bool(pie.run_under_one_process))
+            except Exception as exc:
+                self.state["notes"].append("PIE settings not recorded: {}".format(exc))
+        if self.flags["selection"]:
+            self._selection = [a["path"] for a in _selection_dict()["actors"]]
+        self.state["recorded"] = {"camera": self._viewport is not None, "throttling": self._throttle,
+                                  "pie_settings": self._pie, "selection": self._selection}
+        return self.state
+
+    def exit(self) -> dict:
+        if self.exited or not self.entered:
+            return self.state
+        self.exited = True
+        restored = self.state["restored"]
+        if self._viewport is not None:
+            if _viewport_state_dict() != _viewport_state_dict_from(self._viewport):
+                _restore_viewport(self._viewport)
+                restored.append("camera")
+        if self._throttle is not None and _throttling_enabled() != self._throttle:
+            unreal.PerformanceService.set_background_throttling(self._throttle)
+            restored.append("throttling")
+        if self._pie is not None:
+            try:
+                now = unreal.EngineSettingsService.get_pie_settings()
+                current = (now.net_mode, int(now.num_clients), bool(now.run_under_one_process))
+                if current != self._pie:
+                    unreal.EngineSettingsService.set_pie_settings(self._pie[0], max(1, self._pie[1]), self._pie[2])
+                    restored.append("pie_settings")
+            except Exception as exc:
+                self.state["notes"].append("PIE settings not restored: {}".format(exc))
+        if self._selection is not None:
+            current = [a["path"] for a in _selection_dict()["actors"]]
+            if current != self._selection:
+                actors = [unreal.find_object(None, path) for path in self._selection]
+                alive = [a for a in actors if a is not None]
+                try:
+                    unreal.get_editor_subsystem(unreal.EditorActorSubsystem).set_selected_level_actors(alive)
+                    restored.append("selection")
+                    if len(alive) < len(self._selection):
+                        self.state["notes"].append("{} selected actor(s) no longer exist".format(
+                            len(self._selection) - len(alive)))
+                except Exception as exc:
+                    self.state["notes"].append("selection not restored: {}".format(exc))
+        return self.state
+
+    def __enter__(self) -> dict:
+        return self.enter()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exit()
+        return False
+
+
+def _viewport_state_dict_from(info):
+    loc, rot = info.location, info.rotation
+    return {"location": [round(loc.x, 2), round(loc.y, 2), round(loc.z, 2)],
+            "rotation": [round(rot.pitch, 3), round(rot.yaw, 3), round(rot.roll, 3)],
+            "fov": round(float(info.fov), 3), "exposure_fixed": bool(info.exposure_fixed),
+            "ev100": round(float(info.exposure_ev100), 3), "type": str(info.viewport_type)}
+
+
+def preserve_editor(*, camera: bool = True, throttling: bool = True, pie_settings: bool = True,
+                    selection: bool = True) -> PreserveEditor:
+    """Record the person's viewport camera (location, rotation, FOV, exposure), background throttling,
+    PIE settings and actor selection, and put back whatever changed on exit.
+
+        with vibeue.preserve_editor():
+            vibeue.exec_tool("EditorToolset.EditorAppToolset", "SetCameraTransform", {...})
+            unreal.PerformanceService.set_background_throttling(False)
+            # ... captures, a PIE run ...
+        # camera, throttling, PIE settings and selection are as the person left them
+
+    A `with` block stays inside one execute_python call. For work that spans calls (or a start_job job),
+    keep the object: `p = vibeue.preserve_editor(); p.enter()` ... `p.exit()` (idempotent). exit() returns
+    {"restored": [what it put back], "notes": [...]}.
+    """
+    return PreserveEditor(camera=camera, throttling=throttling, pie_settings=pie_settings, selection=selection)
+
+
+# --- Reloading the open level from disk (issue #702) ------------------------------------------
+#
+# Agents reload the open map to drop changes they did not mean to make. A hand-written reload_packages()
+# on the open map's package crashed the editor with "World Memory Leaks" (Python still held a reference
+# into the map). safe_reload_level() reloads through load_level(map, DISCARD), the editor's own map load:
+# it destroys the old world after broadcasting PrepareToCleanseEditorObject, which the Python plugin
+# answers by purging every Python reference into that world (PythonScriptPlugin.cpp
+# OnPrepareToCleanseEditorObject). Before that it refuses what it must not discard, names and drops the
+# script variables that still point into the map, purges the rest itself, and collects garbage.
+
+
+class LevelReloadRefused(LevelLoadRefused):
+    """safe_reload_level() refused: nothing was reloaded or discarded."""
+
+
+def _object_in_package(value, package: str, world_path: str) -> bool:
+    if not isinstance(value, unreal.Object):
+        return False
+    try:
+        path = value.get_path_name()
+    except Exception:
+        return False         # a wrapper whose object is already gone holds nothing
+    if path == world_path or path.startswith(world_path + ":") or path.startswith(world_path + "."):
+        return True
+    try:
+        return str(value.get_outermost().get_name()) == package
+    except Exception:
+        return False
+
+
+def _holds_map_object(value, package: str, world_path: str) -> bool:
+    """value is, or directly contains (a list, tuple, set or dict one level deep), an object of the map."""
+    if _object_in_package(value, package, world_path):
+        return True
+    if isinstance(value, dict):
+        items = list(value.keys()) + list(value.values())
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    else:
+        return False
+    return any(_object_in_package(item, package, world_path) for item in items[:10000])
+
+
+def python_holders_of_level(package: Optional[str] = None) -> list:
+    """Python variables that hold (or directly contain) an object of a map: [{"where", "name", "value"}].
+
+    package defaults to the open level. Looks in the calling script's namespace, __main__, builtins and
+    every imported module (module-level names), one container level deep. "where" is "script",
+    "__main__", "builtins" or "module <name>".
+    """
+    package = _map_package_name(package) if package else _open_level_package()
+    world_path = "{}.{}".format(package, package.rsplit("/", 1)[-1])
+    found = []
+    seen = set()
+
+    def scan(namespace, where):
+        if id(namespace) in seen:
+            return
+        seen.add(id(namespace))
+        for name, value in list(namespace.items()):
+            if name.startswith("__"):
+                continue
+            if _holds_map_object(value, package, world_path):
+                found.append({"where": where, "name": name, "value": _json_safe(value)})
+
+    namespaces = _script_namespaces()
+    if namespaces:
+        scan(namespaces[0], "script")
+    try:
+        scan(sys.modules["__main__"].__dict__, "__main__")
+    except Exception:
+        pass
+    import builtins
+    scan(builtins.__dict__, "builtins")
+    for mod_name, module in list(sys.modules.items()):
+        if module is None or mod_name in ("unreal", "builtins", "__main__") or mod_name == __name__:
+            continue
+        namespace = getattr(module, "__dict__", None)
+        if isinstance(namespace, dict):
+            scan(namespace, "module " + mod_name)
+    return found
+
+
+def _user_edits_on_level(package: str, world_path: str, undo_count: int = 50) -> list:
+    """Applied user transactions (editor_state's rule) that modified an object of the map."""
+    edits = []
+    for entry in recent_transactions(undo_count):
+        if entry["origin"] != "user" or entry["undone"]:
+            continue
+        if any(p == world_path or p.startswith(world_path + ":") or p.startswith(package + ".")
+               for p in entry["objects"]):
+            edits.append({"label": entry["label"], "id": entry["id"], "objects": entry["objects"]})
+    return edits
+
+
+def safe_reload_level(*, confirm_discard: bool = False, force: bool = False) -> dict:
+    """Reload the open map from disk, discarding its unsaved changes, without the "World Memory Leaks" fatal.
+
+    Refuses (vibeue.LevelReloadRefused, nothing changed) when:
+      - PIE is running;
+      - the open level was never saved (a /Temp/ level has nothing on disk to reload);
+      - the map has unsaved changes and confirm_discard is not True (the message lists them);
+      - the undo history holds edits a PERSON made to this map (editor_state()'s "user" origin) and the
+        map is dirty, unless force=True: those may be the person's unsaved work. The message names them;
+      - a map other than the open one is resident (the next level load would fatal; see safe_load_level).
+
+    Then: drops the calling script's, __main__'s and builtins' variables that hold an object of the map
+    (named in "released"), purges Python references to the map that other modules still hold (named in
+    "purged": those variables then raise "ObjectInstance is null" instead of pinning the old world),
+    collects garbage, reloads with LevelEditorSubsystem.load_level(map, DISCARD) and reports:
+
+        {"reloaded": bool, "level", "discarded": [the map packages that were dirty], "released": [...],
+         "purged": [...], "resident_maps": [...], "level_dirty": bool}
+
+        import vibeue
+        actor = unreal.EditorLevelLibrary...          # a variable into the map is fine: it is dropped
+        vibeue.safe_reload_level(confirm_discard=True)
+
+    For loading a DIFFERENT map use safe_load_level(); it never discards a dirty real map.
+    """
+    if _pie_running():
+        raise LevelReloadRefused("safe_reload_level: PIE is running; stop PIE first "
+                                 "(EditorToolset.EditorAppToolset.StopPIE)")
+    package = _open_level_package()
+    if not package:
+        raise LevelReloadRefused("safe_reload_level: no level is open")
+    if package.startswith("/Temp/"):
+        raise LevelReloadRefused(
+            "safe_reload_level: the open level {} was never saved, so there is nothing on disk to reload. Open a "
+            "saved map with vibeue.safe_load_level(path) (it discards a dirty /Temp level).".format(package))
+    world_path = "{}.{}".format(package, package.rsplit("/", 1)[-1])
+    dirty_maps = _dirty_map_package_names()
+    discarded = [p for p in dirty_maps if p == package or not p.startswith("/Temp/")]
+    if discarded and not confirm_discard:
+        raise LevelReloadRefused(
+            "safe_reload_level: refusing to discard unsaved changes in {}. Pass confirm_discard=True to discard "
+            "them, or save first (unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, False)).".format(
+                ", ".join(discarded)))
+    if discarded and not force:
+        edits = _user_edits_on_level(package, world_path)
+        if edits:
+            raise LevelReloadRefused(
+                "safe_reload_level: the undo history holds {} edit(s) a person made to {} that are not saved: {}. "
+                "Reloading would discard their work. Ask them, or pass force=True if discarding it is "
+                "intended.".format(len(edits), package, "; ".join('"{}"'.format(e["label"]) for e in edits[:8])))
+    resident = [] if unreal.PythonTools.host_releases_resident_maps() else [
+        str(m) for m in unreal.PythonTools.get_resident_maps()]
+    others = [m for m in resident if _map_package_name(m) != package]
+    if others:
+        raise LevelReloadRefused(
+            "safe_reload_level: {} map(s) other than the open level are resident ({}); loading any level now "
+            "FATALS the editor (World Memory Leaks). Release them first (unreal.EditorLoadingAndSavingUtils."
+            "unload_packages) or restart the editor.".format(len(others), ", ".join(others)))
+
+    holders = python_holders_of_level(package)
+    released, purged = [], []
+    namespaces = _script_namespaces()
+    script_ns = namespaces[0] if namespaces else {}
+    import builtins
+    for holder in holders:
+        where, name = holder["where"], holder["name"]
+        target = {"script": script_ns, "builtins": builtins.__dict__}.get(where)
+        if where == "__main__":
+            target = sys.modules["__main__"].__dict__
+        if target is not None and name in target:
+            del target[name]
+            released.append("{} {}".format(where, name))
+        else:
+            purged.append("{}.{}".format(where.replace("module ", ""), name))
+    # Waits and jobs of this module can hold objects too.
+    for wait in waits():
+        if _holds_map_object(wait.result, package, world_path):
+            wait.result = None
+            released.append("vibeue wait #{} result".format(wait.id))
+    world = None
+    try:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    except Exception:
+        pass
+    if world is not None:
+        purge = getattr(unreal, "purge_object_references", None)
+        if purge is not None:
+            purge(world, True)          # every remaining Python reference into the old world
+    world = None
+    import gc
+    gc.collect()
+    unreal.SystemLibrary.collect_garbage()
+
+    policy = unreal.LevelEditorUnsavedChangesPolicy.DISCARD
+    unreal.log("vibeue.safe_reload_level: reloading {} (discarding {}; released {}; purged {})".format(
+        package, discarded or "nothing", released or "nothing", purged or "nothing"))
+    loaded = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(package, policy)
+    level = _open_level_package()
+    return {"reloaded": bool(loaded), "level": level, "discarded": discarded, "released": released,
+            "purged": purged, "resident_maps": [str(m) for m in unreal.PythonTools.get_resident_maps()],
+            "level_dirty": level in _dirty_map_package_names()}
+
+
+# --- Refusing asset writes during PIE (issue #705) --------------------------------------------
+#
+# During PIE, EditorAssetLibrary.load_asset returns None. An import script took that for "asset missing",
+# re-imported twelve textures over the existing ones with default settings and left them dirty; others
+# failed later with "'NoneType' object has no attribute ...". VibeUE's own asset-writing services refuse
+# during PIE with one message (C++: VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE at the top of each writing
+# function; their read-only calls keep working). require_no_pie() gives a script the same refusal.
+
+
+class PIEActiveError(RuntimeError):
+    """require_no_pie() refused: a Play-In-Editor session is running."""
+
+
+def require_no_pie(operation: str = "this script") -> None:
+    """Raise PIEActiveError ("PIE_ACTIVE: <operation> refused: ... Stop PIE first ...") while PIE runs.
+
+    Put it at the top of any script or helper that creates, imports, edits or saves assets:
+
+        import vibeue
+        vibeue.require_no_pie("texture import")
+        # ... load_asset / import / save ...
+
+    The text is the one VibeUE's services use (unreal.PythonTools.get_pie_write_refusal). Read-only work
+    does not need it; for reads during PIE use unreal.load_object(None, "/Game/Path/Asset.Asset") or
+    unreal.load_asset, not EditorAssetLibrary.load_asset.
+    """
+    running = False
+    try:
+        running = bool(unreal.PythonTools.is_play_session_running())
+    except Exception:
+        running = _pie_running()
+    if not running:
+        return
+    try:
+        message = unreal.PythonTools.get_pie_write_refusal(str(operation))
+    except Exception:
+        message = ("PIE_ACTIVE: {} refused: a Play-In-Editor session is running. Stop PIE first "
+                   "(EditorToolset.EditorAppToolset.StopPIE), then call again.".format(operation))
+    raise PIEActiveError(message)
 
 
 # --- Non-blocking waits (gate harnesses) -----------------------------------------------------
@@ -1689,6 +2823,956 @@ async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> 
     with open(path, "wb") as handle:
         handle.write(base64.b64decode(data))
     return path
+
+
+# --- Camera poses, fixed-size captures and contact sheets (issue #698) -----------------------
+#
+# A week of agent work on one landscape level made 690 calls to a private capture harness and none
+# to capture_game(): an agent needs to look from named places, at a fixed size, without the HUD,
+# several views per call. capture_poses() is that harness.
+#
+# Why each part is the way it is (read in the 5.9 engine source, then run):
+# - The size. CaptureGameViewport only scales the viewport DOWN. The engine's HighResShot
+#   (FViewport::HighResScreenshot, UnrealClient.cpp) draws the game viewport client into a dummy
+#   viewport of the requested size after r.HighResScreenshotDelay run-up frames (temporal AA and
+#   exposure settle), so "HighResShot 1920x1080 filename=..." gives a 1920x1080 PNG from a 1280x720
+#   window. It draws the scene and the AHUD canvas, never Slate, so UMG is never in the image.
+# - The camera. A CameraActor spawned with PIEActorService (Python cannot spawn into a PIE world
+#   otherwise) and made the player's view target, so the shot is the GAME's render: its view state,
+#   exposure history, post-process volumes and a sky driven at run time. Off-screen captures of the
+#   editor world have none of that (they came back black in levels with a run-time sky).
+# - The buffers. Epic's SceneCaptureToolset.Capture renders GBuffer and buffer-visualization modes
+#   ("BaseColor", "WorldNormal", "Roughness", ...) off screen at any width x height from the same
+#   world and camera, so those go through it: no show flag or cvar of the game view is touched.
+
+class PoseCaptureError(RuntimeError):
+    """capture_poses() could not run (no PIE, no player controller, a capture that never arrived)."""
+
+
+def _vector(value):
+    if isinstance(value, unreal.Vector):
+        return unreal.Vector(value.x, value.y, value.z)
+    x, y, z = value
+    return unreal.Vector(float(x), float(y), float(z))
+
+
+def _parse_pose(name, pose) -> dict:
+    """(location, yaw, pitch[, fov]) or {"location", "yaw", "pitch", "roll", "fov"} -> a dict."""
+    if isinstance(pose, dict):
+        location = pose.get("location")
+        yaw, pitch = pose.get("yaw", 0.0), pose.get("pitch", 0.0)
+        roll, fov = pose.get("roll", 0.0), pose.get("fov")
+    else:
+        pose = tuple(pose)
+        if len(pose) not in (3, 4):
+            raise ValueError("pose {!r}: expected (location, yaw, pitch) or (location, yaw, pitch, fov), "
+                             "got {!r}".format(name, pose))
+        location, yaw, pitch = pose[0], pose[1], pose[2]
+        roll, fov = 0.0, (pose[3] if len(pose) == 4 else None)
+    if location is None:
+        raise ValueError("pose {!r} has no location".format(name))
+    return {"location": _vector(location), "yaw": float(yaw), "pitch": float(pitch),
+            "roll": float(roll), "fov": None if fov is None else float(fov)}
+
+
+def _safe_file_stem(name) -> str:
+    stem = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(name)).strip("._")
+    return stem or "pose"
+
+
+def _png_size(path):
+    """(width, height) from a PNG's IHDR, or None when the file is not a complete PNG."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(24)
+            if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+                return None
+            handle.seek(-12, os.SEEK_END)
+            if handle.read(12)[4:8] != b"IEND":
+                return None     # still being written
+        return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+    except OSError:
+        return None
+
+
+def _png_trim(path) -> int:
+    """Cut anything after a PNG's IEND chunk; returns the bytes removed.
+
+    UE 5.9's FImageUtils::ExportRenderTarget2DAsPNG (ImageUtils.cpp) writes the compressed buffer's
+    GetAllocatedSize(), not its Num(), so export_render_target leaves up to half a megabyte of
+    uninitialised memory after IEND. Readers stop at IEND, but a file that does not end with it
+    looks unfinished. The chunks are walked from the start, so bytes in the junk that happen to
+    spell IEND cannot fool it.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return 0
+    pos = 8
+    while pos + 12 <= len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        pos += 12 + length
+        if kind == b"IEND":
+            if pos < len(data):
+                with open(path, "wb") as handle:
+                    handle.write(data[:pos])
+                return len(data) - pos
+            return 0
+    return 0
+
+
+def _cvar_float(name):
+    try:
+        return float(unreal.SystemLibrary.get_console_variable_float_value(name))
+    except Exception:
+        return None
+
+
+def _cvar_int(name):
+    try:
+        return int(unreal.SystemLibrary.get_console_variable_int_value(name))
+    except Exception:
+        return None
+
+
+def _format_cvar(value) -> str:
+    if isinstance(value, float) and value == int(value):
+        return str(int(value))
+    return repr(value) if isinstance(value, float) else str(value)
+
+
+class _CvarBracket(object):
+    """Set console variables and put the values read before back, in reverse order.
+
+    Restoring through the console leaves the variable at the console's set-by priority with its old
+    value (Python cannot restore a lower priority); later scalability changes then no longer move it.
+    """
+
+    def __init__(self, world):
+        self.world = world
+        self.before = []          # [(name, value), ...] in the order they were changed
+
+    def set(self, name, value, read=_cvar_float):
+        old = read(name)
+        if old is None:
+            raise PoseCaptureError("console variable {} does not exist".format(name))
+        if all(n != name for n, _ in self.before):
+            self.before.append((name, old))
+        unreal.SystemLibrary.execute_console_command(self.world, "{} {}".format(name, _format_cvar(value)))
+        return old
+
+    def restore(self, world=None) -> list:
+        notes = []
+        for name, value in reversed(self.before):
+            try:
+                unreal.SystemLibrary.execute_console_command(
+                    world if world is not None else self.world, "{} {}".format(name, _format_cvar(value)))
+            except Exception as exc:
+                notes.append("could not restore {}: {}".format(name, exc))
+        self.before = []
+        return notes
+
+
+def _pie_selector(world):
+    """(PIEActorService selector, is_client) for a PIE world, matched by its path."""
+    want = world.get_path_name()
+    for index in range(0, 9):
+        try:
+            info = json.loads(unreal.PIEActorService.resolve_world("instance:{}".format(index)))
+        except Exception:
+            continue
+        if info.get("success") and info.get("world_path") == want:
+            return "instance:{}".format(index), index > 0 and not info.get("is_authority", True)
+    raise PoseCaptureError("vibeue: {} is not one of the running PIE worlds".format(want))
+
+
+def _pie_session_hides_messages() -> bool:
+    """Whether a live pie_session() has the on-screen messages turned off.
+
+    The engine keeps that switch in a C++ global (GAreScreenMessagesEnabled) that Python cannot read,
+    so the only known owner of a "hidden" state is a PieSession of this module that has not stopped.
+    """
+    try:
+        return any(type(o) is PieSession and o._hid_messages and not o._stopped for o in gc.get_objects())
+    except Exception:
+        return False
+
+
+class PoseCamera(object):
+    """A CameraActor in a PIE world, made the player's view target; see capture_poses().
+
+    open() spawns it and remembers the view target (and, with hide_ui, the HUD and the on-screen
+    debug messages); set_pose() moves it; close() puts all of it back and destroys the camera. close()
+    is idempotent and survives a PIE session that already ended. Used by capture_poses() and
+    measure_ab(); usable on its own for a custom loop:
+
+        cam = vibeue.PoseCamera()
+        try:
+            cam.open()
+            cam.set_pose("ridge", ((1200, -300, 400), 135, -15))
+            await asyncio.sleep(2)
+        finally:
+            cam.close()
+    """
+
+    def __init__(self, world=None, hide_ui: bool = False):
+        self.world = world
+        self.hide_ui = bool(hide_ui)
+        self.handle = None
+        self.camera = None
+        self.pc = None
+        self.notes = []
+        self._view_target = None
+        self._hud = None
+        self._hud_shown = None
+        self._messages_were_on = None
+        self._opened = False
+
+    def open(self):
+        if self._opened:
+            return self
+        world = self.world if self.world is not None else game_world()
+        if world is None or not _pie_running():
+            raise PoseCaptureError("vibeue: PIE is not running. Start it first, e.g. "
+                                   "`async with vibeue.pie_session(1280, 720):`")
+        pc = unreal.GameplayStatics.get_player_controller(world, 0)
+        if pc is None:
+            raise PoseCaptureError("vibeue: the PIE world has no player controller (yet)")
+        selector, is_client = _pie_selector(world)
+        self.world, self.pc, self._opened = world, pc, True
+        try:
+            self._view_target = pc.get_view_target()
+            reply = json.loads(unreal.PIEActorService.spawn_actor(
+                selector, "/Script/Engine.CameraActor", unreal.Transform(), "AlwaysSpawn", is_client,
+                "vibeue_pose_camera"))
+            if not reply.get("success"):
+                raise PoseCaptureError("vibeue: could not spawn the pose camera: {} {}".format(
+                    reply.get("error_code"), reply.get("message")))
+            self.handle = reply["handle"]
+            self.camera = unreal.find_object(None, reply["actor_path"])
+            if self.camera is None:
+                raise PoseCaptureError("vibeue: spawned camera {} not found".format(reply["actor_path"]))
+            pc.set_view_target_with_blend(self.camera, 0.0)
+            if self.hide_ui:
+                self._hide_ui()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def _hide_ui(self):
+        hud = self.pc.get_hud()
+        if hud is not None:
+            self._hud = hud
+            self._hud_shown = bool(hud.get_editor_property("show_hud"))
+            set_prop_pie(hud, "show_hud", False)
+        # Python cannot read whether messages are on; a live pie_session() that hid them is the only
+        # known case of "off", and then they stay off. Otherwise they are off for the run and back on
+        # afterwards (the engine default).
+        self._messages_were_on = not _pie_session_hides_messages()
+        if self._messages_were_on:
+            unreal.SystemLibrary.execute_console_command(self.world, "DisableAllScreenMessages")
+
+    def set_pose(self, name, pose) -> dict:
+        """Move the camera to a pose ((location, yaw, pitch[, fov]) or a dict); returns the parsed pose."""
+        parsed = _parse_pose(name, pose)
+        rotation = unreal.Rotator(roll=parsed["roll"], pitch=parsed["pitch"], yaw=parsed["yaw"])
+        self.camera.set_actor_location_and_rotation(parsed["location"], rotation, False, True)
+        component = self.camera.get_editor_property("camera_component")
+        if parsed["fov"] is not None:
+            component.set_field_of_view(parsed["fov"])
+        parsed["fov"] = float(component.get_editor_property("field_of_view"))
+        if self.pc.get_view_target() != self.camera:
+            self.pc.set_view_target_with_blend(self.camera, 0.0)   # something took the view back
+        return parsed
+
+    def close(self) -> list:
+        if not self._opened:
+            return self.notes
+        self._opened = False
+        alive = game_world() is not None
+        if alive and self.pc is not None:
+            try:
+                target = self._view_target
+                if target is None or not unreal.SystemLibrary.is_valid(target):
+                    target = self.pc.get_pawn() or self.pc
+                self.pc.set_view_target_with_blend(target, 0.0)
+            except Exception as exc:
+                self.notes.append("could not restore the view target: {}".format(exc))
+            if self._hud is not None and self._hud_shown is not None:
+                try:
+                    set_prop_pie(self._hud, "show_hud", self._hud_shown)
+                except Exception as exc:
+                    self.notes.append("could not restore the HUD: {}".format(exc))
+            if self.hide_ui and self._messages_were_on:
+                unreal.SystemLibrary.execute_console_command(self.world, "EnableAllScreenMessages")
+        if self.handle is not None and alive:
+            try:
+                unreal.PIEActorService.destroy_actor(self.handle)
+            except Exception as exc:
+                self.notes.append("could not destroy the pose camera: {}".format(exc))
+        # Drop PIE object references: one kept past StopPIE asserts on PIE teardown.
+        self.handle = self.camera = self.pc = self._view_target = self._hud = None
+        self.world = None
+        return self.notes
+
+
+async def _highres_shot(world, path, width, height, timeout_s=30.0):
+    """HighResShot <w>x<h> to an exact file; waits until the PNG is complete. Returns (w, h)."""
+    if os.path.exists(path):
+        os.remove(path)
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    unreal.SystemLibrary.execute_console_command(
+        world, 'HighResShot {}x{} filename="{}"'.format(int(width), int(height), path.replace("\\", "/")))
+    size = await _await_until(lambda: _png_size(path), timeout_s, 0.05)
+    if size is None:
+        exr = os.path.splitext(path)[0] + ".exr"
+        if os.path.exists(exr):
+            raise PoseCaptureError("vibeue: HighResShot wrote an HDR .exr ({}): the viewport outputs HDR"
+                                   .format(exr))
+        raise PoseCaptureError("vibeue: HighResShot wrote no PNG to {} within {:.0f} s (is the PIE "
+                               "viewport drawing?)".format(path, timeout_s))
+    return size
+
+
+async def _buffer_capture(world, parsed, mode, path, width, height):
+    """Epic's SceneCaptureToolset.Capture of one buffer mode at width x height, written to path."""
+    rotation = {"pitch": parsed["pitch"], "yaw": parsed["yaw"], "roll": parsed["roll"]}
+    location = parsed["location"]
+    result = await exec_tool_await(_SCENE_CAPTURE, "Capture", {
+        "world": world.get_path_name(),
+        "camera": {"location": {"x": location.x, "y": location.y, "z": location.z},
+                   "rotation": rotation, "projectionMode": "Perspective", "fOV": parsed["fov"]},
+        "mode": mode,
+        "options": {"width": int(width), "height": int(height), "screenPercentage": 1.0,
+                    "visualizationSubMode": ""},
+    })
+    image = result.get("image") if isinstance(result, dict) else None
+    data = image.get("data") if isinstance(image, dict) else None
+    if not data:
+        raise PoseCaptureError("vibeue: Capture({}) came back empty: {}".format(
+            mode, result.get("warnings") if isinstance(result, dict) else result))
+    with open(path, "wb") as handle:
+        handle.write(base64.b64decode(data))
+    return _png_size(path)
+
+
+async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = True,
+                        settle: float = 2.0, buffers=(), *, screen_percentage: Optional[float] = 100.0,
+                        run_up_frames: Optional[int] = 8, world=None) -> list:
+    """Capture the running PIE game from named camera poses at a fixed size; returns the PNG paths.
+
+        async with vibeue.pie_session(1280, 720):
+            paths = await vibeue.capture_poses({
+                "summit": ((0, 0, 9000), 45, -20),              # (location, yaw, pitch)
+                "creek":  ((-3500, 2200, 400), 200, -5, 70),    # optional 4th value: horizontal FOV
+            }, "C:/Proj/Saved/Shots/pass3", buffers=("BaseColor", "WorldNormal"))
+            sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
+
+    poses is {name: (location, yaw, pitch[, fov])} (or a list of (name, pose) pairs, kept in order;
+    a pose may also be a dict with location / yaw / pitch / roll / fov). For each pose, in order: the
+    camera moves there, the game runs `settle` seconds (streaming, exposure, temporal history), then
+    HighResShot writes <folder>/<name>.png at exactly size (from any window size: the engine renders
+    a dummy viewport of that size) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
+    writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
+    ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
+    "SceneDepth", ...). Returns the paths in that order.
+
+    hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
+    never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
+    capture_game() for a shot with the UI). screen_percentage (default 100) is set for the run so the
+    shot is rendered at its own size, not upscaled from the viewport's setting; None leaves it alone.
+    run_up_frames sets r.HighResScreenshotDelay (engine default 4) for the run.
+
+    Restored on every path, exceptions included: the player's view target, the HUD, the on-screen
+    messages, r.ScreenPercentage and r.HighResScreenshotDelay (written back through the console,
+    so they keep their old values at console priority), the background-throttling setting
+    (turned off for the run so an unfocused editor does not drop to 3 fps), and the spawned camera
+    is destroyed. Raises PoseCaptureError (a RuntimeError) at once when PIE is not running.
+
+    Each pose costs settle + about 1 s; keep a call under about 45 s (the client times out after
+    roughly a minute while the script keeps running): about twelve poses with settle=2.
+    """
+    width, height = int(size[0]), int(size[1])
+    if width <= 0 or height <= 0:
+        raise ValueError("size must be positive, got {!r}".format(size))
+    items = list(poses.items()) if isinstance(poses, dict) else [tuple(p) for p in poses]
+    parsed_all = [(str(n), _parse_pose(n, p)) for n, p in items]     # validate before touching anything
+    if not parsed_all:
+        raise ValueError("capture_poses: no poses given")
+    stems = [_safe_file_stem(n) for n, _ in parsed_all]
+    if len(set(stems)) != len(stems):
+        raise ValueError("capture_poses: pose names must give distinct file names: {}".format(stems))
+    if world is None:
+        world = game_world()
+    if world is None or not _pie_running():
+        raise PoseCaptureError("vibeue.capture_poses: PIE is not running. Start it first, e.g. "
+                               "`async with vibeue.pie_session(1280, 720):`")
+    folder = os.path.abspath(folder)
+    os.makedirs(folder, exist_ok=True)
+
+    gate = GateSession(throttle=False)
+    camera = PoseCamera(world, hide_ui=hide_ui)
+    cvars = _CvarBracket(world)
+    paths = []
+    try:
+        gate.enter()
+        camera.open()
+        if screen_percentage is not None:
+            cvars.set("r.ScreenPercentage", float(screen_percentage))
+        if run_up_frames is not None:
+            cvars.set("r.HighResScreenshotDelay", int(run_up_frames), read=_cvar_int)
+        for (name, pose), stem in zip(items, stems):
+            parsed = camera.set_pose(name, pose)
+            await asyncio.sleep(max(0.0, float(settle)))
+            shot = os.path.join(folder, stem + ".png")
+            got = await _highres_shot(world, shot, width, height)
+            if got != (width, height):
+                raise PoseCaptureError("vibeue: {} is {}x{}, expected {}x{}".format(
+                    shot, got[0], got[1], width, height))
+            paths.append(shot)
+            for mode in buffers:
+                buffer_path = os.path.join(folder, "{}_{}.png".format(stem, _safe_file_stem(mode)))
+                await _buffer_capture(world, parsed, str(mode), buffer_path, width, height)
+                paths.append(buffer_path)
+        return paths
+    finally:
+        notes = cvars.restore(world if game_world() is not None else None)
+        notes += camera.close()
+        gate.exit()
+        for note in notes:
+            unreal.log_warning("vibeue.capture_poses: " + note)
+
+
+def _sheet_world():
+    try:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    except Exception:
+        world = None
+    return world if world is not None else game_world()
+
+
+def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None,
+                  tile_width: int = 640, background=(0.16, 0.16, 0.16), label_height: int = 34) -> str:
+    """Tile PNG/JPG images into one labelled PNG and return its path.
+
+        vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/sheet.png")                  # labels = file names
+        vibeue.contact_sheet(paths, out, ["before", "after"], columns=2, tile_width=960)
+
+    The engine does the work, so no Python package is needed (the editor's Python has no imaging
+    library): each image is loaded with RenderingLibrary.import_file_as_texture2d and drawn scaled,
+    with its label (the engine's Roboto font) underneath, on a Canvas into one RGBA8 render target
+    at target gamma 2.2 (which keeps the source colours), and the target is written with
+    export_render_target (whose PNG carries junk after IEND in 5.9; it is cut off). Tiles take the
+    first image's aspect ratio and every image is fitted inside its tile; columns defaults to
+    ceil(sqrt(n)). Needs a rendering editor (not -nullrhi). Raises ValueError for a missing file or
+    a label count that does not match.
+    """
+    paths = [os.path.abspath(p) for p in paths]
+    if not paths:
+        raise ValueError("contact_sheet: no images")
+    missing = [p for p in paths if not os.path.isfile(p)]
+    if missing:
+        raise ValueError("contact_sheet: missing files: {}".format(missing))
+    if labels is None:
+        labels = [os.path.splitext(os.path.basename(p))[0] for p in paths]
+    labels = [str(label) for label in labels]
+    if len(labels) != len(paths):
+        raise ValueError("contact_sheet: {} labels for {} images".format(len(labels), len(paths)))
+    out = os.path.abspath(out)
+    if not out.lower().endswith(".png"):
+        out += ".png"
+    world = _sheet_world()
+    if world is None:
+        raise RuntimeError("contact_sheet: no editor world to draw with")
+
+    textures = []
+    for path in paths:
+        texture = unreal.RenderingLibrary.import_file_as_texture2d(world, path)
+        if texture is None:
+            raise RuntimeError("contact_sheet: the engine could not load {}".format(path))
+        textures.append(texture)
+    first = textures[0]
+    aspect = float(first.blueprint_get_size_y()) / max(1, first.blueprint_get_size_x())
+    columns = int(columns) if columns else int(math.ceil(math.sqrt(len(paths))))
+    rows = int(math.ceil(len(paths) / float(columns)))
+    gap = 8
+    tile_w = int(tile_width)
+    tile_h = int(round(tile_w * aspect))
+    cell_h = tile_h + int(label_height)
+    sheet_w = columns * tile_w + (columns + 1) * gap
+    sheet_h = rows * cell_h + (rows + 1) * gap
+
+    clear = unreal.LinearColor(float(background[0]), float(background[1]), float(background[2]), 1.0)
+    target = unreal.RenderingLibrary.create_render_target2d(
+        world, sheet_w, sheet_h, unreal.TextureRenderTargetFormat.RTF_RGBA8, clear, False)
+    # Measured: an RGBA8 target at TargetGamma 2.2 reproduces the source pixels (mean RGB 108.7 /
+    # 149.2 / 137.3 against 108.7 / 149.2 / 137.2); the defaults (gamma 0, or an sRGB target) came
+    # out darker (72.6 ...) or washed out (134.1 ...).
+    target.set_editor_property("target_gamma", 2.2)
+    font = unreal.load_object(None, "/Engine/EngineFonts/Roboto.Roboto")
+    canvas, _size, context = unreal.RenderingLibrary.begin_draw_canvas_to_render_target(world, target)
+    try:
+        for index, (texture, label) in enumerate(zip(textures, labels)):
+            col, row = index % columns, index // columns
+            x = gap + col * (tile_w + gap)
+            y = gap + row * (cell_h + gap)
+            # Fit each image inside the tile with its own aspect ratio (letterboxed when it differs).
+            tex_w = max(1, texture.blueprint_get_size_x())
+            tex_h = max(1, texture.blueprint_get_size_y())
+            scale = min(tile_w / float(tex_w), tile_h / float(tex_h))
+            draw_w, draw_h = tex_w * scale, tex_h * scale
+            canvas.draw_texture(texture, unreal.Vector2D(x + (tile_w - draw_w) / 2.0, y + (tile_h - draw_h) / 2.0),
+                                unreal.Vector2D(draw_w, draw_h),
+                                unreal.Vector2D(0, 0), unreal.Vector2D(1, 1),
+                                unreal.LinearColor(1, 1, 1, 1), unreal.BlendMode.BLEND_OPAQUE)
+            if font is not None:
+                canvas.draw_text(font, label, unreal.Vector2D(x + 6, y + tile_h + 4),
+                                 unreal.Vector2D(1.0, 1.0), unreal.LinearColor(0.92, 0.92, 0.92, 1.0))
+    finally:
+        unreal.RenderingLibrary.end_draw_canvas_to_render_target(world, context)
+    folder, name = os.path.split(out)
+    os.makedirs(folder, exist_ok=True)
+    if os.path.exists(out):
+        os.remove(out)
+    unreal.RenderingLibrary.export_render_target(world, target, folder, name)
+    unreal.RenderingLibrary.release_render_target2d(target)
+    _png_trim(out)
+    if _png_size(out) is None:
+        raise RuntimeError("contact_sheet: export_render_target wrote no PNG to {}".format(out))
+    return out
+
+
+# --- A/B frame-cost measurement in one PIE session (issue #699) -------------------------------
+#
+# "What does this feature cost?" was answered 259 times in a week by private GetFrameTimings loops.
+# Session-to-session noise is 1-3 ms, so only states alternated INSIDE one PIE session give a usable
+# difference, and the hand-written loops left the level in their last state. measure_ab() alternates
+# the states in each round in ABBA order (drift cancels), samples Epic's
+# PerfToolset.StatsToolset.GetFrameTimings once per frame from a Slate post-tick callback, reports
+# per-round medians, their spread and the paired per-round differences, and always puts the first
+# state, the screen percentage and the view back.
+#
+# Two measurement traps it reports instead of hiding:
+# - A capped frame (t.MaxFPS, vsync, editor smoothing) measures nothing in FrameMs: the frame is the
+#   cap. Thread and GPU times still measure the work; the result says "capped" and why.
+# - GRenderThreadTime is computed per WINDOW by the Slate renderer, so in an editor with a PIE window
+#   the last window drawn leaves about zero behind: RenderThreadMs reads ~0 there. The result marks
+#   the render thread "unreliable" rather than report a difference of zero.
+#
+# Long runs split themselves across calls (each call stays under budget_s, below the ~60 s client
+# timeout): the job's samples live in a registry on the unreal module, and every call ends with the
+# first state, the screen percentage and the view restored, so an abandoned job leaves nothing behind.
+# MeasureAB.run(set_state, budget_s) is the resumable unit a background-job runner can drive.
+
+_STATS_TOOLSET = "PerfToolset.StatsToolset"
+_TIMING_FIELDS = (("frame_ms", "frameMs"), ("game_ms", "gameThreadMs"), ("render_ms", "renderThreadMs"),
+                  ("rhi_ms", "rhiThreadMs"), ("gpu_ms", "gpuMs"))
+_REPORTED = ("gpu_ms", "game_ms", "render_ms", "rhi_ms", "frame_ms")
+
+
+def _median(values):
+    values = sorted(values)
+    n = len(values)
+    if n == 0:
+        return None
+    mid = n // 2
+    return values[mid] if n % 2 else 0.5 * (values[mid - 1] + values[mid])
+
+
+def _frame_timings() -> dict:
+    """One GetFrameTimings reading as {frame_ms, game_ms, render_ms, rhi_ms, gpu_ms}."""
+    res = unreal.ToolsetRegistry.execute_tool(_STATS_TOOLSET, "GetFrameTimings", "{}")
+    if res.error:
+        raise RuntimeError("{}::GetFrameTimings failed: {}".format(_STATS_TOOLSET, res.error))
+    value = _decode_stable(res.get_value_as_json_string())
+    if isinstance(value, dict) and "returnValue" in value:
+        value = _decode_stable(value["returnValue"])
+    lowered = {str(k).lower(): v for k, v in value.items()}
+    return {ours: float(lowered.get(theirs.lower(), 0.0)) for ours, theirs in _TIMING_FIELDS}
+
+
+class _FrameSampler(object):
+    """Reads GetFrameTimings once per engine frame while recording (Slate post-tick callback; a 20 ms
+    await loop when Slate is not running). Keeps its own cost so the report can show it."""
+
+    def __init__(self):
+        self.frames = None
+        self.cost_s = 0.0
+        self.calls = 0
+        self._handle = None
+
+    def start(self):
+        if self._handle is None and _slate_running():
+            self._handle = unreal.register_slate_post_tick_callback(self._tick)
+
+    def _tick(self, _delta):
+        if self.frames is None:
+            return
+        began = time.perf_counter()
+        try:
+            self.frames.append(_frame_timings())
+        except Exception as exc:
+            self.frames.append({"error": str(exc)})
+        self.cost_s += time.perf_counter() - began
+        self.calls += 1
+
+    async def record(self, seconds: float) -> list:
+        self.frames = []
+        deadline = time.monotonic() + max(0.1, float(seconds))
+        try:
+            if self._handle is not None:
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+            else:
+                last = None
+                while time.monotonic() < deadline:
+                    frame = unreal.SystemLibrary.get_frame_count()
+                    if frame != last:
+                        last = frame
+                        self._tick(0.0)
+                    await asyncio.sleep(0.02)
+            return [f for f in self.frames if "error" not in f]
+        finally:
+            self.frames = None
+
+    def stop(self):
+        _unregister_handle(self._handle)
+        self._handle = None
+
+
+def _measure_jobs() -> dict:
+    jobs = getattr(unreal, "_vibeue_measure_jobs", None)
+    if jobs is None:
+        jobs = {}
+        unreal._vibeue_measure_jobs = jobs
+    return jobs
+
+
+async def _call_state(set_state, state):
+    value = set_state(state)
+    if inspect.isawaitable(value):
+        value = await value
+    return value
+
+
+class MeasureAB(object):
+    """One A/B measurement job; made and resumed by measure_ab(), see there.
+
+    run(set_state, budget_s) does as many (round, pose) units as fit in budget_s (at least one),
+    restores everything, and returns a progress dict, or the final result once every unit is done.
+    It keeps only plain numbers between calls, so it is safe to hold across PIE sessions.
+    """
+
+    def __init__(self, job_id, poses, states, rounds, seconds, resolution, warmup_s, settle_s):
+        items = list(poses.items()) if isinstance(poses, dict) else [tuple(p) for p in poses]
+        if not items:
+            raise ValueError("measure_ab: no poses given")
+        self.pose_names = [str(n) for n, _ in items]
+        self.poses = {str(n): _parse_pose(n, p) for n, p in items}
+        if len(set(self.pose_names)) != len(self.pose_names):
+            raise ValueError("measure_ab: duplicate pose names")
+        self.states = [s for s in states]
+        if len(self.states) < 2 or len(set(map(repr, self.states))) != len(self.states):
+            raise ValueError("measure_ab: need at least two distinct states, got {!r}".format(states))
+        self.rounds = int(rounds)
+        if self.rounds < 1:
+            raise ValueError("measure_ab: rounds must be >= 1")
+        self.seconds = float(seconds)
+        self.resolution = None if resolution is None else (int(resolution[0]), int(resolution[1]))
+        self.warmup_s = float(warmup_s)
+        self.settle_s = float(settle_s)
+        self.id = job_id
+        self.units = [(r, name) for r in range(self.rounds) for name in self.pose_names]
+        self.next_unit = 0
+        self.calls = 0
+        # rounds[pose][state] = [per-round summary dict, ...]
+        self.data = {name: {repr(s): [] for s in self.states} for name in self.pose_names}
+        self.notes = []
+        self.environment = {}
+        self.sampler_ms = []
+        self.result = None
+
+    def signature(self):
+        return (self.pose_names, [(self.poses[n]["location"].x, self.poses[n]["location"].y,
+                                   self.poses[n]["location"].z, self.poses[n]["yaw"],
+                                   self.poses[n]["pitch"]) for n in self.pose_names],
+                [repr(s) for s in self.states], self.rounds, self.seconds, self.resolution)
+
+    @property
+    def done(self) -> bool:
+        return self.next_unit >= len(self.units)
+
+    def _order(self, round_index):
+        states = list(self.states)
+        if len(states) == 2:
+            return states if round_index % 2 == 0 else states[::-1]      # ABBA
+        shift = round_index % len(states)
+        return states[shift:] + states[:shift]
+
+    def _apply_resolution(self, world, cvars):
+        if self.resolution is None:
+            return
+        viewport = unreal.WidgetLayoutLibrary.get_viewport_size(world)
+        vw, vh = float(viewport.x), float(viewport.y)
+        if vw <= 0 or vh <= 0:
+            self.notes.append("viewport size unknown; resolution not applied")
+            return
+        rw, rh = self.resolution
+        percentage = 100.0 * rh / vh
+        cvars.set("r.ScreenPercentage", round(percentage, 3))
+        render = (int(round(vw * percentage / 100.0)), int(round(vh * percentage / 100.0)))
+        self.environment.update({"viewport": [int(vw), int(vh)], "screen_percentage": round(percentage, 3),
+                                 "render_resolution": list(render)})
+        if abs(rw / float(rh) - vw / vh) > 0.01:
+            note = ("viewport {}x{} has another aspect ratio than {}x{}: scenes render at {}x{} "
+                    "(height matched)".format(int(vw), int(vh), rw, rh, render[0], render[1]))
+            if note not in self.notes:
+                self.notes.append(note)
+
+    def _read_environment(self):
+        self.environment.update({"t.MaxFPS": _cvar_float("t.MaxFPS"), "r.VSync": _cvar_int("r.VSync"),
+                                 "r.VSyncEditor": _cvar_int("r.VSyncEditor")})
+
+    async def run(self, set_state, budget_s: float = 40.0, world=None) -> dict:
+        if self.done:
+            return self.result
+        if world is None:
+            world = game_world()
+        if world is None or not _pie_running():
+            raise PoseCaptureError("vibeue.measure_ab: PIE is not running. Start it first, e.g. "
+                                   "`async with vibeue.pie_session(1280, 720):`")
+        started = time.monotonic()
+        self.calls += 1
+        gate = GateSession(throttle=False)
+        camera = PoseCamera(world, hide_ui=False)
+        cvars = _CvarBracket(world)
+        sampler = _FrameSampler()
+        touched_state = False
+        failure = None
+        restore_errors = []
+        state_restore_error = None
+        unit_s = self.settle_s + len(self.states) * (self.warmup_s + self.seconds) + 0.5
+        try:
+            gate.enter()
+            camera.open()
+            self._apply_resolution(world, cvars)
+            self._read_environment()
+            sampler.start()
+            done_here = 0
+            while not self.done:
+                if done_here and time.monotonic() - started + unit_s > float(budget_s):
+                    break
+                round_index, name = self.units[self.next_unit]
+                camera.set_pose(name, self.poses[name])
+                await asyncio.sleep(self.settle_s)
+                for state in self._order(round_index):
+                    touched_state = True
+                    await _call_state(set_state, state)
+                    await asyncio.sleep(self.warmup_s)
+                    frames = await sampler.record(self.seconds)
+                    self._store(name, state, round_index, frames)
+                self.next_unit += 1
+                done_here += 1
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            sampler.stop()
+            if sampler.calls:
+                self.sampler_ms.append(1000.0 * sampler.cost_s / sampler.calls)
+            if touched_state:
+                try:
+                    await _call_state(set_state, self.states[0])
+                except BaseException as exc:
+                    state_restore_error = "set_state({!r}) to restore the first state raised: {!r}".format(
+                        self.states[0], exc)
+                    restore_errors.append(state_restore_error)
+            restore_errors += cvars.restore(world if game_world() is not None else None)
+            restore_errors += camera.close()
+            gate.exit()
+            for note in restore_errors:
+                unreal.log_warning("vibeue.measure_ab: " + note)
+                if note not in self.notes:
+                    self.notes.append(note)
+            if state_restore_error and failure is None:
+                raise RuntimeError("vibeue.measure_ab: " + state_restore_error)
+        if self.done:
+            self.result = self._summarize()
+            return self.result
+        return {"done": False, "job": self.id, "units_done": self.next_unit, "units": len(self.units),
+                "call_seconds": round(time.monotonic() - started, 1),
+                "next": "call measure_ab again with job={!r} (same poses, set_state and settings)"
+                        .format(self.id),
+                "notes": list(self.notes)}
+
+    def _store(self, name, state, round_index, frames):
+        summary = {"round": round_index, "frames": len(frames)}
+        for key in _REPORTED:
+            summary[key] = _median([f[key] for f in frames]) if frames else None
+        self.data[name][repr(state)].append(summary)
+
+    def _summarize(self) -> dict:
+        first, poses_out, warnings = self.states[0], {}, list(self.notes)
+        max_fps = self.environment.get("t.MaxFPS") or 0.0
+        for name in self.pose_names:
+            per_state = {}
+            for state in self.states:
+                rounds = self.data[name][repr(state)]
+                entry = {"frames": sum(r["frames"] for r in rounds)}
+                for key in _REPORTED:
+                    values = [r[key] for r in rounds if r[key] is not None]
+                    entry[key] = {"median": _rnd(_median(values)),
+                                  "spread": _rnd(max(values) - min(values)) if values else None,
+                                  "rounds": [_rnd(v) for v in values]}
+                per_state[str(state)] = entry
+            diffs = {}
+            for state in self.states[1:]:
+                by_round_a = {r["round"]: r for r in self.data[name][repr(first)]}
+                by_round_b = {r["round"]: r for r in self.data[name][repr(state)]}
+                entry = {}
+                for key in _REPORTED:
+                    paired = [by_round_b[i][key] - by_round_a[i][key] for i in sorted(by_round_a)
+                              if i in by_round_b and by_round_a[i][key] is not None
+                              and by_round_b[i][key] is not None]
+                    noise = max([per_state[str(s)][key]["spread"] or 0.0 for s in (first, state)])
+                    median_diff = _median(paired)
+                    diff_spread = (max(paired) - min(paired)) if paired else None
+                    entry[key] = {
+                        "median": _rnd(median_diff),
+                        "rounds": [_rnd(v) for v in paired],
+                        "spread": _rnd(diff_spread),
+                        "noise": _rnd(noise),
+                        "significant": _significant(paired),
+                    }
+                diffs["{} - {}".format(state, first)] = entry
+            # Honest flags: a capped frame, an unmeasured render thread.
+            flags = {}
+            frames = [per_state[str(s)]["frame_ms"]["median"] for s in self.states]
+            busiest = [max(per_state[str(s)][k]["median"] or 0.0 for k in ("game_ms", "gpu_ms", "render_ms",
+                                                                             "rhi_ms")) for s in self.states]
+            capped = [f is not None and b > 0 and f > 1.15 * b for f, b in zip(frames, busiest)]
+            if any(capped):
+                flags["frame_capped"] = True
+                why = ("t.MaxFPS {}".format(_format_cvar(max_fps)) if max_fps else
+                       "a frame limiter (r.VSync / r.VSyncEditor, the editor's or the display's limit)")
+                warnings.append(
+                    "{}: the frame ({} ms) is longer than its busiest thread / the GPU ({} ms): it is "
+                    "held by {}, so frame_ms measures the cap, not the work. Compare gpu_ms, game_ms "
+                    "and rhi_ms.".format(name, frames[0], _rnd(busiest[0]), why))
+            render = [per_state[str(s)]["render_ms"]["median"] or 0.0 for s in self.states]
+            gpu = [per_state[str(s)]["gpu_ms"]["median"] or 0.0 for s in self.states]
+            if all(r < max(0.2, 0.05 * g) for r, g in zip(render, gpu)):
+                flags["render_thread_unreliable"] = True
+                warnings.append(
+                    "{}: render_ms reads ~0 ({}): with an editor and a PIE window the Slate renderer "
+                    "computes GRenderThreadTime per window and the last one drawn leaves ~0, so the "
+                    "render thread is NOT measured here (a packaged single-window game reads it)."
+                    .format(name, render))
+            poses_out[name] = {"states": per_state, "diff": diffs, "flags": flags}
+        if self.sampler_ms:
+            warnings.append("the sampler (one GetFrameTimings call per frame) costs about {} ms of game "
+                            "thread per frame in every state; it cancels in the differences"
+                            .format(_rnd(_median(self.sampler_ms))))
+        seen, unique = set(), []
+        for w in warnings:
+            if w not in seen:
+                seen.add(w)
+                unique.append(w)
+        return {"done": True, "job": self.id, "states": [str(s) for s in self.states],
+                "rounds": self.rounds, "seconds": self.seconds, "warmup_s": self.warmup_s,
+                "resolution": list(self.resolution) if self.resolution else None,
+                "environment": dict(self.environment), "calls": self.calls, "poses": poses_out,
+                "warnings": unique}
+
+
+def _significant(paired):
+    """Whether paired per-round differences show a real change: at least three rounds, every round
+    the same sign, and the median larger than the rounds' own spread. None with fewer rounds.
+
+    The per-state spread ("noise") is NOT the yardstick: it holds the drift between rounds (another
+    process taking the GPU for a while), which pairing a round's states cancels. Measured on a
+    shared GPU: 100 % vs 200 % screen percentage paired +3.07 / +3.36 / +0.92 ms while the states
+    themselves wandered 4 ms from round to round.
+    """
+    if len(paired) < 3:
+        return None
+    same_sign = all(v > 0 for v in paired) or all(v < 0 for v in paired)
+    return bool(same_sign and abs(_median(paired)) > (max(paired) - min(paired)))
+
+
+def _rnd(value, digits=3):
+    return None if value is None else round(float(value), digits)
+
+
+async def measure_ab(poses, set_state, states=("off", "on"), rounds: int = 3, seconds: float = 3.0,
+                     resolution=(1920, 1080), *, warmup_s: float = 1.0, settle_s: float = 1.0,
+                     budget_s: float = 40.0, job: Optional[str] = None, reset: bool = False,
+                     world=None) -> dict:
+    """Measure what a state change costs: GPU, game-thread (and render-thread) medians per pose for
+    each state, alternated inside ONE PIE session, with spread and paired differences.
+
+        def set_state(state):                       # sync or async; called with each entry of states
+            unreal.SystemLibrary.execute_console_command(vibeue.game_world(),
+                "r.Nanite {}".format(1 if state == "on" else 0))
+
+        async with vibeue.pie_session(1280, 720):
+            r = await vibeue.measure_ab({"summit": ((0, 0, 9000), 45, -20)}, set_state, job="nanite")
+        r          # {"done": False, "job": "nanite", ...} -> send the same script again until done
+
+    For every (round, pose): the pose camera moves there (as in capture_poses), the game settles
+    settle_s, then each state in turn is applied with set_state(state), given warmup_s, and sampled
+    for `seconds` with one PerfToolset.StatsToolset.GetFrameTimings reading per frame. Rounds
+    alternate the order (ABBA for two states) so a slow drift cancels. resolution sets
+    r.ScreenPercentage so the scene renders that many pixels (height matched) whatever the window
+    size; None leaves it.
+
+    The result, per pose: states[<state>][gpu_ms|game_ms|render_ms|rhi_ms|frame_ms] = {median of the
+    per-round medians, spread (max - min of them), rounds}, and diff["<state> - <first>"][...] =
+    {median of the paired per-round differences, their rounds and spread, noise (the larger state
+    spread: drift between rounds, which the pairing cancels), significant (three or more rounds, all
+    of one sign, |median| above their spread; None with fewer rounds)}; flags frame_capped /
+    render_thread_unreliable with
+    the reasons in warnings (see the notes above this function); environment (viewport, screen
+    percentage, render resolution, t.MaxFPS, r.VSync). The sampler's own game-thread cost per frame is
+    reported; it is the same in every state.
+
+    Splitting: one call does as many (round, pose) units as fit in budget_s (at least one, each
+    settle_s + len(states) * (warmup_s + seconds)), then returns {"done": False, "job", ...}; call
+    again with job=<id> and the same arguments to continue (set_state is taken from the newest call).
+    A finished job returns its result again; reset=True starts it over. job=None makes a new id.
+    PIE may be stopped and restarted between calls (it is not compared across sessions: each pair
+    of states is measured inside one unit).
+
+    Restored at the end of EVERY call, after success, an exception or cancellation: set_state(states[0])
+    (when any state was applied), r.ScreenPercentage, the view target (the pose camera is destroyed)
+    and background throttling (off during the run). Raises PoseCaptureError when PIE is not running,
+    RuntimeError when restoring the first state fails.
+    """
+    jobs = _measure_jobs()
+    if job is None:
+        job = "measure_ab_{}".format(int(time.time() * 1000) % 100000000)
+    job = str(job)
+    candidate = MeasureAB(job, poses, states, rounds, seconds, resolution, warmup_s, settle_s)
+    existing = jobs.get(job)
+    if existing is not None and not reset:
+        if existing.signature() != candidate.signature():
+            raise ValueError("measure_ab: job {!r} exists with other poses / states / rounds / seconds / "
+                             "resolution; pass reset=True to start it over".format(job))
+        runner = existing
+    else:
+        runner = candidate
+        jobs[job] = runner
+    return await runner.run(set_state, budget_s=budget_s, world=world)
+
+
+def measure_ab_jobs() -> dict:
+    """{job id: "done" or "<units done>/<units>"} for the measure_ab() jobs of this editor session."""
+    return {k: ("done" if v.done else "{}/{}".format(v.next_unit, len(v.units)))
+            for k, v in _measure_jobs().items()}
 
 
 # --- Small API traps -------------------------------------------------------------------------

@@ -4,6 +4,7 @@
 #include "Utils/VibeUEPaths.h"
 #include "Utils/VibeUEReadinessSignal.h"
 #include "Utils/VibeUEMcpStatus.h"
+#include "AssetCompilingManager.h"
 #include "Containers/Ticker.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/CriticalSection.h"
@@ -18,8 +19,12 @@
 #include "Misc/ScopeLock.h"
 #include "Misc/SlowTask.h"
 #include "Misc/SlowTaskStack.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "ShaderCompiler.h"
 
 #include <atomic>
 
@@ -34,6 +39,11 @@ namespace
 	// writer. The module read must stay on the game thread; the writer only touches these atomics.
 	std::atomic<uint32> GMcpPort{ 0 };
 	std::atomic<bool> GMcpListening{ false };
+	// Background compile work (issue #697): what an editor that is "ready" still has to finish before it is idle (shader
+	// jobs, assets compiling asynchronously: textures, static meshes, Niagara...). Sampled on the game-thread ticker,
+	// because the managers are game-thread objects; -1 = not sampled yet.
+	std::atomic<int32> GShaderJobs{ -1 };
+	std::atomic<int32> GAssetCompilations{ -1 };
 	std::atomic<bool> GStopRequested{ false };
 	FTSTicker::FDelegateHandle GTickerHandle;
 
@@ -172,6 +182,64 @@ namespace
 	// crashes mid-write reaches RequestStopFromAnyThread on itself and must not deadlock.
 	FCriticalSection GHealthWriteLock;
 
+	// The build lease of BuildAndLaunchGame (issue #721): <Project>/Saved/VibeUE/Signals/build.json. Its full path is set
+	// on the game thread in Start(), before the writer thread exists, and only read afterwards.
+	FString GBuildLeasePath;
+
+	/**
+	 * The "build" object of the heartbeat: the lease path and its summary, so an agent that reads the health file learns
+	 * that a build of this project is running (or how the last one ended) without asking anyone. A lease that says
+	 * "running" for a process that no longer exists is reported as "abandoned" (the script was killed mid-build; its
+	 * lock went with it, so the next invocation builds normally). Writer thread.
+	 */
+	TSharedRef<FJsonObject> ReadBuildLease()
+	{
+		const TSharedRef<FJsonObject> Build = MakeShared<FJsonObject>();
+		Build->SetStringField(TEXT("lease"), GBuildLeasePath);
+
+		FString Text;
+		TSharedPtr<FJsonObject> Lease;
+		if (!GBuildLeasePath.IsEmpty() && FFileHelper::LoadFileToString(Text, *GBuildLeasePath))
+		{
+			FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Lease);
+		}
+		if (!Lease.IsValid())
+		{
+			Build->SetStringField(TEXT("status"), TEXT("none"));
+			return Build;
+		}
+
+		FString Status;
+		Lease->TryGetStringField(TEXT("status"), Status);
+		double LeasePid = 0.0;
+		Lease->TryGetNumberField(TEXT("pid"), LeasePid);
+		if (Status == TEXT("running") && LeasePid > 0.0 && !FPlatformProcess::IsApplicationRunning(static_cast<uint32>(LeasePid)))
+		{
+			Status = TEXT("abandoned");
+		}
+		Build->SetStringField(TEXT("status"), Status.IsEmpty() ? TEXT("unknown") : Status);
+		Build->SetNumberField(TEXT("pid"), LeasePid);
+		for (const TCHAR* Key : { TEXT("phase"), TEXT("target"), TEXT("config"), TEXT("startedUtc"), TEXT("finishedUtc"), TEXT("result") })
+		{
+			FString Value;
+			Lease->TryGetStringField(Key, Value);
+			Build->SetStringField(Key, Value);
+		}
+		for (const TCHAR* Key : { TEXT("exitCode"), TEXT("errorCount") })
+		{
+			double Value = 0.0;
+			if (Lease->TryGetNumberField(Key, Value))
+			{
+				Build->SetNumberField(Key, Value);
+			}
+			else
+			{
+				Build->SetField(Key, MakeShared<FJsonValueNull>());
+			}
+		}
+		return Build;
+	}
+
 	void DeleteHealthFiles()
 	{
 		IFileManager& FileManager = IFileManager::Get();
@@ -205,6 +273,9 @@ namespace
 		// MCP endpoint status (issue B6) — snapshot taken on the game-thread ticker below.
 		Root->SetNumberField(TEXT("mcpPort"), static_cast<double>(GMcpPort.load(std::memory_order_relaxed)));
 		Root->SetBoolField(TEXT("mcpListening"), GMcpListening.load(std::memory_order_relaxed));
+		// Background compile work (issue #697): BuildAndLaunchGame -WaitForIdle waits for both to read 0.
+		Root->SetNumberField(TEXT("shaderJobs"), static_cast<double>(GShaderJobs.load(std::memory_order_relaxed)));
+		Root->SetNumberField(TEXT("assetCompilations"), static_cast<double>(GAssetCompilations.load(std::memory_order_relaxed)));
 
 		// Slow task / modal (issue #681): while either is true the MCP server refuses tool calls ("Not run: the Unreal
 		// Editor is running a slow task" / "is showing a modal dialog") and the stall figure grows: wait, do not relaunch.
@@ -229,6 +300,9 @@ namespace
 			Root->SetStringField(TEXT("modalTitle"), bModal ? ModalTitle : FString());
 			Root->SetNumberField(TEXT("modalSeconds"), bModal ? Since(GModalSinceSeconds) : 0.0);
 		}
+
+		// Build lease (issue #721): whether BuildAndLaunchGame is building this project, and how the last build ended.
+		Root->SetObjectField(TEXT("build"), ReadBuildLease());
 
 		FString Payload;
 		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Payload);
@@ -271,6 +345,9 @@ void FVibeUEHealthSignal::Start()
 
 	GLastGameThreadSeconds.store(FPlatformTime::Seconds(), std::memory_order_relaxed);
 	GStopRequested.store(false, std::memory_order_relaxed);
+	// The script writes the lease under the project folder, never under -UserDir: ProjectDir, not ProjectSavedDir.
+	GBuildLeasePath = FPaths::ConvertRelativePathToFull(
+		FPaths::Combine(FPaths::ProjectDir(), TEXT("Saved"), TEXT("VibeUE"), TEXT("Signals"), TEXT("build.json")));
 
 	// Seed the MCP snapshot on the game thread so the very first heartbeat (written before the ticker
 	// first fires) reports a real port rather than 0. Start() is called from RegisterToolsets.
@@ -300,6 +377,15 @@ void FVibeUEHealthSignal::Start()
 				FVibeUEMcpStatus::Query(McpPort, bMcpListening);
 				GMcpPort.store(McpPort, std::memory_order_relaxed);
 				GMcpListening.store(bMcpListening, std::memory_order_relaxed);
+			}
+
+			// Compile backlog (issue #697), at most once a second: both are cheap counters.
+			static double LastCompileRefreshSeconds = 0.0;
+			if (NowSeconds - LastCompileRefreshSeconds > 1.0)
+			{
+				LastCompileRefreshSeconds = NowSeconds;
+				GShaderJobs.store(GShaderCompilingManager ? GShaderCompilingManager->GetNumRemainingJobs() : 0, std::memory_order_relaxed);
+				GAssetCompilations.store(FAssetCompilingManager::Get().GetNumRemainingAssets(), std::memory_order_relaxed);
 			}
 			return true;
 		});
@@ -404,4 +490,28 @@ void FVibeUEHealthSignal::RequestStopFromAnyThread()
 bool FVibeUEHealthSignal::IsWriterThreadOwned()
 {
 	return GWriterThread.IsValid();
+}
+
+bool FVibeUEHealthSignal::IsInSlowTask(FString* OutText)
+{
+	const bool bInSlowTask = IsInGameThread() && IsEngineInSlowTask();
+	if (OutText)
+	{
+		*OutText = bInSlowTask ? ReadSlowTaskText() : FString();
+	}
+	return bInSlowTask;
+}
+
+bool FVibeUEHealthSignal::IsModalWindowOpen(FString* OutTitle)
+{
+	TSharedPtr<SWindow> Modal;
+	if (IsInGameThread() && FSlateApplication::IsInitialized())
+	{
+		Modal = FSlateApplication::Get().GetActiveModalWindow();
+	}
+	if (OutTitle)
+	{
+		*OutTitle = Modal.IsValid() ? Modal->GetTitle().ToString() : FString();
+	}
+	return Modal.IsValid();
 }

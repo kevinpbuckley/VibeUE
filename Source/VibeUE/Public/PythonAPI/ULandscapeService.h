@@ -334,6 +334,34 @@ struct FSplineCreateResult
 // Heightmap Import Data Structs
 // =========================================================================
 
+/** One landscape vertex whose height differs from a heightmap file */
+USTRUCT(BlueprintType)
+struct FHeightmapVertexDiff
+{
+	GENERATED_BODY()
+
+	/** Landscape vertex index (as in get_height_in_region) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 X = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 Y = 0;
+
+	/** 16-bit heights (0-65535, 32768 = landscape Z) in the landscape and in the file */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 LandscapeValue = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 FileValue = 0;
+
+	/** The same as world-space Z (cm) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	float LandscapeHeight = 0.0f;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	float FileHeight = 0.0f;
+};
+
 /** Result of importing a heightmap */
 USTRUCT(BlueprintType)
 struct FHeightmapImportResult
@@ -349,6 +377,250 @@ struct FHeightmapImportResult
 
 	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
 	FString ErrorMessage;
+
+	/** The rectangle written, in landscape vertex indices: "X1,Y1-X2,Y2" (inclusive). Empty when nothing was written. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString Region;
+
+	/** The edit layer the heights went into (or would have): the active editing layer, else the bottom layer. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString EditLayer;
+
+	/** True when ExpectedBaseline was given and the landscape differed from it, and nothing was written. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bRefused = false;
+
+	/** With ExpectedBaseline: vertices inside the written rectangle whose height differs from the baseline (hand edits). */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumHandEditedVertices = 0;
+
+	/** Bounding box of those vertices (landscape vertex indices, inclusive); -1 when there are none. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 HandEditMinX = -1;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 HandEditMinY = -1;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 HandEditMaxX = -1;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 HandEditMaxY = -1;
+
+	/** The differing vertices, at most 1000 (see bHandEditsTruncated). */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FHeightmapVertexDiff> HandEditedVertices;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bHandEditsTruncated = false;
+
+	/** With bKeepHandEdits: how many hand-edited vertices kept the landscape's height instead of the file's. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumHandEditsKept = 0;
+};
+
+/** Result of comparing a landscape's heights with a heightmap file (DiffHeightmap) */
+USTRUCT(BlueprintType)
+struct FHeightmapDiffResult
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString ErrorMessage;
+
+	/** Landscape (and file) resolution, e.g. "1009x1009" */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString Resolution;
+
+	/** The edit layer compared: the one ImportHeightmap writes into (the active editing layer, else the bottom layer). */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString EditLayer;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumVerticesCompared = 0;
+
+	/** Vertices whose 16-bit height differs between the landscape and the file. 0 = identical. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumDifferent = 0;
+
+	/** Bounding box of the differing vertices (landscape vertex indices, inclusive); -1 when there are none. */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 MinX = -1;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 MinY = -1;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 MaxX = -1;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 MaxY = -1;
+
+	/** Largest |landscape - file| in world centimetres */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	float MaxAbsDeltaCm = 0.0f;
+
+	/** The differing vertices in row order, at most MaxVertices (see bTruncated) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FHeightmapVertexDiff> Vertices;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bTruncated = false;
+};
+
+/** What one landscape component draws with (GetRenderMaterials) */
+USTRUCT(BlueprintType)
+struct FLandscapeRenderComponentInfo
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString ComponentName;
+
+	/** The proxy (landscape or streaming proxy) actor label that owns the component */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString ProxyLabel;
+
+	/** Section base in landscape vertex indices */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 SectionBaseX = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 SectionBaseY = 0;
+
+	/** The generated material instance LOD 0 draws with (MaterialInstances, protected in Python) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString MaterialInstance;
+
+	/** The UMaterial that instance chain ends in */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString BaseMaterial;
+
+	/** The material the component is meant to draw (the landscape's material, or the component's override) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString AssignedMaterial;
+
+	/** The permutation (shared combination instance or material holding the shader map) this component uses */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString Permutation;
+
+	/** Painted layers allocated on this component (final weightmaps), which choose the permutation */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FString> PaintedLayers;
+
+	/** Number of generated material instances (more than one with per-LOD materials) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumMaterialInstances = 0;
+
+	/** True when the component draws the engine default material instead (see Note) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bFallsBackToDefaultMaterial = false;
+
+	/** True when the instances were generated from another material than AssignedMaterial and were not rebuilt */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bStaleInstances = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString Note;
+};
+
+/** One distinct material permutation a landscape renders with, and its shader statistics (GetRenderMaterials) */
+USTRUCT(BlueprintType)
+struct FLandscapeRenderPermutationInfo
+{
+	GENERATED_BODY()
+
+	/** The object holding this permutation's shader map (a combination material instance, or the material itself) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString Permutation;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString BaseMaterial;
+
+	/** The painted layers of the components using it (the layer set that selects the permutation) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FString> PaintedLayers;
+
+	/** Components drawing with this permutation; the counts of all permutations add up to NumComponents */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 ComponentCount = 0;
+
+	/** False when the shader map could not be had (no renderer, compile error); the counts are then 0 */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bStatisticsAvailable = false;
+
+	/** Instruction counts of the worst base pass pixel / vertex shader compiled for the landscape vertex factory */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumPixelShaderInstructions = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumVertexShaderInstructions = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumPixelTextureSamples = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumVertexTextureSamples = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumVirtualTextureSamples = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumSamplers = 0;
+
+	/** Shader compile errors; non-empty means the components using it draw the default material */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FString> CompileErrors;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bFallsBackToDefaultMaterial = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString Note;
+};
+
+/** What a landscape actually renders (GetRenderMaterials) */
+USTRUCT(BlueprintType)
+struct FLandscapeRenderMaterialsResult
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString ErrorMessage;
+
+	/** The landscape actor's LandscapeMaterial ("" when none is set) */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString LandscapeMaterial;
+
+	/** The shader platform the statistics are for */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	FString ShaderPlatform;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumComponents = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumComponentsFallingBack = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 NumComponentsStale = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FLandscapeRenderPermutationInfo> Permutations;
+
+	/** Per component; empty when bIncludeComponents is false */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FLandscapeRenderComponentInfo> Components;
+
+	/** One line per problem found (fallbacks, stale instances, compile errors), empty when it renders as assigned */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	TArray<FString> Notes;
 };
 
 /** Dimensions of a heightmap file */
@@ -986,18 +1258,77 @@ public:
 	 * Resolution must still match exactly. This function does NOT resample; use
 	 * ResizeHeightmap first when needed.
 	 *
+	 * Guard against losing hand sculpting: pass ExpectedBaseline = the file of the last import (or the
+	 * export you started from). The landscape's heights are compared with it first; if any vertex differs
+	 * (someone sculpted since), nothing is written and the result has bRefused, NumHandEditedVertices,
+	 * the bounding box and the vertices. bKeepHandEdits = true imports anyway but keeps the landscape's
+	 * height at exactly those vertices (a merge). The compare reads the edit layer the import writes into
+	 * and never dirties the map. With no ExpectedBaseline the import behaves as it always did.
+	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param FilePath - Absolute path to the heightmap file
+	 * @param ExpectedBaseline - Optional absolute path of a full-size heightmap the landscape should still match
+	 * @param bKeepHandEdits - With ExpectedBaseline: keep differing vertices instead of refusing
 	 * @return Result with success status, resolution, and error message if failed
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Landscape")
 	static FHeightmapImportResult ImportHeightmap(
 		const FString& LandscapeNameOrLabel,
-		const FString& FilePath);
+		const FString& FilePath,
+		const FString& ExpectedBaseline = TEXT(""),
+		bool bKeepHandEdits = false);
+
+	/**
+	 * Import a heightmap file into a rectangle of an existing landscape; nothing outside it changes.
+	 * Maps to action="import_heightmap_region"
+	 *
+	 * The file (16-bit PNG, or a RAW whose size is unambiguous) holds the rectangle's heights: its
+	 * width x height in vertices is written with its first pixel at landscape vertex (StartX, StartY),
+	 * the indices get_height_in_region uses. The rectangle must lie inside the landscape.
+	 * ExpectedBaseline / bKeepHandEdits work as in ImportHeightmap (the baseline is a FULL-size file;
+	 * only the vertices inside the rectangle are compared, since nothing else is written).
+	 *
+	 * @param LandscapeNameOrLabel - Name or label of the landscape
+	 * @param FilePath - Absolute path to the region's heightmap file
+	 * @param StartX - Landscape vertex X of the file's first column
+	 * @param StartY - Landscape vertex Y of the file's first row
+	 * @param ExpectedBaseline - Optional absolute path of a full-size heightmap the landscape should still match
+	 * @param bKeepHandEdits - With ExpectedBaseline: keep differing vertices instead of refusing
+	 * @return Result; Region names the rectangle written
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Landscape")
+	static FHeightmapImportResult ImportHeightmapRegion(
+		const FString& LandscapeNameOrLabel,
+		const FString& FilePath,
+		int32 StartX,
+		int32 StartY,
+		const FString& ExpectedBaseline = TEXT(""),
+		bool bKeepHandEdits = false);
+
+	/**
+	 * Compare a landscape's heights with a full-size heightmap file, vertex by vertex, without changing anything.
+	 * Maps to action="diff_heightmap"
+	 *
+	 * Reads the edit layer ImportHeightmap writes into (the active editing layer, else the bottom layer) and
+	 * reports every vertex whose 16-bit height differs from the file: count, bounding box, largest difference
+	 * and the vertices themselves. Use it to see hand sculpting before an import. Read-only: does not dirty
+	 * the map or add an undo entry.
+	 *
+	 * @param LandscapeNameOrLabel - Name or label of the landscape
+	 * @param FilePath - Absolute path to a heightmap file of the landscape's resolution
+	 * @param MaxVertices - Most vertices to list (the count and bounding box always cover all of them)
+	 * @return The differences; NumDifferent 0 means identical
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Landscape")
+	static FHeightmapDiffResult DiffHeightmap(
+		const FString& LandscapeNameOrLabel,
+		const FString& FilePath,
+		int32 MaxVertices = 1000);
 
 	/**
 	 * Export a heightmap to a 16-bit PNG file by default (or RAW if a non-PNG extension is provided).
 	 * Maps to action="export_heightmap"
+	 * Read-only: does not dirty the map or add an undo entry.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param OutputFilePath - Absolute path for the output file
@@ -1087,6 +1418,7 @@ public:
 	/**
 	 * Get the height at a specific world XY location.
 	 * Maps to action="get_height_at_location"
+	 * Read-only: does not dirty the map or add an undo entry.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param WorldX - World X coordinate
@@ -1101,6 +1433,7 @@ public:
 	/**
 	 * Get height values in a rectangular region using landscape-local vertex indices.
 	 * Maps to action="get_height_in_region"
+	 * Read-only: does not dirty the map or add an undo entry.
 	 *
 	 * Returns world-space Z heights for each vertex in the region.
 	 * The array is row-major (SizeX values per row, SizeY rows).
@@ -1344,6 +1677,7 @@ public:
 	/**
 	 * Get layer weights at a world location.
 	 * Maps to action="get_layer_weights_at_location"
+	 * Read-only: does not dirty the map or add an undo entry.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param WorldX - World X coordinate
@@ -1382,6 +1716,8 @@ public:
 	/**
 	 * Set the material on a landscape.
 	 * Demoted (not an AI tool): use EditorToolset.ObjectToolset.SetProperties ({"LandscapeMaterial": ...}) instead; kept because ResizeLandscape calls it.
+	 * Unlike SetProperties it fires PostEditChangeProperty even when the value is unchanged, so it rebuilds stale material
+	 * instances (GetRenderMaterials reports them); verify with GetRenderMaterials afterwards.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param MaterialPath - Full path to the material asset
@@ -1404,6 +1740,34 @@ public:
 	static FString GetLandscapeProperty(
 		const FString& LandscapeNameOrLabel,
 		const FString& PropertyName);
+
+	/**
+	 * Report what a landscape actually renders: the generated material instances, their permutations and shader cost.
+	 * Maps to action="get_render_materials"
+	 *
+	 * Per component: the generated instance LOD 0 draws with (Component.MaterialInstances, protected in Python),
+	 * the UMaterial its chain ends in, the material it should draw, its painted layers, and whether it draws the
+	 * engine default material instead (no generated instance, a broken parent chain, a compile error) or still
+	 * draws instances of a previous material (stale: the material was changed without PostEditChangeProperty).
+	 * Per distinct permutation (the combination instance or material that holds the shader map): component count,
+	 * the worst base pass pixel / vertex shader instruction counts of the landscape vertex factory, texture samples,
+	 * samplers and compile errors. The component counts add up to NumComponents.
+	 * Reads the editor world: a PIE landscape draws with the same instances. Needs a renderer for the statistics
+	 * (not -nullrhi); compiles any missing shader map first, which can take a while on the first call.
+	 * Change the material with EditorToolset.ObjectToolset.SetProperties ({"LandscapeMaterial": path}) and call this
+	 * afterwards to verify; stale instances whose property already holds the new value are rebuilt by the Python
+	 * call LandscapeService.set_landscape_material. Read-only.
+	 *
+	 * @param LandscapeNameOrLabel - Name or label of the landscape
+	 * @param bIncludeComponents - List every component (false: the permutations and totals only)
+	 * @param bIncludeStatistics - Compile and measure each permutation (false: skip shader statistics and compile errors)
+	 * @return Components, permutations and notes; Notes is empty when the landscape draws what it is assigned
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Landscape")
+	static FLandscapeRenderMaterialsResult GetRenderMaterials(
+		const FString& LandscapeNameOrLabel,
+		bool bIncludeComponents = true,
+		bool bIncludeStatistics = true);
 
 	// =================================================================
 	// Collision
@@ -2326,6 +2690,10 @@ private:
 	static class ULandscapeInfo* GetLandscapeInfoForActor(class ALandscapeProxy* Landscape);
 	static void PopulateLandscapeInfo(class ALandscapeProxy* Landscape, FLandscapeInfo_Custom& OutInfo);
 	static void UpdateLandscapeAfterHeightEdit(class ALandscapeProxy* Landscape);
+	/** The write half of ImportHeightmap / ImportHeightmapRegion: the ExpectedBaseline guard (#703), then the heights into the edit layer. */
+	static bool WriteImportedHeights(class ALandscape* Landscape, class ULandscapeInfo* LandscapeInfo,
+		int32 X1, int32 Y1, int32 X2, int32 Y2, TArray<uint16>& Heights,
+		const FString& ExpectedBaseline, bool bKeepHandEdits, FHeightmapImportResult& Result);
 
 	// --- Write-audit instrumentation (issue B8) ---
 	/** Snapshot every proxy package sharing Landscape's GUID (dirty flag + file mtime/size) before a write. */

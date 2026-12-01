@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+# Copyright Buckley Builds LLC 2026 All Rights Reserved.
+"""Run one Python script in a private, headless Unreal Editor and get its result back (UE 5.9, #720).
+
+Standard library only; runs under the engine's own python.exe
+(<Engine>/Binaries/ThirdParty/Python3/Win64/python.exe) as well as any Python 3.9+.
+
+    python run_isolated_editor.py --project C:/Proj/Proj.uproject --script check.py
+           [--map /Game/Maps/Test] [--args key=value ...] [--timeout 600] [--port auto]
+           [--keep-userdir] [--rhi offscreen|null] [--priority normal|below|idle]
+    python run_isolated_editor.py --project C:/Proj --exec "unreal.SystemLibrary.get_engine_version()"
+    python run_isolated_editor.py --project C:/Proj --gc 24       remove finished runs older than 24 hours
+
+What a run does:
+1. Makes a run folder, <project>/Saved/VibeUE/IsolatedRuns/<stamp>-<id>/ (--runs-dir moves it), with a private
+   -UserDir inside it, so the run's Saved/ and Intermediate/ never touch the project's or another run's.
+2. Picks a free MCP port (--port auto, the default): from --port-range, never 8000 (the default editor port) nor
+   any port in --avoid-ports, nor one that answers a connection or that another run of this script holds (a
+   lock file under <runs-dir>/_ports, released at the end), so parallel runs get different ports.
+3. Starts UnrealEditor.exe <project> [map] -unattended -nosplash -NoLiveCoding -NoCompile -RenderOffscreen
+   -nosound -ModelContextProtocolStartServer -ModelContextProtocolPort=<port> -UserDir=<run>/UserDir
+   -abslog=<run>/editor.log, with pip's install on startup and the recovery hub switched off by -ini overrides.
+4. Waits for VibeUE's readiness signal (<UserDir>/Saved/VibeUE/Signals/editor-<pid>-true.json with
+   mcpListening, and the requested map open), then sends the script through execute_python over MCP, so
+   it runs under the usual contract: top-level imports, top-level `await`, the final expression is the
+   result. In the script, `vibeue.run_args()` is the --args dict and `vibeue.report(obj)` writes the run's
+   report (atomically: temp file, then rename).
+5. Asks the editor to quit (vibeue.quit_editor(discard=True): a private editor's unsaved packages are
+   thrown away; save what you need in the script), kills it if it does not go within --quit-wait seconds,
+   copies any crash folder into the run folder, and deletes the UserDir unless --keep-userdir.
+6. Prints ONE JSON line on stdout: {"status", "exit_code", "result", "report", "error", "run_dir", "log",
+   "port", "pid", "timings", ...}. Progress goes to stderr.
+
+Exit codes: 0 ok, 1 the script raised (its traceback is in "error"), 2 timeout (the editor was killed, its log
+kept), 3 the editor crashed or exited during the script (log and crash folder kept), 4 the editor could not
+start (or never became ready, or did not open --map), 64 usage error.
+
+Python packages: the engine's PythonScriptPlugin installs plugins' pip requirements into
+<UserDir>/Intermediate/PipInstall at every start of a new UserDir (250-400 MB each, minutes). There is no
+-NoPipInstall switch in UE 5.9; the setting bRunPipInstallOnStartup=False (passed with -ini) stops the
+install, and UE_PIPINSTALL_PATH chooses where the packages are read from. This script points
+UE_PIPINSTALL_PATH at --pip-dir, by default the project's own Intermediate/PipInstall when the GUI editor has
+installed there (same packages as the GUI editor, no copy), else one shared <runs-dir>/_pip. So pip never
+runs per run. --pip-install lets ONE run install the requirements into that folder (once, when a script
+needs packages such as cv2 and nothing installed them yet).
+
+Known-bad launch flags (Codex review, 2026-11): -ExecutePythonScript= quits when the script returns and exits
+1 on any error (use this script, or -ExecCmds="py <file>"); -nullrhi crashed one project at startup
+("Null assigned to TNotNull", it works for others: --rhi null); -RenderOffscreen -NoShaderCompile asserts in
+MaterialShader.cpp AllowShaderCompiling. Scene captures in an offscreen editor need a few frames of history
+before the shot (vibeue.capture_scene_warm).
+"""
+
+import argparse
+import datetime
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import vibeue_client  # noqa: E402  (same folder; standard library only)
+from vibeue_client import Client, ClientError, pid_alive, port_open  # noqa: E402
+
+EXIT_OK, EXIT_SCRIPT, EXIT_TIMEOUT, EXIT_CRASH, EXIT_START, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+DEFAULT_PORT_RANGE = "8100-8999"
+ALWAYS_AVOID = {8000}
+STATUS = {EXIT_OK: "ok", EXIT_SCRIPT: "script_error", EXIT_TIMEOUT: "timeout", EXIT_CRASH: "crash",
+          EXIT_START: "could_not_start"}
+
+
+def _log(message):
+    sys.stderr.write("run_isolated_editor: {}\n".format(message))
+    sys.stderr.flush()
+
+
+class RunError(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+# --- project and engine ------------------------------------------------------------------------
+
+def find_uproject(path):
+    path = os.path.abspath(path)
+    if os.path.isfile(path) and path.lower().endswith(".uproject"):
+        return path
+    if os.path.isdir(path):
+        found = [f for f in os.listdir(path) if f.lower().endswith(".uproject")]
+        if len(found) == 1:
+            return os.path.join(path, found[0])
+    raise RunError("no single .uproject at {}".format(path), EXIT_USAGE)
+
+
+def _engine_ok(root):
+    return bool(root) and os.path.isfile(editor_exe(root))
+
+
+def editor_exe(root):
+    if os.name == "nt":
+        return os.path.join(root, "Engine", "Binaries", "Win64", "UnrealEditor.exe")
+    if sys.platform == "darwin":
+        return os.path.join(root, "Engine", "Binaries", "Mac", "UnrealEditor.app", "Contents", "MacOS", "UnrealEditor")
+    return os.path.join(root, "Engine", "Binaries", "Linux", "UnrealEditor")
+
+
+def find_engine(uproject, explicit=None):
+    """The engine root for the project: --engine, the custom-build registry, the Epic launcher's install
+    list, the old HKLM key, the engine this Python belongs to, then common install folders (the same order as
+    BuildAndLaunchGame.ps1)."""
+    if explicit:
+        if _engine_ok(explicit):
+            return os.path.abspath(explicit)
+        raise RunError("--engine {} has no {}".format(explicit, editor_exe("<engine>")), EXIT_USAGE)
+    with open(uproject, "r", encoding="utf-8-sig") as handle:
+        association = (json.load(handle).get("EngineAssociation") or "").strip()
+    candidates = []
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"SOFTWARE\Epic Games\Unreal Engine\Builds") as key:
+                candidates.append(winreg.QueryValueEx(key, association)[0])
+        except OSError:
+            pass
+        dat = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "Epic", "UnrealEngineLauncher",
+                           "LauncherInstalled.dat")
+        try:
+            with open(dat, "r", encoding="utf-8") as handle:
+                for item in json.load(handle).get("InstallationList") or []:
+                    if item.get("AppName") == "UE_" + association:
+                        candidates.append(item.get("InstallLocation"))
+        except (OSError, ValueError):
+            pass
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\EpicGames\Unreal Engine\\" + association) as key:
+                candidates.append(winreg.QueryValueEx(key, "InstalledDirectory")[0])
+        except OSError:
+            pass
+    here = os.path.abspath(sys.executable)
+    marker = os.sep + os.path.join("Engine", "Binaries", "ThirdParty") + os.sep
+    if marker in here:
+        candidates.append(here.split(marker)[0])
+    for drive in ("C:", "D:", "E:"):
+        candidates.append(os.path.join(drive + os.sep, "Program Files", "Epic Games", "UE_" + association))
+    for root in candidates:
+        if _engine_ok(root):
+            return os.path.abspath(root)
+    raise RunError("cannot find engine '{}' for {}: pass --engine <engine root>".format(association, uproject),
+                   EXIT_USAGE)
+
+
+# --- ports ---------------------------------------------------------------------------------------
+
+def _port_free(port):
+    if port_open("http://127.0.0.1:{}/".format(port), timeout=0.3):
+        return False
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt":
+            probe.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", -5), 1)
+        probe.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _lock_alive(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    return pid_alive(data.get("runner_pid")) or pid_alive(data.get("editor_pid"))
+
+
+class PortLock(object):
+    """A port this run holds: <runs>/_ports/<port>.lock, created exclusively, removed at the end."""
+
+    def __init__(self, folder, port):
+        self.path = os.path.join(folder, "{}.lock".format(port))
+        self.port = port
+
+    def acquire(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        if os.path.exists(self.path) and not _lock_alive(self.path):
+            try:
+                os.remove(self.path)          # left by a run that died
+            except OSError:
+                return False
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"runner_pid": os.getpid(), "editor_pid": None, "since": _now()}, handle)
+        return True
+
+    def note_editor(self, pid):
+        try:
+            with open(self.path, "w", encoding="utf-8") as handle:
+                json.dump({"runner_pid": os.getpid(), "editor_pid": pid, "since": _now()}, handle)
+        except OSError:
+            pass
+
+    def release(self):
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+
+def choose_port(requested, port_range, avoid, lock_folder):
+    if requested != "auto":
+        port = int(requested)
+        lock = PortLock(lock_folder, port)
+        if not lock.acquire():
+            raise RunError("port {} is held by another isolated run".format(port), EXIT_START)
+        if not _port_free(port):
+            lock.release()
+            raise RunError("port {} is in use".format(port), EXIT_START)
+        return lock
+    low, _, high = port_range.partition("-")
+    low, high = int(low), int(high or low)
+    ports = [p for p in range(low, high + 1) if p not in avoid and p not in ALWAYS_AVOID]
+    if not ports:
+        raise RunError("no port left in {} after --avoid-ports".format(port_range), EXIT_USAGE)
+    start = random.randrange(len(ports))
+    for port in ports[start:] + ports[:start]:
+        lock = PortLock(lock_folder, port)
+        if not lock.acquire():
+            continue
+        if _port_free(port):
+            return lock
+        lock.release()
+    raise RunError("no free port in {}".format(port_range), EXIT_START)
+
+
+# --- processes -----------------------------------------------------------------------------------
+
+def kill_tree(pid):
+    if not pid_alive(pid):
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    else:
+        import signal
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _priority_flags(priority):
+    if os.name != "nt":
+        return 0
+    return {"normal": 0, "below": 0x4000, "idle": 0x40}[priority]
+
+
+def _command_line(cmd):
+    """Windows command line the engine parses: -Key="value with spaces", other spaced args quoted whole."""
+    parts = []
+    for arg in cmd:
+        if arg and not any(ch in arg for ch in ' \t"'):
+            parts.append(arg)
+        elif arg.startswith("-") and "=" in arg:
+            key, _, value = arg.partition("=")
+            parts.append('{}="{}"'.format(key, value.replace('"', '\\"')))
+        else:
+            parts.append('"{}"'.format(arg.replace('"', '\\"')))
+    return " ".join(parts)
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_json(path):
+    for _ in range(20):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except FileNotFoundError:
+            return None
+        except (PermissionError, ValueError):
+            time.sleep(0.1)          # being replaced right now
+    return None
+
+
+def _rmtree(path):
+    for attempt in range(10):
+        try:
+            shutil.rmtree(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.5 + attempt * 0.5)   # a shader worker still closing its files
+    return False
+
+
+def _map_package(path):
+    path = (path or "").strip()
+    if not path:
+        return ""
+    package = path.split(".")[0] if "." in path.rsplit("/", 1)[-1] else path
+    return package.rstrip("/")
+
+
+# --- pip ------------------------------------------------------------------------------------------
+
+def choose_pip_dir(uproject, runs_root, explicit):
+    if explicit:
+        return os.path.abspath(explicit), "--pip-dir"
+    project_pip = os.path.join(os.path.dirname(uproject), "Intermediate", "PipInstall")
+    if os.path.isdir(os.path.join(project_pip, "Lib", "site-packages")) or \
+            os.path.isdir(os.path.join(project_pip, "lib")):
+        return project_pip, "the project's own install"
+    return os.path.join(runs_root, "_pip"), "shared by isolated runs"
+
+
+def _venv_exists(pip_dir):
+    return os.path.isfile(os.path.join(pip_dir, "Scripts", "python.exe")) or \
+        os.path.isfile(os.path.join(pip_dir, "bin", "python"))
+
+
+def _no_venv_needed(locks, pip_dir, set_to=None):
+    """Whether a run already started fully on pip_dir and the editor made no venv there (no plugin of the
+    project has pip requirements). With set_to, record that answer."""
+    path = os.path.join(locks, "pip_state.json")
+    state = _read_json(path) or {}
+    key = os.path.normcase(os.path.abspath(pip_dir))
+    if set_to is None:
+        return bool(state.get(key))
+    state[key] = bool(set_to)
+    temp = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=1)
+        os.replace(temp, path)
+    except OSError:
+        pass
+    return bool(set_to)
+
+
+# --- garbage collection ---------------------------------------------------------------------------
+
+def gc_runs(runs_root, hours):
+    """Delete run folders older than `hours` whose runner and editor are both gone."""
+    removed, kept = [], []
+    if not os.path.isdir(runs_root):
+        return removed, kept
+    cutoff = time.time() - float(hours) * 3600.0
+    for name in sorted(os.listdir(runs_root)):
+        path = os.path.join(runs_root, name)
+        if name.startswith("_") or not os.path.isdir(path):
+            continue
+        info = _read_json(os.path.join(path, "run.json")) or {}
+        if pid_alive(info.get("editor_pid")) or (pid_alive(info.get("runner_pid")) and not info.get("finished")):
+            kept.append(name)
+            continue
+        if os.path.getmtime(path) > cutoff:
+            kept.append(name)
+            continue
+        (removed if _rmtree(path) else kept).append(name)
+    ports = os.path.join(runs_root, "_ports")
+    if os.path.isdir(ports):
+        for name in os.listdir(ports):
+            lock = os.path.join(ports, name)
+            if name.endswith(".lock") and not _lock_alive(lock):
+                try:
+                    os.remove(lock)
+                except OSError:
+                    pass
+    return removed, kept
+
+
+# --- the run --------------------------------------------------------------------------------------
+
+class Run(object):
+    def __init__(self, args, uproject, engine):
+        self.args = args
+        self.uproject = uproject
+        self.engine = engine
+        project_dir = os.path.dirname(uproject)
+        self.runs_root = os.path.abspath(args.runs_dir or os.path.join(project_dir, "Saved", "VibeUE", "IsolatedRuns"))
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.run_dir = os.path.join(self.runs_root, "{}-{:04x}".format(stamp, random.randrange(0x10000)))
+        self.userdir = os.path.join(self.run_dir, "UserDir")
+        self.log_path = os.path.join(self.run_dir, "editor.log")
+        self.report_path = os.path.join(self.run_dir, "report.json")
+        self.started_iso = _now()
+        self.proc = None
+        self.port_lock = None
+        self.pip_lock = None
+        self.timings = {}
+        self.out = {"status": None, "exit_code": None, "result": None, "report": None, "error": "",
+                    "run_dir": self.run_dir, "log": self.log_path, "report_path": None, "port": None,
+                    "pid": None, "map": args.map or "", "userdir_kept": bool(args.keep_userdir),
+                    "pip_dir": None, "crash_dir": None, "editor_exit_code": None, "notes": []}
+
+    # -- bookkeeping
+    def _write_run_json(self, **extra):
+        info = {"runner_pid": os.getpid(), "editor_pid": self.out["pid"], "port": self.out["port"],
+                "project": self.uproject, "started": self.started_iso, "finished": None}
+        info.update(extra)
+        try:
+            with open(os.path.join(self.run_dir, "run.json"), "w", encoding="utf-8") as handle:
+                json.dump(info, handle, indent=1)
+        except OSError:
+            pass
+
+    def _script_source(self):
+        if self.args.exec_code is not None:
+            return self.args.exec_code
+        with open(self.args.script, "r", encoding="utf-8-sig") as handle:
+            return handle.read()
+
+    # -- launch
+    def launch(self):
+        args = self.args
+        os.makedirs(self.userdir, exist_ok=True)
+        locks = os.path.join(self.runs_root, "_ports")
+        self.port_lock = choose_port(args.port, args.port_range, set(args.avoid_ports), locks)
+        port = self.port_lock.port
+        self.out["port"] = port
+        pip_dir, pip_why = choose_pip_dir(self.uproject, self.runs_root, args.pip_dir)
+        self.out["pip_dir"] = pip_dir
+        self.pip_dir = pip_dir
+        if args.pip_install or (not _venv_exists(pip_dir) and not _no_venv_needed(locks, pip_dir)):
+            # The editor creates the venv in the pip folder at its first start (when a plugin has pip
+            # requirements), and --pip-install fills it: one run at a time, until that run is ready.
+            self.pip_lock = PortLock(locks, "pip")
+            waited = time.monotonic()
+            while not self.pip_lock.acquire():
+                if time.monotonic() - waited > args.start_timeout:
+                    raise RunError("another run holds the pip folder lock", EXIT_START)
+                time.sleep(1.0)
+        _log("pip packages from {} ({}){}".format(
+            pip_dir, pip_why, "; installing this run" if args.pip_install else ""))
+        cmd = [editor_exe(self.engine), self.uproject]
+        if args.map:
+            cmd.append(args.map)
+        cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile",
+                "-nullrhi" if args.rhi == "null" else "-RenderOffscreen",
+                "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port),
+                "-UserDir={}".format(self.userdir), "-abslog={}".format(self.log_path),
+                "-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup={}".format(
+                    "True" if args.pip_install else "False"),
+                "-ini:Engine:[/Script/DisasterRecoveryClient.DisasterRecoverClientConfig]:bIsEnabled=False"]
+        if not args.sound:
+            cmd.append("-nosound")
+        cmd += list(args.extra or [])
+        env = dict(os.environ)
+        env["UE_PIPINSTALL_PATH"] = pip_dir
+        env["VIBEUE_RUN_ARGS"] = json.dumps(dict(args.args))
+        env["VIBEUE_REPORT_PATH"] = self.report_path
+        env["VIBEUE_RUN_DIR"] = self.run_dir
+        if args.script:
+            env["VIBEUE_RUN_SCRIPT"] = os.path.abspath(args.script)
+        # The run folder is the editor's working directory, so files a plugin writes there stay in the run.
+        kwargs = {"env": env, "cwd": self.run_dir, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                  "stderr": subprocess.DEVNULL}
+        if os.name == "nt":
+            kwargs["creationflags"] = _priority_flags(args.priority)
+        else:
+            kwargs["start_new_session"] = True
+        command = _command_line(cmd) if os.name == "nt" else cmd
+        with open(os.path.join(self.run_dir, "command.txt"), "w", encoding="utf-8") as handle:
+            handle.write(command if os.name == "nt" else " ".join(cmd))
+        self.t_launch = time.monotonic()
+        self.proc = subprocess.Popen(command, **kwargs)
+        if os.name != "nt" and args.priority != "normal":
+            try:
+                os.setpriority(os.PRIO_PROCESS, self.proc.pid, 19 if args.priority == "idle" else 10)
+            except (AttributeError, OSError):
+                pass
+        self.out["pid"] = self.proc.pid
+        self.port_lock.note_editor(self.proc.pid)
+        self._write_run_json()
+        _log("editor pid {} on port {}, run folder {}".format(self.proc.pid, port, self.run_dir))
+
+    def wait_ready(self):
+        args = self.args
+        signal_path = os.path.join(self.userdir, "Saved", "VibeUE", "Signals",
+                                   "editor-{}-true.json".format(self.proc.pid))
+        url = "http://127.0.0.1:{}/mcp".format(self.out["port"])
+        deadline = self.t_launch + args.start_timeout
+        wanted_map = _map_package(args.map)
+        port_seen = None
+        last_map = ""
+        while True:
+            if self.proc.poll() is not None:
+                raise RunError("the editor exited during start-up (exit code {}); see {}".format(
+                    self.proc.returncode, self.log_path), EXIT_START)
+            signal = _read_json(signal_path)
+            if signal and signal.get("mcpListening"):
+                last_map = signal.get("currentMap") or ""
+                if not wanted_map or _map_package(last_map).lower() == wanted_map.lower():
+                    break
+            elif signal is None and port_open(url, timeout=0.3):
+                # No VibeUE signal (VibeUE missing or older): accept a port that has been open for 30 s.
+                port_seen = port_seen or time.monotonic()
+                if time.monotonic() - port_seen > 30.0 and not wanted_map:
+                    self.out["notes"].append("no VibeUE readiness signal; started on an open MCP port")
+                    break
+            if time.monotonic() >= deadline:
+                if signal and signal.get("mcpListening") and wanted_map:
+                    raise RunError("the editor did not open {} within {:.0f} s (it has {})".format(
+                        args.map, args.start_timeout, last_map or "no map"), EXIT_START)
+                raise RunError("the editor was not ready within --start-timeout {:.0f} s; see {}".format(
+                    args.start_timeout, self.log_path), EXIT_START)
+            time.sleep(0.5)
+        self.timings["start_s"] = round(time.monotonic() - self.t_launch, 1)
+        if self.pip_lock is not None:
+            # No venv after a full start: no plugin has pip requirements, so later runs need not queue.
+            _no_venv_needed(os.path.dirname(self.pip_lock.path), self.pip_dir, set_to=not _venv_exists(self.pip_dir))
+            self.pip_lock.release()
+            self.pip_lock = None
+        _log("ready after {} s".format(self.timings["start_s"]))
+
+    # -- the script
+    def run_script(self):
+        args = self.args
+        url = "http://127.0.0.1:{}/mcp".format(self.out["port"])
+        source = self._script_source()
+        t0 = time.monotonic()
+        deadline = t0 + args.timeout
+        client = Client(url, timeout=args.timeout, busy_wait=args.timeout, project=self.userdir)
+        while True:
+            remaining = max(1.0, deadline - time.monotonic())
+            client.timeout = remaining
+            client.busy_wait = remaining
+            try:
+                text, is_error, _ = client.call_exact(vibeue_client.PYTHON_TOOLSET, "execute_python",
+                                                      {"script": {"language": "Python", "content": source}})
+            except ClientError as exc:
+                self.timings["script_s"] = round(time.monotonic() - t0, 1)
+                if exc.code in (vibeue_client.EXIT_TIMEOUT, vibeue_client.EXIT_BUSY):
+                    raise RunError("the script did not finish within --timeout {:.0f} s".format(args.timeout),
+                                   EXIT_TIMEOUT)
+                if exc.code == vibeue_client.EXIT_CONNECT:
+                    return self._after_lost_editor(str(exc))
+                if exc.code == vibeue_client.EXIT_MODAL:
+                    raise RunError("the editor opened a modal dialog: {}".format(exc), EXIT_TIMEOUT)
+                raise RunError(str(exc), EXIT_SCRIPT)
+            # Python toolsets register a moment after the C++ ones (and after the readiness signal).
+            if is_error and text.startswith("Toolset '{}' not found".format(vibeue_client.PYTHON_TOOLSET)) \
+                    and time.monotonic() - t0 < 60.0:
+                time.sleep(1.0)
+                continue
+            break
+        self.timings["script_s"] = round(time.monotonic() - t0, 1)
+        if is_error:
+            if text.strip() in ("Canceled", "Cancelled") or not pid_alive(self.proc.pid):
+                return self._after_lost_editor(text.strip())
+            self.out["error"] = text
+            self._collect_report()
+            return EXIT_SCRIPT
+        value = vibeue_client._unwrap_call_tool_text(text)
+        try:
+            self.out["result"] = json.loads(value)
+        except (ValueError, TypeError):
+            self.out["result"] = value
+        self._collect_report()
+        return EXIT_OK
+
+    def _after_lost_editor(self, what):
+        """The call ended because the editor went away: a quit in the script (ok) or a crash."""
+        try:
+            self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+        self._collect_report()
+        code = self.proc.poll()
+        crashed = self._copy_crashes() or (code not in (None, 0))
+        if not crashed and code == 0:
+            self.out["notes"].append("the editor quit during the script ({}): the script called quit_editor"
+                                     .format(what or "connection closed"))
+            return EXIT_OK
+        self.out["error"] = "the editor {} during the script ({}); exit code {}".format(
+            "crashed" if crashed else "stopped answering", what, code)
+        return EXIT_CRASH
+
+    def _collect_report(self):
+        report = _read_json(self.report_path)
+        if report is not None:
+            self.out["report"] = report
+            self.out["report_path"] = self.report_path
+
+    def _copy_crashes(self):
+        crashes = os.path.join(self.userdir, "Saved", "Crashes")
+        if not os.path.isdir(crashes) or not os.listdir(crashes):
+            return False
+        target = os.path.join(self.run_dir, "Crashes")
+        try:
+            shutil.copytree(crashes, target, dirs_exist_ok=True)
+            self.out["crash_dir"] = target
+        except OSError as exc:
+            self.out["notes"].append("could not copy {}: {}".format(crashes, exc))
+            self.out["crash_dir"] = crashes
+        return True
+
+    # -- shutdown
+    def shutdown(self, kill_now=False):
+        if self.proc is None:
+            return
+        t0 = time.monotonic()
+        if self.proc.poll() is None and not kill_now:
+            url = "http://127.0.0.1:{}/mcp".format(self.out["port"])
+            client = Client(url, timeout=30.0, busy_wait=30.0, project=self.userdir)
+            try:
+                client.quit_editor(discard=True, wait=self.args.quit_wait, expected_pid=self.proc.pid)
+            except ClientError as exc:
+                self.out["notes"].append("graceful quit failed ({}); killed".format(exc))
+        if self.proc.poll() is None:
+            kill_tree(self.proc.pid)
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
+        self.out["editor_exit_code"] = self.proc.poll()
+        self.timings["quit_s"] = round(time.monotonic() - t0, 1)
+
+    def cleanup(self):
+        if self.pip_lock is not None:
+            self.pip_lock.release()
+        if self.port_lock is not None:
+            self.port_lock.release()
+        if self.out["crash_dir"] is None:
+            self._copy_crashes()
+        if not self.args.keep_userdir and os.path.isdir(self.userdir):
+            if not _rmtree(self.userdir):
+                self.out["notes"].append("could not delete {}".format(self.userdir))
+                self.out["userdir_kept"] = True
+        self._write_run_json(finished=_now(), status=self.out["status"])
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--project", required=True, help="the .uproject, or the folder that holds one")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--script", help="Python file to run (execute_python contract)")
+    source.add_argument("--exec", dest="exec_code", help="inline Python to run instead of --script")
+    parser.add_argument("--map", default="", help="map to open, e.g. /Game/Maps/Test (default: the project's)")
+    parser.add_argument("--args", nargs="*", default=[], metavar="KEY=VALUE",
+                        help="values for the script: vibeue.run_args() returns them as a dict")
+    parser.add_argument("--timeout", type=float, default=600.0, help="seconds the script may run (default 600)")
+    parser.add_argument("--start-timeout", type=float, default=900.0,
+                        help="seconds the editor may take to become ready (default 900: a first start "
+                             "compiles shaders)")
+    parser.add_argument("--quit-wait", type=float, default=60.0,
+                        help="seconds to wait for a graceful exit (default 60)")
+    parser.add_argument("--port", default="auto", help="MCP port, or auto (default)")
+    parser.add_argument("--port-range", default=DEFAULT_PORT_RANGE, help="where auto looks (default 8100-8999)")
+    parser.add_argument("--avoid-ports", default="", help="comma-separated ports auto must not take (8000 never is)")
+    parser.add_argument("--rhi", choices=("offscreen", "null"), default="offscreen",
+                        help="offscreen = -RenderOffscreen (renders; default), null = -nullrhi (no GPU)")
+    parser.add_argument("--sound", action="store_true", help="leave sound on (default -nosound)")
+    parser.add_argument("--priority", choices=("normal", "below", "idle"), default="normal")
+    parser.add_argument("--keep-userdir", action="store_true", help="keep <run>/UserDir (Saved, Intermediate)")
+    parser.add_argument("--runs-dir", help="where run folders go (default <project>/Saved/VibeUE/IsolatedRuns)")
+    parser.add_argument("--pip-dir", help="UE_PIPINSTALL_PATH for the editor (default: see above)")
+    parser.add_argument("--pip-install", action="store_true",
+                        help="let this run pip-install the plugins' requirements into the pip folder")
+    parser.add_argument("--engine", help="engine root (the folder that holds Engine/)")
+    parser.add_argument("--extra", action="append", default=[], metavar="ARG",
+                        help="one more editor argument, e.g. --extra=-ExecCmds=stat unit (repeatable)")
+    parser.add_argument("--gc", type=float, metavar="HOURS",
+                        help="delete finished run folders older than HOURS (alone: only that)")
+    args = parser.parse_args(argv)
+    pairs = {}
+    for item in args.args:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            parser.error("--args takes KEY=VALUE pairs, got {!r}".format(item))
+        pairs[key] = value
+    args.args = pairs
+    args.avoid_ports = [int(p) for p in args.avoid_ports.split(",") if p.strip()]
+    if not re.match(r"^\d+(-\d+)?$", args.port_range):
+        parser.error("--port-range is LOW-HIGH")
+    if args.script is None and args.exec_code is None and args.gc is None:
+        parser.error("one of --script, --exec or --gc is required")
+    if args.script and not os.path.isfile(args.script):
+        parser.error("no such script: {}".format(args.script))
+    return args
+
+
+def main(argv=None):
+    vibeue_client.use_utf8_output()
+    try:
+        args = parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_USAGE if exc.code else 0
+    try:
+        uproject = find_uproject(args.project)
+    except RunError as exc:
+        _log(str(exc))
+        return exc.code
+    runs_root = os.path.abspath(args.runs_dir or os.path.join(os.path.dirname(uproject), "Saved", "VibeUE",
+                                                              "IsolatedRuns"))
+    if args.gc is not None:
+        removed, kept = gc_runs(runs_root, args.gc)
+        if args.script is None and args.exec_code is None:
+            print(json.dumps({"gc": True, "removed": removed, "kept": kept, "runs_dir": runs_root}))
+            return EXIT_OK
+        _log("gc removed {} old run(s)".format(len(removed)))
+    try:
+        engine = find_engine(uproject, args.engine)
+    except RunError as exc:
+        _log(str(exc))
+        return exc.code
+    run = Run(args, uproject, engine)
+    t0 = time.monotonic()
+    code = EXIT_START
+    try:
+        try:
+            run.launch()
+            run.wait_ready()
+            code = run.run_script()
+            run.shutdown()
+        except RunError as exc:
+            code = exc.code
+            run.out["error"] = str(exc)
+            run._collect_report()
+            if code in (EXIT_TIMEOUT, EXIT_START) and run.proc is not None:
+                _log("{}: killing the editor".format(STATUS[code]))
+                run.shutdown(kill_now=True)
+                if run._copy_crashes() and code == EXIT_START:
+                    run.out["notes"].append("the editor crashed while starting")
+            else:
+                run.shutdown()
+        except KeyboardInterrupt:
+            code = EXIT_TIMEOUT
+            run.out["error"] = "interrupted"
+            run.shutdown(kill_now=True)
+    finally:
+        run.out["exit_code"] = code
+        run.out["status"] = STATUS.get(code, "error")
+        run.cleanup()
+        run.timings["total_s"] = round(time.monotonic() - t0, 1)
+        run.out["timings"] = run.timings
+        with open(os.path.join(run.run_dir, "result.json"), "w", encoding="utf-8") as handle:
+            json.dump(run.out, handle, indent=1)
+        print(json.dumps(run.out))
+        sys.stdout.flush()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

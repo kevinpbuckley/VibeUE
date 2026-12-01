@@ -124,6 +124,18 @@ if ($RobocopyExitCode -le 7) {
     Write-Host "  Robocopy completed with warnings (exit code: $RobocopyExitCode)" -ForegroundColor Yellow
 }
 
+# docs/ is excluded above (development notes), but its api/ folder is the static API reference agents read
+# with no editor attached (#723): ship it.
+$ApiDocs = Join-Path $SourceDir "docs\api"
+if (Test-Path $ApiDocs) {
+    & robocopy $ApiDocs (Join-Path $PackageDir "docs\api") "*.md" /E | Out-Null
+    if ($LASTEXITCODE -gt 7) {
+        Write-Host "ERROR: copying docs\api failed (robocopy exit code: $LASTEXITCODE)" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "  Included docs\api (API reference)" -ForegroundColor Gray
+}
+
 # Verify essential files are present
 Write-Host "Verifying package contents..." -ForegroundColor Green
 
@@ -165,6 +177,7 @@ if ($MissingItems.Count -gt 0) {
 # Verify excluded items are not present
 $ExcludedItems = @()
 foreach ($dir in $ExcludeDirectories) {
+    if ($dir -eq "docs") { continue }   # docs\api ships on purpose (see above)
     $dirPath = Join-Path $PackageDir $dir
     if (Test-Path $dirPath) {
         $ExcludedItems += "Directory: $dir"

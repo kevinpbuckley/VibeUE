@@ -1,6 +1,6 @@
 ---
 name: vibeue
-description: Index for Unreal Engine 5.9 editor work through VibeUE and Epic's native MCP toolsets - the execute_python and call_tool contract, which skill pack to load for a task (blueprints, state trees, materials, actors, landscapes, animation, cinematics, Niagara, widgets, sound, foliage, gameplay tags, enhanced input, skeletons, PCG, PIE testing, profiling and more), editor readiness and health signals, and safe level loading. Load it first when unsure which pack applies, or when a call fails with "unrecognized parameter(s) [code]", "Unable to import JSON value into property script", "imports must be at the top level of the script", a KeyError on returnValue, "There are unsaved level changes in /Temp/", or "the Unreal Editor is running a slow task".
+description: Index for Unreal Engine 5.9 editor work through VibeUE and Epic's native MCP toolsets - the execute_python and call_tool contract, which skill pack to load for a task (blueprints, state trees, materials, actors, landscapes, animation, cinematics, Niagara, widgets, sound, foliage, gameplay tags, enhanced input, skeletons, PCG, PIE testing, profiling and more), editor readiness and health signals, and safe level loading. Load it first when unsure which pack applies, or when a call fails with "unrecognized parameter(s) [code]", "Unable to import JSON value into property script", "imports must be at the top level of the script", a KeyError on returnValue, "There are unsaved level changes in /Temp/", "the Unreal Editor is running a slow task", or "The operation timed out" (long work: vibeue.start_job).
 ---
 
 VibeUE extends Unreal 5.9's **native MCP endpoint** (`http://127.0.0.1:8000/mcp` by default). There is no
@@ -22,6 +22,14 @@ call_tool(toolset_name="EditorToolset.EditorAppToolset", tool_name="StartPIE",
 A bare toolset name (`"EditorAppToolset"`, `"AutomationTestToolset"`) is not found. Look a tool up with
 `search_symbols` (`kinds=["TOOL"]`) or `get_symbol(name="<toolset or full tool name>")` rather than
 `describe_toolsets`, which dumps every schema in the toolset.
+
+**No editor attached, or reviewing code offline?** The same reference is on disk in the plugin:
+`docs/api/index.md` (`Plugins/VibeUE/docs/api/` in a project). One page per service (`<Name>Service.md`: every
+Python method's signature, description, return shape, whether it is also an MCP tool and under which toolset and
+tool name, and any demotion or replacement, including the Python-only helpers such as
+`EngineSettingsService.set_pie_settings`) and `vibeue-module.md` for the `vibeue` helpers (`pie_session`,
+`gate_session`, `safe_load_level`, `capture_game`, `start_job`, ...). Search it: `rg set_pie_settings docs/api`.
+Do not grep the plugin's C++ for a signature.
 
 **Python** runs through the engine's `editor_toolset.toolsets.python_scripting.PythonScriptingTools`
 (VibeUE's own `execute_python_code` is gone). Call `read_me` once per conversation, then `execute_python`
@@ -87,6 +95,27 @@ with `unreal.PythonTools.get_dirty_packages()`. Before risky work, save first.
 To run a script FILE, put `runpy.run_path(r"C:/scripts/build.py")` in the content. A path passed as the
 content is compiled as Python and fails.
 
+**The first call of a session: `vibeue.editor_state()`.** One call returns what you otherwise check with
+snippets before and after every step, and whether a person is working in this editor:
+
+```python
+import vibeue
+s = vibeue.editor_state()
+# s["level"], s["level_dirty"], s["pie"]["running"], s["dirty"]["maps"/"content"], s["resident_maps"],
+# s["selection"]["actors"/"assets"], s["viewport"] (camera, FOV, exposure), s["background_throttling"],
+# s["undo"]["from_user"/"from_scripts"/"unknown"], s["user_edits"]
+```
+
+`user_edits` lists the person's undo entries that are still applied (label, id, objects). VibeUE records
+who began each transaction: "user" when it began inside a Slate input event (a gizmo drag, a Details-panel
+edit, a menu entry or hotkey), "script" for execute_python, tool calls and timers, "unknown" for edits from
+before VibeUE was recording. Keys or clicks you inject through `SlateInspectorToolset` count as "user": to
+the editor they are input. If `user_edits` names edits on the open map, or PIE runs, do not reload,
+discard or change the level without asking. Pass `since=<an earlier state>` to see only what happened after
+it (did the person edit anything while my job ran?). Wrap camera, throttling, PIE-settings or selection
+changes in `with vibeue.preserve_editor():` (or `p = vibeue.preserve_editor(); p.enter()` ... `p.exit()`
+across calls) so the person gets their editor back as they left it.
+
 ## 2. Skills: list, load, route
 
 Skills are Markdown packs served by the engine's `ToolsetRegistry.AgentSkillToolset`:
@@ -144,7 +173,28 @@ pass to `get_symbol` before you write code.
 
 ## 3. Editor readiness and health
 
-`BuildAndLaunchGame.ps1` / `.sh` print `Editor-PID=<pid>`. Watch the filesystem for
+`BuildAndLaunchGame.ps1` / `.sh` (README "Build & launch script") ask a running editor of the project to quit over
+MCP and refuse with exit 5, listing the packages, when it has unsaved work (`-Force` / `--force` closes it anyway):
+save or discard first, never kill it yourself. Old logs move to `Saved/Logs/Previous/<timestamp>`, so the log of a
+crashed session is still there after a relaunch. `-Port <n>` gives the new editor its own MCP port, `-Muted` mutes
+its Windows audio session (in-engine recording still works), `-WaitForReady` waits for the signal below while the
+editor shows signs of life, and `-WaitForIdle` also waits until the health file reports no slow task, no shader jobs
+and no assets compiling.
+
+**Build only: `-NoLaunch` (`-BuildOnly`; `--no-launch` on the `.sh`).** "Does it compile?" without an editor: it
+closes this project's editor only if one runs (same exit 5 refusal), builds, and exits 0 / 1 without launching. Use it
+instead of calling `Build.bat` / UBT yourself. Every build holds a lease, `Saved/VibeUE/Signals/build.json`
+(`status` `running` with `phase` `closing-editors` / `compiling`, then `succeeded` / `failed` / `refused` /
+`cancelled`; `pid`, `target`, `config`, `startedUtc`, `finishedUtc`, `exitCode`, `result` = UBT's `Result:` text,
+`errorsTail` = first compiler errors). A second invocation WAITS for it (`-LeaseTimeoutSec`, exit 7) and, when nothing
+changed since that build started, reports its result instead of building again: never start a parallel build or ask
+another agent "are you building?"; read the lease (`python scripts/vibeue_client.py --project <ProjectDir> build`,
+which works with no editor running and says `abandoned` when the builder died). The result is printed as
+`BUILD-RESULT: status=<succeeded|failed> exit=<n> ... errors=<n> reused=<bool> builtBy=<pid> ubt="..." lease="..." log="..."`
+plus one `BUILD-ERROR: <compiler error>` line each (`BUILD-OUTPUT:` lines, the end of UBT's output, when a failed
+build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`.
+
+They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON
 written atomically: `signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`, `currentMap`,
 `mcpPort`, `mcpListening`. It is re-published on every map open, so **gate world edits on `currentMap`** (a
@@ -158,9 +208,19 @@ waiting on a hanging call (Epic's MCP endpoint runs on the game thread with no r
 
 ```json
 {"signal":"health","pid":21044,"updatedUtc":"2026-11-14T17:09:00.000Z","sessionStartUtc":"...",
- "gameThreadStallSeconds":0.03,"mcpPort":8000,"mcpListening":true,
- "slowTask":false,"slowTaskText":"","slowTaskSeconds":0,"modal":false,"modalTitle":"","modalSeconds":0}
+ "gameThreadStallSeconds":0.03,"mcpPort":8000,"mcpListening":true,"shaderJobs":0,"assetCompilations":0,
+ "slowTask":false,"slowTaskText":"","slowTaskSeconds":0,"modal":false,"modalTitle":"","modalSeconds":0,
+ "build":{"lease":"C:/Projects/MyGame/Saved/VibeUE/Signals/build.json","status":"succeeded","pid":33876,"phase":"done",
+  "target":"MyGameEditor","config":"Development","startedUtc":"...","finishedUtc":"...","result":"Succeeded",
+  "exitCode":0,"errorCount":0}}
 ```
+
+`build` summarizes the build lease (see the build-only note above): `status` `none` when no build has been recorded,
+`abandoned` when the lease says `running` but its process is gone.
+
+`shaderJobs` / `assetCompilations` (-1 until first sampled) count the shader compile jobs and the assets still
+compiling in the background (textures, meshes, distance fields, Lumen cards). Above 0 the editor answers calls, but
+captures show grey materials and frame timings mean nothing yet: wait for both to read 0.
 
 | Reading | Meaning | Do |
 |---|---|---|
@@ -172,6 +232,59 @@ waiting on a hanging call (Epic's MCP endpoint runs on the game thread with no r
 
 A slow task that reports no progress, or a native OS message box, does not set the flags; then only the
 stall grows.
+
+**Work longer than one call, and waiting for the editor.** A call that outlives the client's timeout ("The
+operation timed out") keeps running in the editor, and nothing tells you whether it finished; a resend can do
+the work twice. Run such work as a job instead, and wait for compiles with `wait_idle`:
+
+```python
+import vibeue
+async def rebuild(job):                       # takes the job (optional) to report progress
+    for i, path in enumerate(paths):
+        ...                                   # one step
+        job.report(i / len(paths), path)
+        await asyncio.sleep(0)                # the editor ticks between steps
+    return {"done": len(paths)}
+vibeue.start_job(rebuild, "rebuild")          # returns at once; the job keeps running after this call
+# any later call (or `python scripts/vibeue_client.py job rebuild` from a shell):
+vibeue.job_status("rebuild")                  # status running/done/failed/cancelled, progress, result, error
+r = await vibeue.wait_idle(45)                # no slow task, no modal, no shader jobs, no asset compiling
+```
+
+A job runs on the editor's own asyncio loop, which the engine polls every frame while it has work, so it
+advances between calls (a 3-minute job started from a 0.5 s call finished and was read afterwards). Its state
+is also written to `Saved/VibeUE/Jobs/<key>.json`; after an editor restart `job_status` reads that file and
+says `lost` for a job that was still running. A job runs only while it awaits: never `time.sleep` in one.
+`cancel_job(key)`, `jobs()`, `await wait_job(key, timeout_s)`, `editor_busy()` (the counters `wait_idle`
+reads) complete the set.
+
+**From a shell, or a session whose MCP tools never connected:** `scripts/vibeue_client.py` (standard library
+only) handles the session, runs `py <file>`, `exec "<code>"`, `call <toolset> <tool> '<json>'` and `job
+<key>`, retries a call refused for a slow task (it made no change) until `--busy-wait` runs out, and stops
+with exit code 3 and the dialog's title on a modal instead of looping. Pass `--project <project folder>` so
+it reads the health file above. Exit codes: 0 ok, 1 the call failed, 2 still busy, 3 modal, 4 no
+connection, 5 no reply within `--timeout` (do not resend: check `job_status` or the Output Log).
+
+```
+python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"
+python Plugins/VibeUE/scripts/vibeue_client.py call PythonScriptingTools read_me      # short names resolved
+python Plugins/VibeUE/scripts/vibeue_client.py tools capture       # only the toolsets and tools named like it
+python Plugins/VibeUE/scripts/vibeue_client.py quit                # refused (exit 1) while packages are unsaved
+```
+
+Since #722 it writes UTF-8 whatever the console code page (a cp1252 console raised `UnicodeEncodeError` on an
+arrow in a result, which looked like a failed call); resolves a short toolset name that one toolset ends with,
+`Toolset.Tool` in one argument, a tool name in the wrong case, and the 5.8 `execute_python_code` (printing one
+notice per correction, and the candidates when a name is ambiguous); `tools <pattern>` searches toolset and
+tool names (`--descriptions` the descriptions too) instead of the whole 90k-character catalogue; and `quit`
+runs `vibeue.quit_editor()`, which answers first and quits a tick later, then waits for the process to end
+(exit 0, `{"quit": true}`; `--discard` drops unsaved packages). `unreal.SystemLibrary.quit_editor()` called
+inside a script makes the call answer `isError: true, "Canceled"` although the editor quit as asked: use
+`vibeue.quit_editor()` in scripts too.
+
+**A script in a private editor:** `scripts/run_isolated_editor.py --project <uproject> --script <file>` starts a
+headless editor of its own (own UserDir, own free port, no pip install), runs the script, prints one JSON line
+with its result, `vibeue.report()` and traceback, and stops the editor. Details in `pie-testing`.
 
 ## 4. Levels: resident maps and unsaved changes
 
@@ -197,6 +310,18 @@ Change level with **`vibeue.safe_load_level(path)`**:
   `DISCARD` when the open level is a never-saved `/Temp/` level (a turnaround, preview or scratch world)
   and no real map is dirty. A dirty real map is never discarded: save it, or pass the policy yourself if
   losing the changes is intended.
+
+To drop unsaved changes of the OPEN map, reload it with **`vibeue.safe_reload_level(confirm_discard=True)`**,
+never `reload_packages()` on the open map's package (that crashed an editor with "World Memory Leaks" while
+Python still held one of the map's actors). It raises `vibeue.LevelReloadRefused`, changing nothing, while
+PIE runs, for a never-saved `/Temp/` level, for a dirty map without `confirm_discard=True`, while another map
+is resident, and when the undo history holds edits a PERSON made to this map that are not saved (the
+`user_edits` of `editor_state()`; the message names them; `force=True` overrides, so ask first). Otherwise it
+deletes the calling script's, `__main__`'s and `builtins`' variables that hold the map's objects, purges the
+references other modules keep (`unreal.purge_object_references`: those variables then raise "ObjectInstance
+is null" instead of pinning the old world), collects garbage and reloads with `load_level(map, DISCARD)`. The
+reply lists `discarded`, `released`, `purged`, `resident_maps` and `level_dirty`.
+`vibeue.python_holders_of_level()` lists those variables without reloading.
 
 Do not hold level objects in variables across an `await` or a level change; fetch them again.
 `vibeue.python_globals_holding(asset)` finds a global pinning an asset and `vibeue.release_globals(names)`
@@ -248,9 +373,25 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
 
 - `pie_session` / `capture_game` / `game_world` / `pie_worlds`: PIE setup, capture to PNG, the PIE world(s)
   by role. Details in `pie-testing`.
+- `run_args` / `report` / `quit_editor` / `capture_scene_warm`: for scripts in a private editor
+  (`scripts/run_isolated_editor.py`): its `--args`, an atomic JSON report, a quit that answers before the
+  editor goes (refused while packages are unsaved unless `discard=True`), and a scene capture warmed for N
+  frames so an offscreen shot has history. Details in `pie-testing`.
+- `capture_poses` / `contact_sheet` / `PoseCamera`: the running game from named camera poses at a fixed
+  size (1920x1080 from any window), buffer views, one labelled sheet; view target, HUD and cvars
+  restored. Details in `pie-testing`.
+- `measure_ab` / `measure_ab_jobs`: GPU and game-thread cost of a change, states alternated inside one
+  PIE session, split across calls, first state always restored. Details in `profiling`.
 - `wait_for` / `wait_for_players` / `waits` / `cancel_all_waits`: waits that survive across calls (a Slate
   tick callback with a wall-clock deadline). Inside ONE call, `await asyncio.sleep(...)` is simpler.
-- `safe_load_level`, `python_globals_holding`, `release_globals`: section 4.
+- `editor_state` / `recent_transactions` / `preserve_editor`: the session's first call, who made each undo
+  entry, and restoring the person's camera, throttling, PIE settings and selection. Section 1.
+- `start_job` / `job_status` / `jobs` / `cancel_job` / `wait_job` / `job_progress`, and `wait_idle` /
+  `editor_busy`: work that outlives a call, and waiting for compiles. Section 3.
+- `safe_load_level`, `safe_reload_level`, `python_holders_of_level`, `python_globals_holding`,
+  `release_globals`: section 4.
+- `require_no_pie(operation)` raises `vibeue.PIEActiveError` ("PIE_ACTIVE: ... Stop PIE first") while PIE runs:
+  put it at the top of any script that imports, creates, edits or saves assets (section 8).
 - `set_prop_pie(obj, name, value)` writes without rerunning a live PIE actor's construction script;
   `get_prop(obj, name, default)` returns `default` on a protected property; `set_array_prop` copies, sets
   with notify and calls `modify()` (an in-place `append` marks nothing dirty).
@@ -269,7 +410,8 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
   fight runs with no MCP), never start it while the GUI editor is still starting, and never let both
   editors write the same package: each keeps its own in-memory copy and the last save wins. A C++ build
   in a second checkout of the project needs `-NoHotReloadFromIDE`, or it tries to hot-reload into the
-  running editor. Use `-ExecCmds="py ..."` with a script that ends with
+  running editor. `scripts/run_isolated_editor.py` does all of this (own port, own UserDir, no per-run pip
+  install, timeout, crash log); by hand, use `-ExecCmds="py ..."` with a script that ends with
   `unreal.SystemLibrary.quit_editor()`; `-ExecutePythonScript` quits as soon as the script returns.
 - **Wasm (web) cooks and the editor AI plugins.** Give every editor-only AI plugin (VibeUE, the
   toolsets, `ModelContextProtocol`, `ToolsetRegistry`) `"PlatformDenyList": ["Wasm"]` in the `.uproject`.
@@ -290,10 +432,19 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
 
 ## 8. Other gotchas
 
+- **No asset writes during PIE.** While PIE runs, `EditorAssetLibrary.load_asset` returns None: a script took
+  that for "missing", re-imported twelve textures over the real ones with default settings and left them dirty.
+  VibeUE's asset-writing service calls (create, add, set, remove, connect, compile ... on Blueprint, AnimGraph,
+  AnimMontage, AnimSequence, Input, SoundCue, StateTree, Skeleton, UV mapping, landscape-material, material-node,
+  Niagara scratch-pad, Mutable, BT / Blackboard / EQS repair and asset import / delete) refuse during PIE with one
+  message, "PIE_ACTIVE: <Service>.<call> refused: ... Stop PIE first"; their read-only calls keep working, and
+  `AnimSequenceService.create_anim_sequence` / `create_from_pose` stay allowed (they only create new assets, #671). Call
+  `vibeue.require_no_pie("what")` at the top of your own asset scripts, and read assets during PIE with
+  `unreal.load_object(None, "/Game/Path/Asset.Asset")` or `unreal.load_asset`.
 - A Python traceback proves the MCP link is up; only "Unable to connect" / ECONNREFUSED means it is down.
   A stuck call is usually a slow task or a modal: read the health file (section 3). The client timeout
   does not stop a script, and nothing records an abandoned run, so check the Output Log before re-running
-  a mutation.
+  a mutation; for work that may run long, use `vibeue.start_job` (section 3), whose status you can read.
 - `-run=pythonscript` (a commandlet) works for pure asset work when no editor is running, but not for
   World Partition world edits.
 - Do not change the viewport FOV or exposure without restoring it (`vibeue.viewport_state()`): those
