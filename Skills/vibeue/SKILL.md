@@ -184,7 +184,7 @@ and no assets compiling.
 **Build only: `-NoLaunch` (`-BuildOnly`; `--no-launch` on the `.sh`).** "Does it compile?" without an editor: it
 closes this project's editor only if one runs (same exit 5 refusal), builds, and exits 0 / 1 without launching. Use it
 instead of calling `Build.bat` / UBT yourself. Every build holds a lease, `Saved/VibeUE/Signals/build.json`
-(`status` `running` with `phase` `closing-editors` / `compiling`, then `succeeded` / `failed` / `refused` /
+(`status` `running` with `phase` `waiting-for-commandlets` / `closing-editors` / `compiling`, then `succeeded` / `failed` / `refused` /
 `cancelled`; `pid`, `target`, `config`, `startedUtc`, `finishedUtc`, `exitCode`, `result` = UBT's `Result:` text,
 `errorsTail` = first compiler errors). A second invocation WAITS for it (`-LeaseTimeoutSec`, exit 7) and, when nothing
 changed since that build started, reports its result instead of building again: never start a parallel build or ask
@@ -192,7 +192,9 @@ another agent "are you building?"; read the lease (`python scripts/vibeue_client
 which works with no editor running and says `abandoned` when the builder died). The result is printed as
 `BUILD-RESULT: status=<succeeded|failed> exit=<n> ... errors=<n> reused=<bool> builtBy=<pid> ubt="..." lease="..." log="..."`
 plus one `BUILD-ERROR: <compiler error>` line each (`BUILD-OUTPUT:` lines, the end of UBT's output, when a failed
-build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`.
+build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`. Commandlets of the project
+(`UnrealEditor-Cmd -run=...`, e.g. a plugin's background index update) are not editors and are never closed: a build
+waits for them first, before closing the editor (`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed).
 
 They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON

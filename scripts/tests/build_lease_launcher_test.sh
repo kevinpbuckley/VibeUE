@@ -32,6 +32,7 @@ if grep -q BREAK "$cpp"; then
   echo "$cpp(1,9): error C2065: 'BREAK': undeclared identifier"
   echo "Result: Failed (OtherCompilationError)"; exit 6
 fi
+pgrep -f "UnrealEditor-Cmd.*FakeProj.uproject" >/dev/null 2>&1 && echo "FAKE-UBT: a commandlet was running"
 echo "[1/2] Compile x.cpp"; echo "Result: Succeeded"; exit 0
 STUB
 cp "$F/engine/Engine/Build/BatchFiles/Linux/Build.sh" "$F/engine/Engine/Build/BatchFiles/Mac/Build.sh"
@@ -124,6 +125,51 @@ check "SIGTERM: exit 130" 130 "$ec"
 check "SIGTERM: lease cancelled" cancelled "$(field status)"
 check "SIGTERM: lock released" no "$([[ -d "$LOCK" ]] && echo yes || echo no)"
 sleep 4   # the fake UBT of the stopped script finishes on its own before the temp folder goes
+
+# 10-12. commandlets (UnrealEditor-Cmd -run=...): needs pgrep (Linux, macOS; not Git Bash)
+if command -v pgrep >/dev/null 2>&1; then
+    # A fake commandlet: a process whose executable is named UnrealEditor-Cmd (a copy of bash; the script only looks at
+    # UnrealEditor* executables) and whose arguments name a project and -run=, alive $2 seconds.
+    cp "$(command -v bash)" "$F/UnrealEditor-Cmd"
+    start_fake_commandlet() { "$F/UnrealEditor-Cmd" -c "sleep $2; :" UnrealEditor-Cmd "$1" -run=FakeCommandlet -unattended & fake_cl=$!; }
+    stop_fake_commandlet() { pkill -P "$fake_cl" 2>/dev/null; kill "$fake_cl" 2>/dev/null; wait "$fake_cl" 2>/dev/null; }
+
+    # 10. one of the project: not an editor to close (no MCP, no window: it used to be refused with exit 5 after the
+    #     real editor was already closed); the build waits for it to exit
+    : > "$FAKE_UBT_RUNS"
+    start_fake_commandlet "$F/proj/FakeProj.uproject" 8
+    sleep 1
+    FAKE_BUILD_SECONDS=1 bash "$S" --no-launch > "$OUT/t10.log" 2>&1 & a=$!
+    sleep 3; during="$(field status)/$(field phase)"
+    wait $a; ea=$?
+    stop_fake_commandlet
+    check "commandlet: exit 0" 0 "$ea"
+    check "commandlet: lease says waiting while it runs" running/waiting-for-commandlets "$during"
+    check "commandlet: one UBT run" 1 "$(runs)"
+    check "commandlet: UBT ran only after it exited" 0 "$(grep -c 'FAKE-UBT: a commandlet was running' "$OUT/t10.log")"
+    check "commandlet: the wait is reported" yes "$(grep -q 'Waiting for .*commandlet' "$OUT/t10.log" && echo yes || echo no)"
+
+    # 11. one that outlasts --commandlet-timeout: exit 8, nothing closed or built
+    : > "$FAKE_UBT_RUNS"
+    start_fake_commandlet "$F/proj/FakeProj.uproject" 20
+    sleep 1
+    FAKE_BUILD_SECONDS=0 bash "$S" --no-launch --commandlet-timeout 3 > "$OUT/t11.log" 2>&1; ec=$?
+    stop_fake_commandlet
+    check "commandlet timeout: exit 8" 8 "$ec"
+    check "commandlet timeout: no UBT run" 0 "$(runs)"
+    check "commandlet timeout: lease refused, exit 8" refused/8 "$(field status)/$(field exitCode)"
+
+    # 12. another project's commandlet is left alone and not waited for
+    : > "$FAKE_UBT_RUNS"
+    start_fake_commandlet "$F/other/Other.uproject" 10
+    sleep 1
+    FAKE_BUILD_SECONDS=0 bash "$S" --no-launch > "$OUT/t12.log" 2>&1; ec=$?
+    stop_fake_commandlet
+    check "other project's commandlet: exit 0" 0 "$ec"
+    check "other project's commandlet: not waited for" 0 "$(grep -c 'Waiting for .*commandlet' "$OUT/t12.log")"
+else
+    echo "SKIP commandlet checks: no pgrep here"
+fi
 
 echo "RESULT: $pass passed, $fail failed"
 ((fail == 0))

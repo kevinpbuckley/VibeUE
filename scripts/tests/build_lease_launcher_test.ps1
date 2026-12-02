@@ -38,10 +38,23 @@ if not errorlevel 1 (
   echo Result: Failed ^(OtherCompilationError^)
   exit /b 6
 )
+tasklist /NH /FI "IMAGENAME eq UnrealEditor-Cmd.exe" 2>nul | find /I "UnrealEditor-Cmd" >nul && echo FAKE-UBT: a commandlet was running
 echo [1/2] Compile x.cpp
 echo Result: Succeeded
 exit /b 0
 '@
+# Fake commandlet: cmd.exe copied as UnrealEditor-Cmd.exe (listed as UnrealEditor*, like Game IQ's background index
+# update or a cook): no window, no MCP, a command line naming a project and -run=, alive for $Seconds.
+$fakeBin = Join-Path $root "fakebin"
+New-Item -ItemType Directory -Path $fakeBin -Force | Out-Null
+Copy-Item "$env:SystemRoot\System32\cmd.exe" "$fakeBin\UnrealEditor-Cmd.exe"
+function Start-FakeCommandlet([string]$Uproject, [int]$Seconds) {
+    return Start-Process "$fakeBin\UnrealEditor-Cmd.exe" -WindowStyle Hidden -PassThru `
+        -ArgumentList "/c ping -n $($Seconds + 1) 127.0.0.1 >nul & rem `"$Uproject`" -run=FakeCommandlet -unattended"
+}
+function Stop-FakeCommandlet($Process) {
+    if ($Process -and -not $Process.HasExited) { taskkill /F /T /PID $Process.Id 2>$null | Out-Null }
+}
 Copy-Item (Join-Path $repo "BuildAndLaunchGame.ps1") "$proj\Plugins\VibeUE\BuildAndLaunchGame.ps1"
 $script = "$proj\Plugins\VibeUE\BuildAndLaunchGame.ps1"
 $lease = "$proj\Saved\VibeUE\Signals\build.json"
@@ -124,6 +137,41 @@ try {
     # 7. -NoLaunch with -SkipBuild is refused
     $code = Wait-Invocation (Start-Invocation "t7" "-NoLaunch -SkipBuild" 0)
     Check "-NoLaunch -SkipBuild: exit 1" 1 $code
+
+    # 8. a commandlet of the project (UnrealEditor-Cmd -run=...): not an editor to close (it has no MCP and no window,
+    #    so it used to be refused with exit 5 after the real editor was already closed); the build waits for it to exit
+    Reset-Runs
+    $cl = Start-FakeCommandlet "$proj\FakeProj.uproject" 9
+    Start-Sleep -Seconds 1
+    $a = Start-Invocation "t8" "-NoLaunch" 1
+    Start-Sleep -Seconds 5
+    $during = "$((Lease).status)/$((Lease).phase)"
+    $code = Wait-Invocation $a
+    Stop-FakeCommandlet $cl
+    Check "commandlet: exit 0" 0 $code
+    Check "commandlet: lease says waiting while it runs" "running/waiting-for-commandlets" $during
+    Check "commandlet: one UBT run" 1 (Runs)
+    Check "commandlet: UBT ran only after it exited" 0 (Count "t8" 'FAKE-UBT: a commandlet was running')
+    Check "commandlet: the wait is reported" $true ((Count "t8" 'Waiting for .*commandlet') -ge 1)
+
+    # 9. a commandlet that outlasts -CommandletTimeoutSec: exit 8, nothing closed or built
+    Reset-Runs
+    $cl = Start-FakeCommandlet "$proj\FakeProj.uproject" 20
+    Start-Sleep -Seconds 1
+    $code = Wait-Invocation (Start-Invocation "t9" "-NoLaunch -CommandletTimeoutSec 3" 0)
+    Stop-FakeCommandlet $cl
+    Check "commandlet timeout: exit 8" 8 $code
+    Check "commandlet timeout: no UBT run" 0 (Runs)
+    Check "commandlet timeout: lease refused, exit 8" "refused/8" "$((Lease).status)/$((Lease).exitCode)"
+
+    # 10. another project's commandlet is left alone and not waited for
+    Reset-Runs
+    $cl = Start-FakeCommandlet "$root\other\Other.uproject" 10
+    Start-Sleep -Seconds 1
+    $code = Wait-Invocation (Start-Invocation "t10" "-NoLaunch" 0)
+    Stop-FakeCommandlet $cl
+    Check "other project's commandlet: exit 0" 0 $code
+    Check "other project's commandlet: not waited for" 0 (Count "t10" 'Waiting for .*commandlet')
 } finally {
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }
