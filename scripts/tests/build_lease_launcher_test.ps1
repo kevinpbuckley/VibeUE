@@ -18,9 +18,16 @@ Set-Content "$proj\Source\FakeProjEditor.Target.cs" 'public class FakeProjEditor
 $cpp = "$proj\Source\FakeProj\x.cpp"
 Set-Content $cpp 'int x = 0;' -Encoding ascii
 # Fake UBT: counts its runs, sleeps FAKE_BUILD_SECONDS, fails when x.cpp says BREAK or the configuration is Bogus.
+# On entry it notes a running commandlet of this test's project (probe.ps1; other projects' commandlets do not count).
+Set-Content "$engine\Engine\Build\BatchFiles\probe.ps1" -Encoding ascii -Value @'
+$p = $args[0]
+$hit = @(Get-CimInstance Win32_Process -Filter "Name = 'UnrealEditor-Cmd.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($p, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+if ($hit.Count -gt 0) { "FAKE-UBT: a commandlet was running" }
+'@
 Set-Content "$engine\Engine\Build\BatchFiles\Build.bat" -Encoding ascii -Value @'
 @echo off
 echo %* >> "%FAKE_UBT_RUNS%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0probe.ps1" "%~f4"
 echo Building %1 (%3) [fake]
 set /a FAKE_PINGS=%FAKE_BUILD_SECONDS%+1
 ping -n %FAKE_PINGS% 127.0.0.1 >nul
@@ -38,7 +45,6 @@ if not errorlevel 1 (
   echo Result: Failed ^(OtherCompilationError^)
   exit /b 6
 )
-tasklist /NH /FI "IMAGENAME eq UnrealEditor-Cmd.exe" 2>nul | find /I "UnrealEditor-Cmd" >nul && echo FAKE-UBT: a commandlet was running
 echo [1/2] Compile x.cpp
 echo Result: Succeeded
 exit /b 0
@@ -53,7 +59,25 @@ function Start-FakeCommandlet([string]$Uproject, [int]$Seconds) {
         -ArgumentList "/c ping -n $($Seconds + 1) 127.0.0.1 >nul & rem `"$Uproject`" -run=FakeCommandlet -unattended"
 }
 function Stop-FakeCommandlet($Process) {
-    if ($Process -and -not $Process.HasExited) { taskkill /F /T /PID $Process.Id 2>$null | Out-Null }
+    if ($Process -and -not $Process.HasExited) { try { taskkill /F /T /PID $Process.Id 2>$null | Out-Null } catch { } }
+}
+# Fake editor: cmd.exe copied as UnrealEditor.exe, hidden (no window), naming the project, running $Command. Its health
+# file says MCP is not listening (on an unused port), so the script never contacts any editor's MCP server.
+Copy-Item "$env:SystemRoot\System32\cmd.exe" "$fakeBin\UnrealEditor.exe"
+function Start-FakeEditor([string]$Command, [bool]$SlowTask) {
+    $p = Start-Process "$fakeBin\UnrealEditor.exe" -WindowStyle Hidden -PassThru -ArgumentList "/c $Command"
+    Set-FakeHealth $p.Id $SlowTask
+    return $p
+}
+function Set-FakeHealth([int]$ProcessId, [bool]$SlowTask) {
+    $h = @{ pid = $ProcessId; updatedUtc = [DateTime]::UtcNow.ToString("o"); slowTask = $SlowTask; slowTaskText = "fake";
+            modal = $false; mcpPort = 1; mcpListening = $false } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText("$proj\Saved\VibeUE\Signals\editor-$ProcessId-health.json", $h)
+}
+function Wait-Until([scriptblock]$Condition, [int]$Seconds) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (& $Condition)) { if ($sw.Elapsed.TotalSeconds -ge $Seconds) { return $false }; Start-Sleep -Milliseconds 200 }
+    return $true
 }
 Copy-Item (Join-Path $repo "BuildAndLaunchGame.ps1") "$proj\Plugins\VibeUE\BuildAndLaunchGame.ps1"
 $script = "$proj\Plugins\VibeUE\BuildAndLaunchGame.ps1"
@@ -172,6 +196,50 @@ try {
     Stop-FakeCommandlet $cl
     Check "other project's commandlet: exit 0" 0 $code
     Check "other project's commandlet: not waited for" 0 (Count "t10" 'Waiting for .*commandlet')
+
+    # 11. "-run=" inside another argument ("-ExecCmds=echo -run=Cook") is not a commandlet: the process is an editor
+    #     (here one that cannot be asked over MCP and has no window, so it is refused with exit 5, not waited for)
+    $ed = Start-FakeEditor "ping -n 30 127.0.0.1 >nul & rem `"$proj\FakeProj.uproject`" `"-ExecCmds=echo -run=Cook`"" $false
+    Start-Sleep -Seconds 1
+    $code = Wait-Invocation (Start-Invocation "t11" "-NoLaunch -CommandletTimeoutSec 3" 0)
+    Stop-FakeCommandlet $ed
+    Check "-run= inside another argument: an editor (exit 5)" 5 $code
+    Check "-run= inside another argument: not waited for" 0 (Count "t11" 'Waiting for .*commandlet')
+
+    # 12. -Force kills an editor that cannot be asked, but not the commandlet it started (its child) while it was busy;
+    #     the build then waits for that commandlet (phase waiting-for-commandlets) and gives up with exit 8, editor closed
+    Reset-Runs
+    $go = Join-Path $root "go.txt"
+    Set-Content "$root\linger.cmd" -Encoding ascii -Value '@ping -n %1 127.0.0.1 >nul'
+    Set-Content "$root\spawn.cmd" -Encoding ascii -Value @"
+@echo off
+:wait
+if not exist "$go" (ping -n 2 127.0.0.1 >nul & goto wait)
+start "" /b "$fakeBin\UnrealEditor-Cmd.exe" /c call "$root\linger.cmd" 40 "$proj\FakeProj.uproject" -run="FakeCommandlet"
+ping -n 60 127.0.0.1 >nul
+"@
+    $ed = Start-FakeEditor "call `"$root\spawn.cmd`" & rem `"$proj\FakeProj.uproject`"" $true
+    $a = Start-Invocation "t12" "-NoLaunch -Force -CommandletTimeoutSec 4" 0
+    $closing = Wait-Until { (Test-Path $lease) -and (Lease).phase -eq "closing-editors" } 30
+    Set-Content $go "go"
+    $child = $null
+    Wait-Until { $script:child = Get-CimInstance Win32_Process -Filter "Name = 'UnrealEditor-Cmd.exe' AND ParentProcessId = $($ed.Id)"; [bool]$script:child } 15 | Out-Null
+    Set-FakeHealth $ed.Id $false
+    $phase2 = Wait-Until { $l = Lease; $l.phase -eq "waiting-for-commandlets" -or $l.status -ne "running" } 30
+    $during = (Lease).phase
+    $code = Wait-Invocation $a
+    $childAlive = [bool]($child -and (Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue))
+    $editorGone = $ed.HasExited
+    if ($childAlive) { try { taskkill /F /T /PID $child.ProcessId 2>$null | Out-Null } catch { } }
+    Stop-FakeCommandlet $ed
+    Check "child commandlet: lease reached closing-editors" $true $closing
+    Check "child commandlet: started by the editor" $true ([bool]$child)
+    Check "child commandlet: editor killed (-Force)" $true $editorGone
+    Check "child commandlet: commandlet left running" $true $childAlive
+    Check "child commandlet: second wait in the lease" "waiting-for-commandlets" $during
+    Check "child commandlet: exit 8" 8 $code
+    Check "child commandlet: lease says the editor was closed" $true ((Lease).diagnostic -like "*the editor was closed*")
+    Check "child commandlet: no UBT run" 0 (Runs)
 } finally {
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }

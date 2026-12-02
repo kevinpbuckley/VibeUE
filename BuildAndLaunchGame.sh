@@ -135,6 +135,7 @@ if ! [[ "$commandlet_timeout" =~ ^[0-9]+$ ]]; then
     echo "ERROR: --commandlet-timeout $commandlet_timeout is not a number of seconds." >&2
     exit 1
 fi
+commandlet_timeout=$((10#$commandlet_timeout))   # "08" would be read as octal (an error) by (( ))
 if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port > 65535)); then
     echo "ERROR: --port $port is not a valid TCP port." >&2
     exit 1
@@ -571,10 +572,17 @@ own_editor_pids() {
     return 0
 }
 
-# A commandlet (UnrealEditor-Cmd -run=<Name>): prints "-run=<Name>" and returns 0, else returns 1.
+# A commandlet, decided per argument the way the engine does (a switch starting with -run=, or a non-switch argument
+# ending in "Commandlet"): prints that argument ("-run=<Name>") and returns 0, else returns 1. Linux reads the real
+# argument list (/proc/<pid>/cmdline), so -run= inside another argument (-ExecCmds="a -run=b") is not a commandlet;
+# elsewhere (macOS) ps joins the arguments with spaces and they are split on whitespace. The executable is skipped.
 commandlet_run() {
     local run
-    run="$(process_command_line "$1" | grep -oiE '(^|[[:space:]])-run=[^[:space:]]+' | head -n 1 | tr -d '[:space:]')" || true
+    if [[ -r "/proc/$1/cmdline" ]]; then
+        run="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | awk 'NR > 1 && !found && (tolower($0) ~ /^-run=[^[:space:]]/ || ($0 !~ /^-/ && tolower($0) ~ /[^[:space:]]commandlet$/)) { print; found = 1 }')" || true
+    else
+        run="$(ps -o command= -p "$1" 2>/dev/null | awk '{ for (i = 2; i <= NF; i++) { a = $i; gsub(/"/, "", a); if (tolower(a) ~ /^-run=./ || (a !~ /^-/ && tolower(a) ~ /.commandlet$/)) { print a; exit } } }')" || true
+    fi
     [[ -n "$run" ]] && echo "$run"
 }
 
@@ -590,8 +598,10 @@ project_commandlets() {
 
 # Waits until no commandlet of this project runs; returns 1 (reason printed) after --commandlet-timeout seconds.
 wait_for_commandlets() {
-    local when="$1" waited=0 next_note=0 running list
+    local when="$1" started waited=0 next_note=0 running list
+    started="$(date +%s)"
     while running="$(project_commandlets)"; [[ -n "$running" ]]; do
+        waited=$(($(date +%s) - started))
         list="$(printf '%s\n' "$running" | sed 's/^\([0-9]*\) \(.*\)$/PID \1 (\2)/' | paste -sd, - | sed 's/,/, /g')"
         if ((waited >= commandlet_timeout)); then
             echo "REFUSED: commandlet(s) of $project_name still running after $commandlet_timeout s ($when): $list" >&2
@@ -602,8 +612,9 @@ wait_for_commandlets() {
             echo "Waiting for commandlet(s) of $project_name to finish $when (they load the editor modules the build replaces; $waited/$commandlet_timeout s): $list"
             next_note=$((next_note + 10))
         fi
-        sleep 1; waited=$((waited + 1))
+        sleep 1
     done
+    waited=$(($(date +%s) - started))
     ((waited > 0)) && echo "  The commandlet(s) finished after $waited s."
     return 0
 }
@@ -764,9 +775,12 @@ closed_editors=0
 stop_editors
 
 # A commandlet the editor started while it was closing would still have the modules loaded.
-if [[ "$holding_lock" == true ]] && ((closed_editors > 0)) && ! wait_for_commandlets "after the editor closed"; then
-    write_build_lease refused done 8 "" 0 none "" "A commandlet of the project was still running after $commandlet_timeout s; the editor was closed, nothing was built."
-    exit 8
+if [[ "$holding_lock" == true ]] && ((closed_editors > 0)); then
+    write_build_lease running waiting-for-commandlets
+    if ! wait_for_commandlets "after the editor closed"; then
+        write_build_lease refused done 8 "" 0 none "" "A commandlet of the project was still running after $commandlet_timeout s; the editor was closed, nothing was built."
+        exit 8
+    fi
 fi
 
 if [[ "$clean" == true ]]; then

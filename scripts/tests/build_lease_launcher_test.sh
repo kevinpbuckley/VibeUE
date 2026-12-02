@@ -22,6 +22,8 @@ echo 'int x = 0;' > "$F/proj/Source/FakeProj/x.cpp"
 cat > "$F/engine/Engine/Build/BatchFiles/Linux/Build.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "$$ $*" >> "${FAKE_UBT_RUNS:?}"
+# On entry: a running commandlet of this test's project (its full .uproject path; other projects' do not count)?
+command -v pgrep >/dev/null 2>&1 && pgrep -f "UnrealEditor-Cmd.*$4" >/dev/null 2>&1 && echo "FAKE-UBT: a commandlet was running"
 echo "Building $1 ($3) [fake]"
 sleep "${FAKE_BUILD_SECONDS:-4}"
 cpp="$(dirname "$4")/Source/FakeProj/x.cpp"
@@ -32,7 +34,6 @@ if grep -q BREAK "$cpp"; then
   echo "$cpp(1,9): error C2065: 'BREAK': undeclared identifier"
   echo "Result: Failed (OtherCompilationError)"; exit 6
 fi
-pgrep -f "UnrealEditor-Cmd.*FakeProj.uproject" >/dev/null 2>&1 && echo "FAKE-UBT: a commandlet was running"
 echo "[1/2] Compile x.cpp"; echo "Result: Succeeded"; exit 0
 STUB
 cp "$F/engine/Engine/Build/BatchFiles/Linux/Build.sh" "$F/engine/Engine/Build/BatchFiles/Mac/Build.sh"
@@ -167,6 +168,30 @@ if command -v pgrep >/dev/null 2>&1; then
     stop_fake_commandlet
     check "other project's commandlet: exit 0" 0 "$ec"
     check "other project's commandlet: not waited for" 0 "$(grep -c 'Waiting for .*commandlet' "$OUT/t12.log")"
+
+    # 13. "-run=" inside another argument ('-ExecCmds=echo -run=Cook', one argument) is not a commandlet: the process is
+    #     an editor (here one that cannot be asked: its health file names an unused port), refused with exit 5, not
+    #     waited for. Only Linux keeps argument boundaries (/proc/<pid>/cmdline); elsewhere ps joins them.
+    if [[ -r /proc/self/cmdline ]]; then
+        cp "$(command -v bash)" "$F/UnrealEditor"
+        "$F/UnrealEditor" -c "sleep 20; :" UnrealEditor "$F/proj/FakeProj.uproject" '-ExecCmds=echo -run=Cook' & fake_ed=$!
+        mkdir -p "$F/proj/Saved/VibeUE/Signals"
+        printf '{"pid": %s, "slowTask": false, "modal": false, "mcpPort": 1, "mcpListening": false}\n' "$fake_ed" \
+            > "$F/proj/Saved/VibeUE/Signals/editor-$fake_ed-health.json"
+        sleep 1
+        FAKE_BUILD_SECONDS=0 bash "$S" --no-launch --commandlet-timeout 3 < /dev/null > "$OUT/t13.log" 2>&1; ec=$?
+        kill "$fake_ed" 2>/dev/null; wait "$fake_ed" 2>/dev/null
+        check "-run= inside another argument: an editor (exit 5)" 5 "$ec"
+        check "-run= inside another argument: not waited for" 0 "$(grep -c 'Waiting for .*commandlet' "$OUT/t13.log")"
+    fi
+
+    # 14. a timeout written with a leading zero is decimal ("08" is not octal, which (( )) rejects): it still expires
+    : > "$FAKE_UBT_RUNS"
+    start_fake_commandlet "$F/proj/FakeProj.uproject" 20
+    sleep 1
+    FAKE_BUILD_SECONDS=0 bash "$S" --no-launch --commandlet-timeout 08 > "$OUT/t14.log" 2>&1; ec=$?
+    stop_fake_commandlet
+    check "commandlet timeout 08: exit 8" 8 "$ec"
 else
     echo "SKIP commandlet checks: no pgrep here"
 fi

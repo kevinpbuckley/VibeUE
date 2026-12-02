@@ -381,8 +381,11 @@ or launches on it; otherwise it builds itself. `-SkipBuild` also waits for a run
 Commandlets of the project (`UnrealEditor-Cmd <project> -run=...`: a plugin's background index update, a cook, a
 resave) are not editors: they have no MCP server, no window and no unsaved work, so they are never asked to quit. A
 build waits for them to exit before it closes the editor, because they have the editor modules UBT relinks loaded
-(`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed), and once more after the editor closed. A
-launch with `-SkipBuild` leaves them running.
+(`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed), and once more after the editor closed, for
+one the editor started meanwhile (exit 8 then leaves the editor closed; neither exit 8 builds anything). A commandlet
+the editor started is its child process: killing the editor (`-Force`, or one that does not exit after accepting the
+quit) spares it. A launch with `-SkipBuild` leaves them running. With `-AllUnrealProcesses` the build waits for the
+commandlets of every project, not only this one's.
 
 Each build ends with lines in a fixed form, written to the output stream:
 

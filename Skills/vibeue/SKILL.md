@@ -194,7 +194,9 @@ which works with no editor running and says `abandoned` when the builder died). 
 plus one `BUILD-ERROR: <compiler error>` line each (`BUILD-OUTPUT:` lines, the end of UBT's output, when a failed
 build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`. Commandlets of the project
 (`UnrealEditor-Cmd -run=...`, e.g. a plugin's background index update) are not editors and are never closed: a build
-waits for them first, before closing the editor (`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed).
+waits for them first, before closing the editor (`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed),
+and once more after it closed, for one the editor started meanwhile (exit 8 then means the editor is already closed).
+Neither exit 8 builds anything.
 
 They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON
