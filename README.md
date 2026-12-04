@@ -172,7 +172,7 @@ Epic's guide: **[Unreal MCP in the Unreal Editor](https://dev.epicgames.com/docu
 
 ```bash
 cd /path/to/YourProject/Plugins
-git clone https://github.com/kevinpbuckley/VibeUE.git
+git clone -b 5-9 https://github.com/kevinpbuckley/VibeUE.git
 ```
 Build with the project script:
 ```

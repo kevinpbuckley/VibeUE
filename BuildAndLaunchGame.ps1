@@ -1,4 +1,4 @@
-﻿# Build and Launch an Unreal Engine project in Development Mode without Debugger
+# Build and Launch an Unreal Engine project in Development Mode without Debugger
 # Can live anywhere inside the project tree (e.g. Plugins/VibeUE).
 # Walks UP from its own directory until it finds a .uproject file.
 #
@@ -728,39 +728,16 @@ function Wait-ProcessExit($Process, [int]$Seconds) {
     while (-not $Process.HasExited -and $sw.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 500 }
     return $Process.HasExited
 }
-function Stop-ProcessTree($Process) {
-    Write-Host "  Killing $($Process.ProcessName) (PID: $($Process.Id)) and child processes..." -ForegroundColor Gray
-    # A commandlet the editor started (a plugin's background index update) is its child: taskkill /T would kill it too.
-    # When one is among the descendants, kill the process alone, then the descendants outside commandlet subtrees.
-    $all = @()
-    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { }
-    $children = @{}
-    foreach ($p in $all) { $children[[int]$p.ParentProcessId] += @($p) }
-    $descendants = @(); $spared = @(); $queue = @([int]$Process.Id)
-    while ($queue.Count -gt 0) {
-        $next = @()
-        foreach ($id in $queue) {
-            foreach ($c in @($children[$id])) {
-                if (-not $c -or [int]$c.ProcessId -eq [int]$Process.Id) { continue }
-                if ((Get-CommandletRun $c.CommandLine) -and $c.Name -like "UnrealEditor*") { $spared += $c; continue }
-                $descendants += $c; $next += [int]$c.ProcessId
-            }
-        }
-        $queue = $next
+function Stop-LauncherProcess($Process) {
+    # The editor can start a commandlet even during shutdown. Target only the original
+    # process handle: a descendant snapshot or a PID tree kill cannot preserve that child.
+    if ($Process.HasExited) { return }
+    Write-Host "  Stopping $($Process.ProcessName) (PID: $($Process.Id))..." -ForegroundColor Gray
+    try { $Process.Kill() } catch {
+        if (-not $Process.HasExited) { throw }
     }
-    if ($spared.Count -eq 0) {
-        taskkill /F /PID $Process.Id /T 2>$null | Out-Null
-        if (-not (Wait-ProcessExit $Process 5)) { taskkill /F /PID $Process.Id /T 2>$null | Out-Null; Wait-ProcessExit $Process 3 | Out-Null }
-        return
-    }
-    foreach ($c in $spared) {
-        Write-Host "  Leaving its child $($c.Name) (PID: $($c.ProcessId)) running: a commandlet ($(Get-CommandletRun $c.CommandLine))" -ForegroundColor Gray
-    }
-    taskkill /F /PID $Process.Id 2>$null | Out-Null
-    foreach ($d in $descendants) { taskkill /F /PID $d.ProcessId 2>$null | Out-Null }
-    if (-not (Wait-ProcessExit $Process 5)) { taskkill /F /PID $Process.Id 2>$null | Out-Null; Wait-ProcessExit $Process 3 | Out-Null }
+    Wait-ProcessExit $Process 5 | Out-Null
 }
-
 # Closes one editor process. Returns $true when it is gone, $false when the script must refuse (the reason printed).
 function Close-Editor($Process) {
     $cmd = Get-ProcessCommandLine $Process.Id
@@ -819,7 +796,7 @@ function Close-Editor($Process) {
             return $true
         }
         Write-Host "  It accepted the quit but is still running after $QuitTimeoutSec s; it is shutting down with nothing to save, killing it." -ForegroundColor Yellow
-        Stop-ProcessTree $Process
+        Stop-LauncherProcess $Process
         return $Process.HasExited
     }
 
@@ -835,7 +812,7 @@ function Close-Editor($Process) {
     }
     if ($Force) {
         Write-Host "  -Force: it did not exit, killing it." -ForegroundColor Yellow
-        Stop-ProcessTree $Process
+        Stop-LauncherProcess $Process
         return $Process.HasExited
     }
     Write-Host "REFUSED: $($Process.ProcessName) (PID: $($Process.Id)) is still running and could not be asked whether it has unsaved work." -ForegroundColor Red
@@ -1107,7 +1084,7 @@ if (-not $NoLaunch -and @(Get-Process -ErrorAction SilentlyContinue | Where-Obje
     })
     foreach ($h in $helpers) {
         if ($h.MainWindowHandle -ne 0) { $h.CloseMainWindow() | Out-Null }
-        if (-not (Wait-ProcessExit $h 5)) { Stop-ProcessTree $h }
+        if (-not (Wait-ProcessExit $h 5)) { Stop-LauncherProcess $h }
     }
 }
 
