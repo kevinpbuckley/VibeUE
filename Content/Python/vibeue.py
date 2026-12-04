@@ -1051,6 +1051,10 @@ class Job(object):
                 "file": self.file}
 
     def _write(self, force: bool = False) -> None:
+        # The file belongs to the key's current job: one replaced under the same key (start_job(replace=True))
+        # still finishes its cancellation, but must not write its state over the new job's record.
+        if _job_registry()["jobs"].get(self.key) is not self:
+            return
         now = time.monotonic()
         if not force and now - self._last_write < _JOB_WRITE_INTERVAL_S:
             return
@@ -1086,14 +1090,31 @@ async def _run_job(job: Job, coro) -> None:
         job.status = "failed"
         job.error = traceback.format_exc()[-4000:]
     finally:
-        job._t1 = time.monotonic()
-        job.finished = _utc_now()
-        job._task = None
-        job._write(force=True)
-        unreal.log("vibeue job {}: {} after {:.1f} s".format(job.key, job.status, job.elapsed_s))
-        finished = [k for k, j in reg["jobs"].items() if j.done]
-        for old in finished[:-_JOB_FINISHED_KEPT]:
-            reg["jobs"].pop(old, None)
+        _job_finished(job)
+
+
+def _job_finished(job: Job) -> None:
+    """Close a job's record once its status is final: times, the file, the log line, old records dropped."""
+    reg = _job_registry()
+    job._t1 = time.monotonic()
+    job.finished = _utc_now()
+    job._task = None
+    job._write(force=True)
+    unreal.log("vibeue job {}: {} after {:.1f} s".format(job.key, job.status, job.elapsed_s))
+    finished = [k for k, j in reg["jobs"].items() if j.done]
+    for old in finished[:-_JOB_FINISHED_KEPT]:
+        reg["jobs"].pop(old, None)
+
+
+def _job_task_done(job: Job, coro, task) -> None:
+    """Task done-callback. A task cancelled before its first step never enters _run_job, so its cleanup
+    never ran: the job would read "running" for ever, keep its key taken, and leave the work un-awaited."""
+    coro.close()    # never started in that case (Python would warn about it); a no-op once it has run
+    if job.done:
+        return
+    job.status = "cancelled"
+    job.error = "cancelled"
+    _job_finished(job)
 
 
 def start_job(work, key: Optional[str] = None, *, description: str = "", replace: bool = False) -> dict:
@@ -1161,6 +1182,7 @@ def start_job(work, key: Optional[str] = None, *, description: str = "", replace
     reg["jobs"][key] = job
     job._write(force=True)
     job._task = _editor_loop().create_task(_run_job(job, coro))
+    job._task.add_done_callback(lambda task: _job_task_done(job, coro, task))
     return job.to_dict()
 
 
