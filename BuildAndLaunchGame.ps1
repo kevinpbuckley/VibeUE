@@ -12,9 +12,14 @@
 # and reports the first one's result when nothing changed since that build started. The result is printed as one
 # "BUILD-RESULT: status=... exit=..." line plus "BUILD-ERROR: <compiler error>" lines.
 #
+# Commandlets of the project (UnrealEditor-Cmd -run=..., e.g. a plugin's background index update, a cook, a resave)
+# are not editors: no MCP, no window, no unsaved work. They are never asked to quit. A build waits for them to exit
+# before it closes the editor (they have the editor modules UBT relinks loaded), up to -CommandletTimeoutSec (exit 8).
+#
 # Exit codes: 0 done (ready, when waiting; built, with -NoLaunch), 1 build or setup failure, 2 -WaitForReady timed
 # out, 3 the editor exited before it was ready, 4 invalid -Map, 5 refused to close a running editor (unsaved work, or
-# it would not quit), 6 -WaitForIdle timed out, 7 another invocation's build lease was not released in -LeaseTimeoutSec.
+# it would not quit), 6 -WaitForIdle timed out, 7 another invocation's build lease was not released in -LeaseTimeoutSec,
+# 8 a commandlet of the project was still running after -CommandletTimeoutSec.
 
 param(
     [string]$Mode = "Development",
@@ -27,6 +32,9 @@ param(
     # Seconds to wait for another invocation's build of this project (its lease, Saved/VibeUE/Signals/build.json)
     # before giving up with exit 7.
     [int]$LeaseTimeoutSec = 3600,
+    # Seconds a build waits for this project's commandlets (UnrealEditor-Cmd -run=...) to exit before giving up with
+    # exit 8. The first wait comes before any editor is closed, so a timeout there leaves everything as it was.
+    [int]$CommandletTimeoutSec = 600,
     # Force a full recompile of the VibeUE plugin under strict settings.
     # Strict compilation (warnings-as-errors / deprecation-as-error) is enforced
     # module-wide via VibeUE.Build.cs (bWarningsAsErrors = true), so every build is
@@ -656,9 +664,9 @@ function Get-EditorMcpPort([int]$ProcessId, [string]$CommandLine, [string]$Edito
 function Get-ProcessCommandLine([int]$ProcessId) {
     try { return (Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop).CommandLine } catch { return $null }
 }
-function Test-OwnEditor($Process) {
+function Test-OwnEditor($Process, $CommandLine = $null) {
     if ($AllUnrealProcesses) { return $true }
-    $cmd = Get-ProcessCommandLine $Process.Id
+    $cmd = if ($null -ne $CommandLine) { $CommandLine } else { Get-ProcessCommandLine $Process.Id }
     if (-not $cmd) { return $false }
     return $cmd.IndexOf($projectPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
            $cmd.IndexOf($projectPath.Replace('\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -668,6 +676,53 @@ function Get-CommandLineProject([string]$CommandLine) {
     if ($m.Success) { return $m.Groups[1].Value.Replace('/', '\') }
     return $null
 }
+# A commandlet, decided per argument the way the engine does (LaunchEngineLoop: a switch starting with -run=, or a
+# non-switch argument ending in "Commandlet"): returns that argument ("-run=<Name>"), else $null. Arguments are split
+# on whitespace outside double quotes, quotes removed, so -run= inside another argument (-ExecCmds="a -run=b") is not
+# a commandlet and -run="Name" is. The first argument (the executable) is skipped.
+function Get-CommandletRun([string]$CommandLine) {
+    $tokens = @([regex]::Matches([string]$CommandLine, '(?:"[^"]*"?|[^\s"])+') | ForEach-Object { $_.Value.Replace('"', '') })
+    foreach ($t in @($tokens | Select-Object -Skip 1)) {
+        if ($t -match '^-run=\S') { return $t }
+        if ($t -notmatch '^-' -and $t -match '\S+Commandlet$') { return $t }
+    }
+    return $null
+}
+# This project's commandlets, as objects with Process and Run (one command-line read per UnrealEditor* process).
+function Get-OwnCommandlets {
+    $found = @()
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "UnrealEditor*" })) {
+        $cmd = Get-ProcessCommandLine $p.Id
+        $run = Get-CommandletRun $cmd
+        if ($run -and (Test-OwnEditor $p $cmd)) { $found += [pscustomobject]@{ Process = $p; Run = $run } }
+    }
+    return $found
+}
+# Waits until no commandlet of this project runs. $false (reason printed) after -CommandletTimeoutSec.
+function Wait-OwnCommandlets([string]$When) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $nextNote = 0
+    while ($true) {
+        $running = @(Get-OwnCommandlets)
+        $list = ($running | ForEach-Object { "PID $($_.Process.Id) ($($_.Run))" }) -join ", "
+        if ($running.Count -eq 0) {
+            if ($sw.Elapsed.TotalSeconds -ge 1) {
+                Write-Host "  The commandlet(s) finished after $([int]$sw.Elapsed.TotalSeconds) s." -ForegroundColor Green
+            }
+            return $true
+        }
+        if ($sw.Elapsed.TotalSeconds -ge $CommandletTimeoutSec) {
+            Write-Host "REFUSED: commandlet(s) of $projectName still running after $CommandletTimeoutSec s ($When): $list" -ForegroundColor Red
+            Write-Host "  They load the editor modules the build replaces. Wait for them, stop them yourself, or raise -CommandletTimeoutSec." -ForegroundColor Red
+            return $false
+        }
+        if ($sw.Elapsed.TotalSeconds -ge $nextNote) {
+            Write-Host "Waiting for commandlet(s) of $projectName to finish $When (they load the editor modules the build replaces; $([int]$sw.Elapsed.TotalSeconds)/$CommandletTimeoutSec s): $list" -ForegroundColor Yellow
+            $nextNote += 10
+        }
+        Start-Sleep -Seconds 1
+    }
+}
 function Wait-ProcessExit($Process, [int]$Seconds) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while (-not $Process.HasExited -and $sw.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 500 }
@@ -675,8 +730,35 @@ function Wait-ProcessExit($Process, [int]$Seconds) {
 }
 function Stop-ProcessTree($Process) {
     Write-Host "  Killing $($Process.ProcessName) (PID: $($Process.Id)) and child processes..." -ForegroundColor Gray
-    taskkill /F /PID $Process.Id /T 2>$null | Out-Null
-    if (-not (Wait-ProcessExit $Process 5)) { taskkill /F /PID $Process.Id /T 2>$null | Out-Null; Wait-ProcessExit $Process 3 | Out-Null }
+    # A commandlet the editor started (a plugin's background index update) is its child: taskkill /T would kill it too.
+    # When one is among the descendants, kill the process alone, then the descendants outside commandlet subtrees.
+    $all = @()
+    try { $all = @(Get-CimInstance Win32_Process -ErrorAction Stop) } catch { }
+    $children = @{}
+    foreach ($p in $all) { $children[[int]$p.ParentProcessId] += @($p) }
+    $descendants = @(); $spared = @(); $queue = @([int]$Process.Id)
+    while ($queue.Count -gt 0) {
+        $next = @()
+        foreach ($id in $queue) {
+            foreach ($c in @($children[$id])) {
+                if (-not $c -or [int]$c.ProcessId -eq [int]$Process.Id) { continue }
+                if ((Get-CommandletRun $c.CommandLine) -and $c.Name -like "UnrealEditor*") { $spared += $c; continue }
+                $descendants += $c; $next += [int]$c.ProcessId
+            }
+        }
+        $queue = $next
+    }
+    if ($spared.Count -eq 0) {
+        taskkill /F /PID $Process.Id /T 2>$null | Out-Null
+        if (-not (Wait-ProcessExit $Process 5)) { taskkill /F /PID $Process.Id /T 2>$null | Out-Null; Wait-ProcessExit $Process 3 | Out-Null }
+        return
+    }
+    foreach ($c in $spared) {
+        Write-Host "  Leaving its child $($c.Name) (PID: $($c.ProcessId)) running: a commandlet ($(Get-CommandletRun $c.CommandLine))" -ForegroundColor Gray
+    }
+    taskkill /F /PID $Process.Id 2>$null | Out-Null
+    foreach ($d in $descendants) { taskkill /F /PID $d.ProcessId 2>$null | Out-Null }
+    if (-not (Wait-ProcessExit $Process 5)) { taskkill /F /PID $Process.Id 2>$null | Out-Null; Wait-ProcessExit $Process 3 | Out-Null }
 }
 
 # Closes one editor process. Returns $true when it is gone, $false when the script must refuse (the reason printed).
@@ -963,13 +1045,30 @@ if ($reusedBuild) {
 }
 
 try {
-if ($script:BuildLock) { Write-BuildLease "running" "closing-editors" }
+# Commandlets of the project come first: wait for them before any editor is closed, so a timeout changes nothing.
+if ($script:BuildLock) {
+    Write-BuildLease "running" "waiting-for-commandlets"
+    if (-not (Wait-OwnCommandlets "before the editor is closed")) {
+        Write-BuildLease "refused" "done" @{ exitCode = 8; diagnostic = "A commandlet of the project was still running after $CommandletTimeoutSec s; nothing was closed or built." }
+        exit 8
+    }
+    Write-BuildLease "running" "closing-editors"
+}
 
 $allEditors = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "UnrealEditor*" })
-$ownEditors = @($allEditors | Where-Object { Test-OwnEditor $_ })
-$foreignEditors = @($allEditors | Where-Object { $ownEditors.Id -notcontains $_.Id })
+# One command-line read per process, so ownership and the commandlet test see the same command line.
+$commandLines = @{}
+foreach ($e in $allEditors) { $commandLines[$e.Id] = Get-ProcessCommandLine $e.Id }
+$ownProcesses = @($allEditors | Where-Object { Test-OwnEditor $_ $commandLines[$_.Id] })
+# Commandlets are not editors: never asked to quit (they cannot be asked, and a refusal would follow).
+$ownCommandletIds = @($ownProcesses | Where-Object { Get-CommandletRun $commandLines[$_.Id] } | ForEach-Object { $_.Id })
+$ownEditors = @($ownProcesses | Where-Object { $ownCommandletIds -notcontains $_.Id })
+$foreignEditors = @($allEditors | Where-Object { $ownProcesses.Id -notcontains $_.Id })
 foreach ($f in $foreignEditors) {
     Write-Host "Leaving $($f.ProcessName) (PID: $($f.Id)) running: it is not editing $projectName" -ForegroundColor Gray
+}
+foreach ($c in @($ownProcesses | Where-Object { $ownCommandletIds -contains $_.Id })) {
+    Write-Host "Leaving $($c.ProcessName) (PID: $($c.Id)) running: a commandlet ($(Get-CommandletRun $commandLines[$c.Id])), not an editor" -ForegroundColor Gray
 }
 
 if ($ownEditors.Count -gt 0) {
@@ -988,9 +1087,19 @@ if ($ownEditors.Count -gt 0) {
     Write-Host "No running Unreal Engine processes of $projectName found." -ForegroundColor Gray
 }
 
-# Shared helpers have no unsaved state: closed (then killed) as before, and only when no other project's editor uses them.
+# A commandlet the editor started while it was closing would still have the modules loaded.
+if ($script:BuildLock -and $ownEditors.Count -gt 0) {
+    Write-BuildLease "running" "waiting-for-commandlets"
+    if (-not (Wait-OwnCommandlets "after the editor closed")) {
+        Write-BuildLease "refused" "done" @{ exitCode = 8; diagnostic = "A commandlet of the project was still running after $CommandletTimeoutSec s; the editor was closed, nothing was built." }
+        exit 8
+    }
+}
+
+# Shared helpers have no unsaved state: closed (then killed) as before, and only when no Unreal Engine process is left
+# (checked now, not from the list above: an editor or a commandlet of any project, started meanwhile, may use them).
 # -NoLaunch leaves them alone (it touches nothing but this project's editor and build).
-if ($foreignEditors.Count -eq 0 -and -not $NoLaunch) {
+if (-not $NoLaunch -and @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like "UnrealEditor*" }).Count -eq 0) {
     $helpers = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ProcessName -like "CrashReportClient*" -or
         $_.ProcessName -eq "UnrealTraceServer" -or
