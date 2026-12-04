@@ -3769,6 +3769,27 @@ bool UBlueprintService::RemoveFunctionParameter(
 
 	bool bFound = false;
 
+	// Remove the parameter from the node's UserDefinedPins (the function signature) as well as its live pin.
+	// Removing only the pin is undone on the next load, because the pin is rebuilt from UserDefinedPins.
+	auto RemoveFromEditableNode = [&ParameterName](UK2Node_EditablePinBase* Node) -> bool
+	{
+		for (const TSharedPtr<FUserPinInfo>& PinInfo : Node->UserDefinedPins)
+		{
+			if (PinInfo.IsValid() && PinInfo->PinName.ToString().Equals(ParameterName, ESearchCase::IgnoreCase))
+			{
+				const FName PinName = PinInfo->PinName;
+				Node->Modify();
+				if (UEdGraphPin* Pin = Node->FindPin(PinName))
+				{
+					Pin->BreakAllPinLinks();
+				}
+				Node->RemoveUserDefinedPinByName(PinName);
+				return true;
+			}
+		}
+		return false;
+	};
+
 	if (!bIsOutput)
 	{
 		// Remove from entry node (input parameters)
@@ -3777,43 +3798,21 @@ bool UBlueprintService::RemoveFunctionParameter(
 
 		if (EntryNodes.Num() > 0 && EntryNodes[0])
 		{
-			UK2Node_FunctionEntry* EntryNode = EntryNodes[0];
-			for (int32 i = EntryNode->Pins.Num() - 1; i >= 0; --i)
-			{
-				UEdGraphPin* Pin = EntryNode->Pins[i];
-				if (Pin && Pin->Direction == EGPD_Output && Pin->PinName.ToString().Equals(ParameterName, ESearchCase::IgnoreCase))
-				{
-					Pin->BreakAllPinLinks();
-					EntryNode->Pins.RemoveAt(i);
-					bFound = true;
-					break;
-				}
-			}
+			bFound = RemoveFromEditableNode(EntryNodes[0]);
 		}
 	}
 	else
 	{
-		// Remove from result node (output parameters)
+		// Remove from every result node (output parameters): each return node carries its own copy of the signature
 		TArray<UK2Node_FunctionResult*> ResultNodes;
 		FunctionGraph->GetNodesOfClass(ResultNodes);
 
 		for (UK2Node_FunctionResult* ResultNode : ResultNodes)
 		{
-			if (ResultNode)
+			if (ResultNode && RemoveFromEditableNode(ResultNode))
 			{
-				for (int32 i = ResultNode->Pins.Num() - 1; i >= 0; --i)
-				{
-					UEdGraphPin* Pin = ResultNode->Pins[i];
-					if (Pin && Pin->Direction == EGPD_Input && Pin->PinName.ToString().Equals(ParameterName, ESearchCase::IgnoreCase))
-					{
-						Pin->BreakAllPinLinks();
-						ResultNode->Pins.RemoveAt(i);
-						bFound = true;
-						break;
-					}
-				}
+				bFound = true;
 			}
-			if (bFound) break;
 		}
 	}
 
