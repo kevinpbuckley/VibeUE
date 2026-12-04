@@ -1,7 +1,7 @@
 ---
 name: asset-management
 display_name: Asset Discovery & Management
-description: Import files from disk (images, meshes, any format the editor imports), export textures, query the Content Browser selection, and check if an asset is open (AssetDiscoveryService). Search, load, save, move, rename, duplicate, and delete assets are handled by Unreal's native AssetTools toolset or EditorAssetLibrary. Use when the user asks to import an image, mesh or other file from disk, export a texture, query the Content Browser selection, or check whether an asset is open in an editor.
+description: Import files from disk (images, meshes, any format the editor imports), export textures, query the Content Browser selection, and check if an asset is open, and move or rename assets with the result read back (AssetDiscoveryService.move_assets_clean: redirector fix-up, twin detection). Search, load, save, duplicate, and delete assets are handled by Unreal's native AssetTools toolset or EditorAssetLibrary. Use when the user asks to import an image, mesh or other file from disk, export a texture, query the Content Browser selection, check whether an asset is open in an editor, or move / rename assets (and on "redirector left behind", "duplicate at the old path", "rename_assets returned True but").
   Also use for static-mesh LOD reimport, section material mapping, or gray/default surfaces after reimport.
 vibeue_classes:
   - AssetDiscoveryService
@@ -33,6 +33,7 @@ and remapping through the existing engine Python API; no native service rebuild.
 > | `mesh_summary(mesh_path)` | One small answer (about 0.5-1 KB) to "is it Nanite, how many triangles per LOD, which screen sizes, which slots, what collision": Epic's `StaticMeshToolset` needs one call per number and has nothing for Nanite settings or simple shapes. See "Static mesh summary" below |
 > | `reimport_asset(asset_path, new_source_path)` | Nothing in Epic's toolset surface reimports an asset |
 > | `export_texture(asset_path, file_path)` -> written path | Epic's `TextureToolset.ExportPng` is **PNG-only and `UTexture2D`-only**; this writes exactly `file_path` in the format of its extension (png, tga, bmp, exr, hdr, dds, jpg) through a registered exporter that accepts the texture, and refuses with the formats it CAN be written as. See "Export a texture" below |
+> | `move_assets_clean(source_paths, destination_paths)` -> result struct; `check_moved_asset(source, destination)` -> entry | **Move or rename assets and read the result back.** `rename_assets` and `AssetToolset.Move` return success while leaving a move half done: a map that references the asset is not loaded, so an `ObjectRedirector` stays at the old path; an asset a live object holds can be copied, leaving a twin at the old path that a save-all writes back. This fixes up the redirectors the move caused and reports each pair as `moved` / `redirector_left` / `twin_left` / `failed`. See "Moving assets" below |
 >
 > **Python-only helpers** (still callable as `unreal.AssetDiscoveryService.*` from `execute_python`,
 > but no longer MCP tools, so don't look for them in `list_toolsets`):
@@ -52,7 +53,7 @@ and remapping through the existing engine Python API; no native service rebuild.
 >
 > | Want | Engine tool |
 > |---|---|
-> | Find / load / save / move / duplicate / delete assets, folders, redirectors | `EditorToolset.AssetToolset` → `FindAssets`, `LoadAsset`, `SaveAsset`, `Move`, `Duplicate`, `Delete`, `Exists`, `CreateFolder`, `ListFolders`, `FixUpRedirectors`, `ReloadAsset`, `IsDirty`, `ValidateAssets` |
+> | Find / load / save / duplicate / delete assets, folders, redirectors (move: prefer `move_assets_clean` above) | `EditorToolset.AssetToolset` → `FindAssets`, `LoadAsset`, `SaveAsset`, `Move`, `Duplicate`, `Delete`, `Exists`, `CreateFolder`, `ListFolders`, `FixUpRedirectors`, `ReloadAsset`, `IsDirty`, `ValidateAssets` |
 > | Referencers / dependencies / metadata / tags | `AssetToolset` → `GetReferencers`, `GetDependencies`, `GetMetadataTags`, `UpdateMetadataTags`, `GetAssetTags`, `AddUserAssetTags`, `GetAssetClass` |
 > | Import a texture from disk | `EditorToolset.TextureToolset` → `import_file` (also `create_render_target`, `get_texture_size`, `compress_texture`) |
 > | Import a mesh | `EditorToolset.StaticMeshToolset` / `SkeletalMeshToolset` → `import_file` |
@@ -60,6 +61,43 @@ and remapping through the existing engine Python API; no native service rebuild.
 > | Which assets are open in an editor | `EditorToolset.EditorAppToolset` → `GetOpenAssets` (replaces `is_asset_open`) |
 > | Content Browser selection and navigation | `EditorAppToolset` → `GetSelectedAssets` (replaces `get_primary_content_browser_selection`), `SetContentBrowserPath`, `GetContentBrowserPath` |
 > | Files on disk (read/write/list/delete, download) | `FileSystemToolset` → `ReadTextFile`, `WriteTextFile`, `ListDirectory`, `DeleteFile`, `CreateDirectory`, `DownloadUrl` |
+
+## Moving assets
+
+Use `move_assets_clean`, never a bare `rename_assets` / `AssetToolset.Move`, in an unattended session:
+
+```python
+await asyncio.sleep(0)    # no open undo transaction: a script without a top-level await is refused (TRANSACTION_OPEN)
+r = unreal.AssetDiscoveryService.move_assets_clean(
+    ["/Game/Old/M_Rock", "/Game/Old/T_Rock_N"],
+    ["/Game/Env/Rock/M_Rock", "/Game/Env/Rock/"])        # a destination ending in "/" keeps the name
+for e in r.entries:
+    print(e.source, "->", e.destination, e.status, e.message)
+print(r.success, r.engine_rename_returned, r.redirectors_fixed_up, r.redirectors_left, r.twins_left, list(r.resident_maps))
+```
+
+- Every pair is checked first; one bad pair (missing source, a source that is already a redirector, a destination
+  that exists on disk, in the registry or in memory, two pairs to one destination) refuses the whole call
+  (`error_code` `REFUSED`, the bad entry `refused`, the rest `not_attempted`) and nothing moves. Refused during PIE.
+- Then one `RenameAssets` call with prompts suppressed, then `FixupReferencersForScript` on the redirectors that
+  move left (it loads the referencing maps, re-saves them, deletes the redirector and unloads the maps again).
+- Then each pair is read back from disk, the registry (after a rescan of any file still at the old path) and
+  memory. `success` is true only when every pair is `moved`. `engine_rename_returned` is the engine's own bool,
+  which was True in every half-done case the regression test builds.
+- `redirector_left`: a referencer could not be re-saved (a read-only map in the test). `redirector_referencers`
+  names it; make it writable, `EditorToolset.AssetToolset.FixUpRedirectors(path=<old path>, bDeleteRedirectors=True)`,
+  then `check_moved_asset` again. `redirectors_fixed_up` counts redirector OBJECTS (a Blueprint leaves one each
+  for the asset, its class and its default object).
+- `twin_left`: a real asset is still at the old path (a live object held it, or a stray file). Never save the old
+  package: the call clears its dirty flag (`source_dirty_flag_cleared`). Relaunch, `check_moved_asset`, confirm no
+  referencer, then `delete_asset_unattended(old, False)`.
+- `resident_maps` should be empty; if not, unload them
+  (`unreal.EditorLoadingAndSavingUtils.unload_packages`) before any level load.
+- Only the redirectors THIS move created are fixed up; older ones in the same folders are left alone.
+- Text paths (level names in config, soft paths stored as plain strings) are never rewritten by any move: grep
+  them yourself.
+
+Regression test: `scripts/tests/move_assets_clean_regression.py` (`await t.run(call_tool)` in a disposable editor).
 
 ## Data Assets & Data Tables — no dedicated VibeUE service (issues #451, #452)
 
@@ -230,6 +268,25 @@ There is **no `save_dirty_assets`** (`AttributeError`). The real options:
 `unreal.EditorAssetLibrary.save_asset(path)`, `save_directory(dir)`, `save_loaded_asset(obj)`,
 `save_loaded_assets([objs])`. To save everything dirty, iterate or use the engine `AssetTools`
 toolset's save action.
+
+### ⚠️ A mesh saved while it is still building keeps a BLANK thumbnail
+
+The editor renders an asset's thumbnail when it saves the package and does not wait for the asset's
+builds to finish. A static or skeletal mesh saved straight after a rebuild (a collision, Nanite, LOD or
+build-settings change, a move, any batch edit that saves meshes) stores the thumbnail of an empty scene,
+a dark checker. The mesh itself is fine; the Content Browser and every later saved-thumbnail read show an
+empty square, and nothing reports it. After such a batch, fix the folder once and look at the result:
+
+```python
+import unreal
+r = unreal.FabPreviewService.refresh_thumbnails("/Game/MyFolder")   # finishes the builds, re-renders,
+print(r.summary, r.refreshed, r.failed, r.saved_packages)            # saves ONLY the blank thumbnails
+sheet = unreal.FabPreviewService.pack_sheet("/Game/MyFolder", save_image_path="C:/Temp/folder_sheet.png")
+```
+
+`refresh_thumbnails(content_path, class_names="StaticMesh,SkeletalMesh", only_blank=True, save=True)`
+handles up to 256 assets per call; `save=False` leaves the packages dirty instead. A cell's image origin
+alone does not prove a picture: open the sheet. Both tools are documented in `/Skills/VibeUE/fab-content`.
 
 ### ⚠️ `EditorAssetLibrary.list_assets` Has No Class Filter
 

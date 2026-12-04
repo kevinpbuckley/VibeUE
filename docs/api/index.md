@@ -19,12 +19,12 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | [AnimGraphService](AnimGraphService.md) | `VibeUE.AnimGraphService` | 47 | 40 | Animation Graph service exposed directly to Python. |
 | [AnimMontageService](AnimMontageService.md) | `VibeUE.AnimMontageService` | 55 | 54 | Animation Montage service exposed directly to Python. |
 | [AnimSequenceService](AnimSequenceService.md) | `VibeUE.AnimSequenceService` | 76 | 76 | Animation Sequence service exposed directly to Python. |
-| [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 6 | 3 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
+| [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 8 | 5 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
 | [BehaviorTreeService](BehaviorTreeService.md) | `VibeUE.BehaviorTreeService` | 1 | 1 | Behavior Tree Service - one repair capability the engine does not provide. |
 | [BlackboardService](BlackboardService.md) | `VibeUE.BlackboardService` | 2 | 2 | Read and author Blackboard (UBlackboardData) assets. |
 | [BlueprintService](BlueprintService.md) | `VibeUE.BlueprintService` | 19 | 19 | Blueprint Service - Timelines, macro graphs, a layout audit and an editor refresh. |
 | [CustomizableObjectService](CustomizableObjectService.md) | `VibeUE.CustomizableObjectService` | 17 | 17 | Read, author and compile Mutable Customizable Object graphs. |
-| [EngineSettingsService](EngineSettingsService.md) | none | 2 | 0 | Engine Settings Service - two Python-only PIE helpers. |
+| [EngineSettingsService](EngineSettingsService.md) | none | 3 | 0 | Engine Settings Service - two Python-only PIE helpers. |
 | [EnvQueryService](EnvQueryService.md) | `VibeUE.EnvQueryService` | 2 | 2 | Environment Query Service - the two EQS capabilities the engine does not provide. |
 | [FabPreviewService](FabPreviewService.md) | `VibeUE.FabPreviewService` | 4 | 3 | See what Fab content looks like, as real images: the companion of the engine's FabToolset (SearchFabMyLibrary / SearchFabListings / InstallFabListing), which reports a listing's picture only as a thumbnailUrl and says nothing about what an ... |
 | [FoliageService](FoliageService.md) | `VibeUE.FoliageService` | 14 | 14 | Foliage service exposed directly to Python. |

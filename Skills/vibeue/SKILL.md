@@ -184,7 +184,7 @@ and no assets compiling.
 **Build only: `-NoLaunch` (`-BuildOnly`; `--no-launch` on the `.sh`).** "Does it compile?" without an editor: it
 closes this project's editor only if one runs (same exit 5 refusal), builds, and exits 0 / 1 without launching. Use it
 instead of calling `Build.bat` / UBT yourself. Every build holds a lease, `Saved/VibeUE/Signals/build.json`
-(`status` `running` with `phase` `closing-editors` / `compiling`, then `succeeded` / `failed` / `refused` /
+(`status` `running` with `phase` `waiting-for-commandlets` / `closing-editors` / `compiling`, then `succeeded` / `failed` / `refused` /
 `cancelled`; `pid`, `target`, `config`, `startedUtc`, `finishedUtc`, `exitCode`, `result` = UBT's `Result:` text,
 `errorsTail` = first compiler errors). A second invocation WAITS for it (`-LeaseTimeoutSec`, exit 7) and, when nothing
 changed since that build started, reports its result instead of building again: never start a parallel build or ask
@@ -192,7 +192,11 @@ another agent "are you building?"; read the lease (`python scripts/vibeue_client
 which works with no editor running and says `abandoned` when the builder died). The result is printed as
 `BUILD-RESULT: status=<succeeded|failed> exit=<n> ... errors=<n> reused=<bool> builtBy=<pid> ubt="..." lease="..." log="..."`
 plus one `BUILD-ERROR: <compiler error>` line each (`BUILD-OUTPUT:` lines, the end of UBT's output, when a failed
-build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`.
+build printed no compiler error); the whole output is in `Saved/VibeUE/build-output.log`. Commandlets of the project
+(`UnrealEditor-Cmd -run=...`, e.g. a plugin's background index update) are not editors and are never closed: a build
+waits for them first, before closing the editor (`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed),
+and once more after it closed, for one the editor started meanwhile (exit 8 then means the editor is already closed).
+Neither exit 8 builds anything.
 
 They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON
@@ -311,6 +315,18 @@ Change level with **`vibeue.safe_load_level(path)`**:
   and no real map is dirty. A dirty real map is never discarded: save it, or pass the policy yourself if
   losing the changes is intended.
 
+Create a level with **`vibeue.safe_new_level(path)`** (`template="/Engine/Maps/Templates/Template_Default"`
+for floor, sky, light and player start), never a bare `LevelEditorSubsystem.new_level` /
+`new_level_from_template`. Those build the world as `/Temp/Untitled_N` and save it; when `Saved/Untitled_N.umap`
+exists on disk (`/Temp/` is the project's `Saved/` folder) the save is a Save-As DUPLICATE: they return True,
+the editor stays on `/Temp/Untitled_N` and the new map is resident, so the next level change is fatal. They
+also throw the open level's unsaved changes away without asking. `safe_new_level` raises
+`vibeue.LevelLoadRefused`, creating nothing, during PIE, while any map is resident (it does not defer to
+`VibeUE.HostReleasesResidentMaps`: new_level is not a host map load), while a real map is dirty, or when the
+path is taken. Afterwards it reads back the open level and the resident maps: it unloads what the engine left
+and opens the new map (`"recovered": True` in its reply), or raises `vibeue.NewLevelIncomplete` (`.state`)
+when it cannot. Then load no level; relaunch the editor onto the new map.
+
 To drop unsaved changes of the OPEN map, reload it with **`vibeue.safe_reload_level(confirm_discard=True)`**,
 never `reload_packages()` on the open map's package (that crashed an editor with "World Memory Leaks" while
 Python still held one of the map's actors). It raises `vibeue.LevelReloadRefused`, changing nothing, while
@@ -388,7 +404,7 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
   entry, and restoring the person's camera, throttling, PIE settings and selection. Section 1.
 - `start_job` / `job_status` / `jobs` / `cancel_job` / `wait_job` / `job_progress`, and `wait_idle` /
   `editor_busy`: work that outlives a call, and waiting for compiles. Section 3.
-- `safe_load_level`, `safe_reload_level`, `python_holders_of_level`, `python_globals_holding`,
+- `safe_load_level`, `safe_new_level`, `safe_reload_level`, `python_holders_of_level`, `python_globals_holding`,
   `release_globals`: section 4.
 - `require_no_pie(operation)` raises `vibeue.PIEActiveError` ("PIE_ACTIVE: ... Stop PIE first") while PIE runs:
   put it at the top of any script that imports, creates, edits or saves assets (section 8).

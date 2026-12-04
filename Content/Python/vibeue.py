@@ -35,6 +35,11 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   open level is resident, or when the target does not exist. Discards a dirty never-saved /Temp/
   open level (LevelEditorUnsavedChangesPolicy.DISCARD), never a dirty real map. Returns load_level's
   bool.
+- safe_new_level(level_path, *, template=None, partitioned=False, discard_temp=True, recover=True) —
+  LevelEditorSubsystem.new_level / new_level_from_template behind the same kind of checks (no PIE, no
+  resident map, no dirty real map, nothing at the path), then read back: when the engine left the editor
+  on /Temp/Untitled_N with the new map resident (a Saved/Untitled_N.umap on disk turns its save into a
+  Save-As duplicate), it unloads the leftover and opens the new map, or raises NewLevelIncomplete.
 - start_job() / job_status() / jobs() / cancel_job() / wait_job() / job_progress() — run a coroutine
   beyond the call that starts it, on the editor's asyncio loop, and read its progress, result or error
   from any later call (or Saved/VibeUE/Jobs/<key>.json). wait_idle() / editor_busy() — await no slow
@@ -585,6 +590,27 @@ def _dirty_map_package_names():
         return []
 
 
+def _registry_assets(package):
+    """AssetData of every asset in a package, per the asset registry ([] when none)."""
+    found = unreal.AssetRegistryHelpers.get_asset_registry().get_assets_by_package_name(package)
+    # A bool UFUNCTION with an out-param comes back as the list on success and None on failure;
+    # unwrap a tuple too, in case a binding ever returns (bool, list).
+    if isinstance(found, tuple):
+        found = next((x for x in reversed(found) if not isinstance(x, bool)), None)
+    return list(found or [])
+
+
+def _registry_has_map(package):
+    """True when the asset registry has a World in the package."""
+    for asset in _registry_assets(package):
+        try:
+            if str(asset.asset_class_path.asset_name) == "World":
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _unsaved_changes_policy(open_pkg, discard_temp):
     """(policy or None, reason) for load_level. None = the engine default (FAIL).
 
@@ -654,7 +680,7 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
     if others:
         raise LevelLoadRefused(
             "safe_load_level: refusing to load '{}': {} map(s) other than the open level are resident "
-            "({}). Loading any level now FATALS the editor (World Memory Leaks). {}".format(
+            "({}). A level load can fail Unreal's fatal World Memory Leaks check if one cannot be released. {}".format(
                 target_pkg, len(others), ", ".join(others), release))
     if resident and not allow_resident_target:
         raise LevelLoadRefused(
@@ -662,21 +688,7 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
             "{} Or pass allow_resident_target=True if you know this load is safe.".format(
                 target_pkg, ", ".join(resident), release))
 
-    registry = unreal.AssetRegistryHelpers.get_asset_registry()
-    # A bool UFUNCTION with an out-param comes back as the list on success and None on failure;
-    # unwrap a tuple too, in case a binding ever returns (bool, list).
-    found = registry.get_assets_by_package_name(target_pkg)
-    if isinstance(found, tuple):
-        found = next((x for x in reversed(found) if not isinstance(x, bool)), None)
-    is_map = False
-    for asset in found or []:
-        try:
-            if str(asset.asset_class_path.asset_name) == "World":
-                is_map = True
-                break
-        except Exception:
-            pass
-    if not is_map:
+    if not _registry_has_map(target_pkg):
         raise LevelLoadRefused(
             "safe_load_level: no map at '{}' in the asset registry; nothing was loaded".format(target_pkg))
 
@@ -686,6 +698,212 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
         return subsystem.load_level(level_path)
     unreal.log("vibeue.safe_load_level: {}".format(note))
     return subsystem.load_level(level_path, policy)
+
+
+# --- Guarded new level -------------------------------------------------------------------------
+#
+# LevelEditorSubsystem.new_level and new_level_from_template build the new world in a package that
+# MakeUniqueObjectName names /Temp/Untitled_N, then save it with UEditorLoadingAndSavingUtils::SaveMap. The
+# /Temp/ mount point is the project's Saved/ folder. When Saved/Untitled_N.umap exists on disk (a scratch
+# level once saved there), SaveWorld (FileHelpers.cpp) takes its Save-As branch and DUPLICATES the world into
+# the target package instead of renaming it: new_level still returns True, but the editor stays on
+# /Temp/Untitled_N and the new map is resident as an asset, so the next level change fatals the editor
+# ("World Memory Leaks"). A project whose Saved/ held Untitled_2.umap met it as "the second new_level call of
+# a session". new_level also throws the open level's unsaved changes away without asking, and NewMap does not
+# go through FEditorFileUtils::LoadMap, so a host's VibeUE.HostReleasesResidentMaps does not cover it.
+# safe_new_level() checks before the call and reads the result back after it.
+
+
+class NewLevelIncomplete(RuntimeError):
+    """safe_new_level() called new_level, but the editor did not end on the new map with nothing resident.
+
+    .state is the read-back: {"created": False, "target", "level", "engine_result", "on_disk", "recovered",
+    "released", "resident_maps", "stale_temp_maps", "notes"}. Load NO level while state["resident_maps"] is
+    not empty: release them (unreal.EditorLoadingAndSavingUtils.unload_packages([unreal.find_package(path)])
+    once no Python variable holds them) or relaunch the editor onto the target map.
+    """
+
+    def __init__(self, message, state=None):
+        super().__init__(message)
+        self.state = state or {}
+
+
+def _stale_temp_maps():
+    """Saved/Untitled*.umap files: /Temp/Untitled_N packages that exist on disk (see above)."""
+    try:
+        saved = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+        return sorted(name for name in os.listdir(saved) if name.startswith("Untitled") and name.endswith(".umap"))
+    except Exception:
+        return []
+
+
+def _map_file(package):
+    """The .umap file a /Game/ package is saved to, or '' for another mount point."""
+    if not package.startswith("/Game/"):
+        return ""
+    content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
+    return os.path.join(content, package[len("/Game/"):] + ".umap")
+
+
+def _new_level_leftovers(target, level):
+    """Map packages resident besides the open level, plus the target when it is loaded but not open."""
+    leftovers = {_map_package_name(m) for m in unreal.PythonTools.get_resident_maps()}
+    if level != target:
+        try:
+            if unreal.find_package(target) is not None:
+                leftovers.add(target)
+        except Exception:
+            pass
+    return sorted(leftovers)
+
+
+def _new_level_incomplete(state, why):
+    state["created"] = False
+    if state["resident_maps"]:
+        advice = ("Load NO level now: release the resident map(s) first (unreal.EditorLoadingAndSavingUtils."
+                  "unload_packages([unreal.find_package(path)]) once no Python variable holds them), or relaunch "
+                  "the editor onto {}.".format(state["target"]))
+    else:
+        advice = "Nothing is resident; vibeue.safe_load_level('{}') opens the map if it was saved.".format(
+            state["target"])
+    return NewLevelIncomplete("safe_new_level: {} (open level {}, saved {}, resident {}). {}".format(
+        why, state["level"] or "none", state["on_disk"], ", ".join(state["resident_maps"]) or "none", advice),
+        state)
+
+
+def safe_new_level(level_path, *, template=None, partitioned=False, discard_temp=True, recover=True):
+    """Create, save and open a new map, refusing what would lose work or crash, and proving the result.
+
+    Uses LevelEditorSubsystem.new_level(level_path, partitioned), or new_level_from_template(level_path,
+    template) when template is given (e.g. "/Engine/Maps/Templates/Template_Default": floor, sky, light,
+    player start). Raises LevelLoadRefused, creating and changing nothing, when:
+      - PIE is running;
+      - level_path is empty, not a long package path, or under /Temp/;
+      - an asset already exists at level_path (new_level never overwrites);
+      - template is given and the asset registry has no map there;
+      - any map is resident besides the open level (unreal.PythonTools.get_resident_maps()): destroying the
+        open world can then FATAL the editor. Unlike safe_load_level this does not defer to
+        VibeUE.HostReleasesResidentMaps, because new_level does not go through the host's map load;
+      - a real map has unsaved changes (new_level throws the open level away without asking), or the open
+        /Temp/ level has unsaved changes and discard_temp=False.
+
+    Then it reads back the open level, the resident maps and the asset registry. The engine can return True
+    and still leave the editor on /Temp/Untitled_N with the new map resident: its save becomes a Save-As
+    duplicate when Saved/Untitled_N.umap exists on disk. With recover=True (default) it unloads the
+    leftover maps (none has unsaved changes: that was refused above) and opens the new map with load_level
+    (DISCARD for the scratch /Temp level). Returns
+
+        {"created": True, "target", "level": <the new map>, "engine_result", "on_disk": True,
+         "recovered": bool, "released": [packages unloaded], "resident_maps": [],
+         "stale_temp_maps": ["Untitled_2.umap", ...], "notes": [...]}
+
+    and raises NewLevelIncomplete (its .state has the same keys) when the editor does not end on the new
+    map with nothing resident, or at once with recover=False. Then load no level while
+    .state["resident_maps"] is not empty; relaunch the editor onto the map if they cannot be released.
+
+        import vibeue
+        vibeue.safe_new_level("/Game/Maps/Test_01")
+        vibeue.safe_new_level("/Game/Maps/Test_02", template="/Engine/Maps/Templates/Template_Default")
+    """
+    if _pie_running():
+        raise LevelLoadRefused("safe_new_level: PIE is running; stop PIE first (EditorToolset.EditorAppToolset.StopPIE)")
+    if not isinstance(level_path, str) or not level_path.strip():
+        raise LevelLoadRefused("safe_new_level: level_path must be a non-empty package path such as /Game/Maps/Foo")
+    target = _map_package_name(level_path)
+    if not target.startswith("/") or target.startswith("/Temp/") or target.count("/") < 2:
+        raise LevelLoadRefused(
+            "safe_new_level: '{}' is not a long package path for a saved map (expected /Game/...)".format(level_path))
+    map_file = _map_file(target)
+    if _registry_assets(target) or (map_file and os.path.exists(map_file)):
+        raise LevelLoadRefused(
+            "safe_new_level: an asset already exists at '{}'; nothing was created. Pick another path, or open "
+            "another map and delete it first (unreal.AssetDiscoveryService.delete_asset_unattended).".format(target))
+    template_pkg = _map_package_name(template) if template else ""
+    if template and not _registry_has_map(template_pkg):
+        raise LevelLoadRefused(
+            "safe_new_level: no map at template '{}' in the asset registry; nothing was created".format(template))
+    resident = sorted({_map_package_name(m) for m in unreal.PythonTools.get_resident_maps()})
+    if resident:
+        raise LevelLoadRefused(
+            "safe_new_level: refusing to create '{}': {} map(s) other than the open level are resident ({}). "
+            "Creating a level now can FATAL the editor (World Memory Leaks). Release a map first: drop the Python "
+            "variables that hold it (vibeue.python_globals_holding, vibeue.release_globals), then "
+            "unreal.EditorLoadingAndSavingUtils.unload_packages([unreal.find_package(path)]); or restart the "
+            "editor.".format(target, len(resident), ", ".join(resident)))
+    dirty = _dirty_map_package_names()
+    real_dirty = [p for p in dirty if not p.startswith("/Temp/")]
+    if real_dirty:
+        raise LevelLoadRefused(
+            "safe_new_level: refusing to create '{}': maps have unsaved changes ({}), and new_level throws the "
+            "open level away without asking. Save them (unreal.EditorLoadingAndSavingUtils.save_dirty_packages("
+            "True, False)) or discard them (vibeue.safe_reload_level(confirm_discard=True)) first.".format(
+                target, ", ".join(real_dirty)))
+    if dirty and not discard_temp:
+        raise LevelLoadRefused(
+            "safe_new_level: refusing to create '{}': the temporary level(s) {} have unsaved changes and "
+            "discard_temp=False.".format(target, ", ".join(dirty)))
+
+    before = _open_level_package()
+    stale = _stale_temp_maps()
+    subsystem = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+    if template_pkg:
+        engine_result = bool(subsystem.new_level_from_template(target, template_pkg))
+    else:
+        engine_result = bool(subsystem.new_level(target, bool(partitioned)))
+    level = _open_level_package()
+    state = {"created": False, "target": target, "level": level, "engine_result": engine_result,
+             "on_disk": _registry_has_map(target), "recovered": False, "released": [],
+             "resident_maps": _new_level_leftovers(target, level), "stale_temp_maps": stale, "notes": []}
+    if not engine_result and level == before and not state["on_disk"] and not state["resident_maps"]:
+        raise LevelLoadRefused("safe_new_level: new_level returned False and changed nothing; the Output Log "
+                               "(LogLevelEditorSubsystem) has the engine's reason")
+    if level == target and state["on_disk"] and not state["resident_maps"]:
+        state["created"] = True
+        unreal.log("vibeue.safe_new_level: created and opened {}".format(target))
+        return state
+
+    if level != target and level.startswith("/Temp/Untitled"):
+        stale_file = level.rsplit("/", 1)[-1] + ".umap"
+        why = ""
+        if stale_file in stale:
+            why = ": Saved/{} exists on disk, so the engine saved a duplicate of the new world".format(stale_file)
+        state["notes"].append("the engine left the editor on {}{}".format(level, why))
+    if not recover:
+        raise _new_level_incomplete(state, "the editor is not on the new map with nothing resident (recover=False)")
+
+    dirty_now = set(_dirty_map_package_names())
+    for pkg in list(state["resident_maps"]):
+        if pkg in dirty_now:
+            raise _new_level_incomplete(state, "{} is resident with unsaved changes; not unloading it".format(pkg))
+        package = unreal.find_package(pkg)
+        if package is not None:
+            unreal.EditorLoadingAndSavingUtils.unload_packages([package])
+            state["released"].append(pkg)
+        package = None
+    gc.collect()
+    state["level"] = _open_level_package()
+    state["resident_maps"] = _new_level_leftovers(target, state["level"])
+    if state["resident_maps"]:
+        raise _new_level_incomplete(state, "unload_packages did not release every leftover map (a Python variable "
+                                           "may hold one: vibeue.python_globals_holding)")
+    if state["level"] != target:
+        if not state["on_disk"]:
+            raise _new_level_incomplete(state, "no map was saved at the target")
+        policy, note = _unsaved_changes_policy(state["level"], True)
+        if policy is None:
+            subsystem.load_level(target)
+        else:
+            subsystem.load_level(target, policy)
+        state["notes"].append("opened {} with load_level{}".format(target, " ({})".format(note) if note else ""))
+    state["level"] = _open_level_package()
+    state["resident_maps"] = _new_level_leftovers(target, state["level"])
+    state["recovered"] = True
+    if state["level"] == target and state["on_disk"] and not state["resident_maps"]:
+        state["created"] = True
+        unreal.log_warning("vibeue.safe_new_level: recovered: {}; released {}".format(
+            "; ".join(state["notes"]) or "-", ", ".join(state["released"]) or "nothing"))
+        return state
+    raise _new_level_incomplete(state, "the editor did not end on the new map with nothing resident after the recovery")
 
 
 # --- Long-running jobs and waiting for an idle editor (issue #700) -----------------------------
@@ -833,6 +1051,10 @@ class Job(object):
                 "file": self.file}
 
     def _write(self, force: bool = False) -> None:
+        # The file belongs to the key's current job: one replaced under the same key (start_job(replace=True))
+        # still finishes its cancellation, but must not write its state over the new job's record.
+        if _job_registry()["jobs"].get(self.key) is not self:
+            return
         now = time.monotonic()
         if not force and now - self._last_write < _JOB_WRITE_INTERVAL_S:
             return
@@ -868,14 +1090,31 @@ async def _run_job(job: Job, coro) -> None:
         job.status = "failed"
         job.error = traceback.format_exc()[-4000:]
     finally:
-        job._t1 = time.monotonic()
-        job.finished = _utc_now()
-        job._task = None
-        job._write(force=True)
-        unreal.log("vibeue job {}: {} after {:.1f} s".format(job.key, job.status, job.elapsed_s))
-        finished = [k for k, j in reg["jobs"].items() if j.done]
-        for old in finished[:-_JOB_FINISHED_KEPT]:
-            reg["jobs"].pop(old, None)
+        _job_finished(job)
+
+
+def _job_finished(job: Job) -> None:
+    """Close a job's record once its status is final: times, the file, the log line, old records dropped."""
+    reg = _job_registry()
+    job._t1 = time.monotonic()
+    job.finished = _utc_now()
+    job._task = None
+    job._write(force=True)
+    unreal.log("vibeue job {}: {} after {:.1f} s".format(job.key, job.status, job.elapsed_s))
+    finished = [k for k, j in reg["jobs"].items() if j.done]
+    for old in finished[:-_JOB_FINISHED_KEPT]:
+        reg["jobs"].pop(old, None)
+
+
+def _job_task_done(job: Job, coro, task) -> None:
+    """Task done-callback. A task cancelled before its first step never enters _run_job, so its cleanup
+    never ran: the job would read "running" for ever, keep its key taken, and leave the work un-awaited."""
+    coro.close()    # never started in that case (Python would warn about it); a no-op once it has run
+    if job.done:
+        return
+    job.status = "cancelled"
+    job.error = "cancelled"
+    _job_finished(job)
 
 
 def start_job(work, key: Optional[str] = None, *, description: str = "", replace: bool = False) -> dict:
@@ -943,6 +1182,7 @@ def start_job(work, key: Optional[str] = None, *, description: str = "", replace
     reg["jobs"][key] = job
     job._write(force=True)
     job._task = _editor_loop().create_task(_run_job(job, coro))
+    job._task.add_done_callback(lambda task: _job_task_done(job, coro, task))
     return job.to_dict()
 
 
@@ -2614,7 +2854,8 @@ class PieSession(object):
     def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *,
                  position=(0, 0), play_mode: str = "PlayMode_InEditorFloating",
                  warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None,
-                 net_mode: Optional[str] = None, stop_on_exit: bool = True):
+                 net_mode: Optional[str] = None, stop_on_exit: bool = True,
+                 game_mode: Optional[str] = None):
         self.width = int(width)
         self.height = int(height)
         self.hide_screen_messages = bool(hide_screen_messages)
@@ -2623,8 +2864,9 @@ class PieSession(object):
         self.warmup_s = float(warmup_s)
         self.timeout_s = float(timeout_s)
         self.stop_on_exit = bool(stop_on_exit)
+        self.game_mode = game_mode or None
         self.state = {"world": None, "player_controller": None, "started_pie": False,
-                      "window": (self.width, self.height), "gate": None, "notes": []}
+                      "window": (self.width, self.height), "gate": None, "game_mode": None, "notes": []}
         self._gate = GateSession(clients=clients, net_mode=net_mode, throttle=False)
         self._window_before = []      # [(settings object, {field: value}), ...]
         self._hid_messages = False
@@ -2674,8 +2916,12 @@ class PieSession(object):
             self.state["gate"] = self._gate.enter()
             self._apply_window()
             self._requested_pie = True
-            await exec_tool_await(_EDITOR_APP, "StartPIE", {
-                "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
+            if self.game_mode:
+                # The editor's own GameModeOverride (in-process PIE, new windows); raises on a bad class.
+                self.state["game_mode"] = unreal.EngineSettingsService.start_pie_with_game_mode(self.game_mode)
+            else:
+                await exec_tool_await(_EDITOR_APP, "StartPIE", {
+                    "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
             self.state["started_pie"] = True
 
             def _player():
@@ -2733,7 +2979,8 @@ class PieSession(object):
 def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *,
                 position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0,
                 timeout_s: float = 30.0, clients: Optional[int] = None,
-                net_mode: Optional[str] = None, stop_on_exit: bool = True) -> PieSession:
+                net_mode: Optional[str] = None, stop_on_exit: bool = True,
+                game_mode: Optional[str] = None) -> PieSession:
     """Start a PIE session set up for an agent, and put the editor back afterwards.
 
     An async context manager, for an execute_python script with top-level await:
@@ -2763,13 +3010,19 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     in-memory settings are put back after that, so the next PIE opens at the old size, but the ini
     file keeps this session's size until the editor next saves its play settings.
 
+    game_mode runs the level under another game mode (an alias such as "Coop", or a Blueprint / class
+    path): StartPIE is replaced by EngineSettingsService.start_pie_with_game_mode, the editor's own
+    FRequestPlaySessionParams::GameModeOverride, in-process, in new windows (play_mode and warmup_s
+    do not apply). The resolved class path is in the yielded dict's "game_mode". With clients=2,
+    net_mode="ListenServer" this runs a map whose own mode is single-player as a co-op session.
+
     The whole block runs inside one execute_python call, so keep it short (a client times out after
     roughly a minute while the script keeps running). The yielded world and controller are dropped
     on exit; do not keep PIE objects in a module past the block.
     """
     return PieSession(width, height, hide_screen_messages, position=position, play_mode=play_mode,
                       warmup_s=warmup_s, timeout_s=timeout_s, clients=clients, net_mode=net_mode,
-                      stop_on_exit=stop_on_exit)
+                      stop_on_exit=stop_on_exit, game_mode=game_mode)
 
 
 async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> str:

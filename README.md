@@ -76,6 +76,11 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   the blurred placeholders Fab serves for delisted listings), `PackSheet` shows what an installed pack
   holds, with its asset count by class and size on disk (a blank saved thumbnail is rendered again, not
   trusted), and `RefreshThumbnails` re-renders and saves the blank ones. See `Skills/fab-content/`.
+- **Asset moves, proven** -- `AssetDiscoveryService.MoveAssetsClean` moves or renames assets and reads the result
+  back: `rename_assets` returns True while leaving a redirector at the old path (an unloaded referencing map) or a
+  twin copy (an asset a live object held). It fixes up the redirectors the move caused, unloads the maps it loaded,
+  never saves an old package, and reports each pair as moved / redirector_left / twin_left / failed;
+  `CheckMovedAsset` re-checks a move later. See `Skills/asset-management/` "Moving assets".
 
 It deliberately **does not duplicate** the engine's general tools (basic asset/actor/blueprint/material
 CRUD, screenshots, logs, PIE) — agents use Unreal's native toolsets for those.
@@ -108,6 +113,10 @@ rather than a bottleneck — see `Skills/frame-rate/`.
   Clearing `bThrottleCPUWhenNotForeground` is not enough: `UEditorEngine::ShouldThrottleCPUUsage`
   falls through to `AreAllWindowsHidden()`, so a minimized editor throttles anyway. This is the one
   that matters for unattended runs.
+- **`EngineSettingsService.start_pie_with_game_mode(game_mode)`** (not a tool; Python only) — start
+  in-process PIE under a game mode override (an alias such as `"Coop"` or a class path), which
+  Epic's `StartPIE` cannot do; `vibeue.pie_session(game_mode=...)` wraps it. The way to run a map
+  whose own mode is single-player as a listen-server session in one editor. See the `pie-testing` skill.
 - **`force_hitch()`** — inject a deliberate stall to validate that your capture and analysis pipeline
   actually catches one.
 
@@ -163,7 +172,7 @@ Epic's guide: **[Unreal MCP in the Unreal Editor](https://dev.epicgames.com/docu
 
 ```bash
 cd /path/to/YourProject/Plugins
-git clone https://github.com/kevinpbuckley/VibeUE.git
+git clone -b 5-9 https://github.com/kevinpbuckley/VibeUE.git
 ```
 Build with the project script:
 ```
@@ -352,8 +361,9 @@ Every build holds a lease. `Saved/VibeUE/Signals/build.json` (UTF-8 JSON, replac
  "outputLog":"C:\\Projects\\MyGame\\Saved\\VibeUE\\build-output.log"}
 ```
 
-`status` is `running` (`phase` `closing-editors`, then `compiling`), then `succeeded`, `failed`, `refused` (a running
-editor had unsaved work: nothing was built) or `cancelled` (the invocation stopped before its build ended). `result`
+`status` is `running` (`phase` `waiting-for-commandlets`, `closing-editors`, then `compiling`), then `succeeded`,
+`failed`, `refused` (a running editor had unsaved work, or a commandlet outlasted `-CommandletTimeoutSec`: nothing was
+built) or `cancelled` (the invocation stopped before its build ended). `result`
 is UBT's `Result:` text (`Succeeded`, `Failed (OtherCompilationError)`), `errorsTail` the first 20 compiler errors
 (`errorsKind` `compiler`), or the last lines of UBT's output when a build failed without one (`outputTail`). The full
 output of the last build is in `Saved/VibeUE/build-output.log`, written as it comes. The lock itself is
@@ -368,6 +378,15 @@ configuration, and no build input (`*.cpp`, `*.h`, `*.cs`, `.uplugin`, `.uprojec
 plugins' `Source`) changed after that build started, it reports that build's result and exits with it (`-NoLaunch`)
 or launches on it; otherwise it builds itself. `-SkipBuild` also waits for a running build before launching.
 
+Commandlets of the project (`UnrealEditor-Cmd <project> -run=...`: a plugin's background index update, a cook, a
+resave) are not editors: they have no MCP server, no window and no unsaved work, so they are never asked to quit. A
+build waits for them to exit before it closes the editor, because they have the editor modules UBT relinks loaded
+(`-CommandletTimeoutSec`, default 600, then exit 8 with nothing closed), and once more after the editor closed, for
+one the editor started meanwhile (exit 8 then leaves the editor closed; neither exit 8 builds anything). A commandlet
+the editor started is its child process: killing the editor (`-Force`, or one that does not exit after accepting the
+quit) spares it. A launch with `-SkipBuild` leaves them running. With `-AllUnrealProcesses` the build waits for the
+commandlets of every project, not only this one's.
+
 Each build ends with lines in a fixed form, written to the output stream:
 
 ```
@@ -380,15 +399,16 @@ BUILD-ERROR: C:\Projects\MyGame\Source\MyGame\Foo.cpp(4,31): error C2065: 'Bar':
 read the lease with `python scripts/vibeue_client.py --project <ProjectDir> build`; with one, its health file carries
 it as `build` (section "Editor readiness and health" of the `vibeue` skill). Tests: `scripts/tests/build_lease_launcher_test.ps1`
 and `.sh` run both scripts offline against a fake engine (one UBT run for two invocations, errors, an edit during a
-build, timeouts); `scripts/tests/build_lease_regression.py` checks the health file's `build` field in a live editor.
+build, timeouts, a commandlet of the project and of another one); `scripts/tests/build_lease_regression.py` checks the health file's `build` field in a live editor.
 
 Exit codes: 0 done (built, with `-NoLaunch`), 1 build or setup failure, 2 not ready in time, 3 the editor exited
 before it was ready, 4 invalid `-Map`, 5 refused to close a running editor, 6 not idle in time, 7 another
-invocation's build lease was not released within `-LeaseTimeoutSec`.
+invocation's build lease was not released within `-LeaseTimeoutSec`, 8 a commandlet of the project was still running
+after `-CommandletTimeoutSec`.
 
 `BuildAndLaunchGame.sh` (Linux, macOS) has the same behaviour with `--force`, `--port`, `--keep-logs`,
 `--log-generations`, `--wait-for-ready`, `--ready-timeout`, `--ready-max`, `--wait-for-idle`, `--idle-timeout`,
-`--quit-timeout`, `--no-launch` (`--build-only`), `--lease-timeout` (`--help` lists them). It asks the editor over MCP
+`--quit-timeout`, `--no-launch` (`--build-only`), `--lease-timeout`, `--commandlet-timeout` (`--help` lists them). It asks the editor over MCP
 with `curl`. Its lease is the same `build.json`; the lock is the directory `Signals/build.lock.d` holding its owner's
 pid (mkdir is atomic everywhere, `flock` is not on macOS), taken over when that process is gone. `--muted` works on Linux through
 `pactl` (PulseAudio or PipeWire; their stream-restore remembers the mute per application too, handled the same way);

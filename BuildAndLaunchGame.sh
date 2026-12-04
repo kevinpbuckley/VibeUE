@@ -11,9 +11,14 @@
 # and reports the first one's result when nothing changed since that build started. The result is printed as one
 # "BUILD-RESULT: status=... exit=..." line plus "BUILD-ERROR: <compiler error>" lines.
 #
+# Commandlets of the project (UnrealEditor-Cmd -run=..., e.g. a plugin's background index update, a cook, a resave)
+# are not editors: no MCP, no window, no unsaved work. They are never closed. A build waits for them to exit before it
+# closes the editor (they have the editor modules UBT relinks loaded), up to --commandlet-timeout seconds (exit 8).
+#
 # Exit codes: 0 done (ready, when waiting; built, with --no-launch), 1 build or setup failure, 2 --wait-for-ready timed
 # out, 3 the editor exited before it was ready, 4 invalid --map, 5 refused to close a running editor, 6 --wait-for-idle
-# timed out, 7 another invocation's build lease was not released in --lease-timeout seconds.
+# timed out, 7 another invocation's build lease was not released in --lease-timeout seconds, 8 a commandlet of the
+# project was still running after --commandlet-timeout seconds.
 set -euo pipefail
 
 mode="Development"
@@ -35,6 +40,7 @@ idle_timeout=3600
 quit_timeout=120
 no_launch=false
 lease_timeout=3600
+commandlet_timeout=600
 
 usage() {
     cat <<'EOF'
@@ -50,6 +56,10 @@ Options:
                          work still refuses, exit 5), build, print the result, exit 0 / 1 without launching.
   --lease-timeout SEC    Wait this long for another invocation's build of this project (its lease
                          Saved/VibeUE/Signals/build.json) before giving up with exit 7 (default: 3600).
+  --commandlet-timeout SEC
+                         Wait this long for this project's commandlets (UnrealEditor-Cmd -run=...) to
+                         exit before building; exit 8 after it (default: 600). The first wait comes
+                         before any editor is closed.
   --map PATH             Map to open on launch (e.g. /Game/Maps/TrainingPool). Without it the
                          editor opens the project default map (issue #554).
   --port N               MCP port for the launched editor (-ModelContextProtocolPort=N). A second
@@ -88,6 +98,7 @@ while (($#)); do
         --skip-build) skip_build=true; shift ;;
         --no-launch|--build-only) no_launch=true; shift ;;
         --lease-timeout) lease_timeout="$2"; shift 2 ;;
+        --commandlet-timeout) commandlet_timeout="$2"; shift 2 ;;
         --stop-editor) stop_running=true; shift ;;
         --force) force=true; stop_running=true; shift ;;
         --port) port="$2"; shift 2 ;;
@@ -120,6 +131,11 @@ if ! [[ "$lease_timeout" =~ ^[0-9]+$ ]]; then
     echo "ERROR: --lease-timeout $lease_timeout is not a number of seconds." >&2
     exit 1
 fi
+if ! [[ "$commandlet_timeout" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --commandlet-timeout $commandlet_timeout is not a number of seconds." >&2
+    exit 1
+fi
+commandlet_timeout=$((10#$commandlet_timeout))   # "08" would be read as octal (an error) by (( ))
 if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port > 65535)); then
     echo "ERROR: --port $port is not a valid TCP port." >&2
     exit 1
@@ -527,12 +543,94 @@ close_editor() {
     return 0
 }
 
+# True when a process's argument string names this .uproject as a whole argument (or as the value of
+# -opt=PATH). The path is compared literally: it may hold regex or glob characters (. + ( ) [ * ?), and a
+# project whose path merely ends or begins with this one's (/backup/home/u/Game/Game.uproject,
+# .../Game.uproject.orig) or differs only where a regex '.' would match (My.Game vs My-Game) is not ours.
+names_this_project() {
+    local padded=" $1 " before after
+    for before in ' ' '=' '"' "'"; do
+        for after in ' ' '"' "'"; do
+            [[ "$padded" == *"$before$project_path$after"* ]] && return 0
+        done
+    done
+    return 1
+}
+
+# PIDs of this project's editors (UnrealEditor, UnrealEditor-Cmd, ...), one per line. Only processes whose
+# EXECUTABLE is UnrealEditor* are considered (Linux comm is the name cut to 15 characters, macOS comm is the
+# full path), so a shell, tail or IDE whose command line mentions the editor and the project is left alone.
+# Editors of other projects are never touched, like BuildAndLaunchGame.ps1.
+own_editor_pids() {
+    local pid comm args
+    while read -r pid comm; do
+        [[ -n "$pid" && -n "$comm" ]] || continue
+        [[ "${comm##*/}" == UnrealEditor* ]] || continue
+        args="$(ps -o args= -p "$pid" 2>/dev/null)" || continue
+        names_this_project "$args" && echo "$pid"
+    done < <(ps -Ao pid=,comm= 2>/dev/null)
+    return 0
+}
+
+# A commandlet, decided per argument the way the engine does (a switch starting with -run=, or a non-switch argument
+# ending in "Commandlet"): prints that argument ("-run=<Name>") and returns 0, else returns 1. Linux reads the real
+# argument list (/proc/<pid>/cmdline), so -run= inside another argument (-ExecCmds="a -run=b") is not a commandlet;
+# elsewhere (macOS) ps joins the arguments with spaces and they are split on whitespace. The executable is skipped.
+commandlet_run() {
+    local run
+    if [[ -r "/proc/$1/cmdline" ]]; then
+        run="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | awk 'NR > 1 && !found && (tolower($0) ~ /^-run=[^[:space:]]/ || ($0 !~ /^-/ && tolower($0) ~ /[^[:space:]]commandlet$/)) { print; found = 1 }')" || true
+    else
+        run="$(ps -o command= -p "$1" 2>/dev/null | awk '{ for (i = 2; i <= NF; i++) { a = $i; gsub(/"/, "", a); if (tolower(a) ~ /^-run=./ || (a !~ /^-/ && tolower(a) ~ /.commandlet$/)) { print a; exit } } }')" || true
+    fi
+    [[ -n "$run" ]] && echo "$run"
+}
+
+# This project's commandlets, one "<pid> -run=<Name>" line each.
+project_commandlets() {
+    local pid run
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] || continue
+        run="$(commandlet_run "$pid")" && echo "$pid $run"
+    done < <(own_editor_pids)
+    return 0
+}
+
+# Waits until no commandlet of this project runs; returns 1 (reason printed) after --commandlet-timeout seconds.
+wait_for_commandlets() {
+    local when="$1" started waited=0 next_note=0 running list
+    started="$(date +%s)"
+    while running="$(project_commandlets)"; [[ -n "$running" ]]; do
+        waited=$(($(date +%s) - started))
+        list="$(printf '%s\n' "$running" | sed 's/^\([0-9]*\) \(.*\)$/PID \1 (\2)/' | paste -sd, - | sed 's/,/, /g')"
+        if ((waited >= commandlet_timeout)); then
+            echo "REFUSED: commandlet(s) of $project_name still running after $commandlet_timeout s ($when): $list" >&2
+            echo "  They load the editor modules the build replaces. Wait for them, stop them yourself, or raise --commandlet-timeout." >&2
+            return 1
+        fi
+        if ((waited >= next_note)); then
+            echo "Waiting for commandlet(s) of $project_name to finish $when (they load the editor modules the build replaces; $waited/$commandlet_timeout s): $list"
+            next_note=$((next_note + 10))
+        fi
+        sleep 1
+    done
+    waited=$(($(date +%s) - started))
+    ((waited > 0)) && echo "  The commandlet(s) finished after $waited s."
+    return 0
+}
+
 stop_editors() {
-    local pids pid
-    pids="$(pgrep -f "UnrealEditor.*$project_path" || true)"
+    local pids pid run
+    pids="$(own_editor_pids)"
     [[ -z "$pids" ]] && return 0
     while IFS= read -r pid; do
         [[ -n "$pid" ]] || continue
+        # Commandlets are not editors: never closed (they cannot be asked about unsaved work, a refusal would follow).
+        if run="$(commandlet_run "$pid")"; then
+            echo "Leaving PID $pid running: a commandlet ($run), not an editor."
+            continue
+        fi
+        closed_editors=$((closed_editors + 1))
         echo "Closing the editor for $project_name (PID $pid)..."
         if ! close_editor "$pid"; then
             if [[ "$holding_lock" == true ]]; then
@@ -664,10 +762,26 @@ if [[ "$holding_lock" == true ]]; then
     lease_started_epoch="$(date +%s)"
     lease_started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     touch -- "$build_started_stamp"
+    # Commandlets of the project come first: wait for them before any editor is closed, so a timeout changes nothing.
+    write_build_lease running waiting-for-commandlets
+    if ! wait_for_commandlets "before the editor is closed"; then
+        write_build_lease refused done 8 "" 0 none "" "A commandlet of the project was still running after $commandlet_timeout s; nothing was closed or built."
+        exit 8
+    fi
     write_build_lease running closing-editors
 fi
 
+closed_editors=0
 stop_editors
+
+# A commandlet the editor started while it was closing would still have the modules loaded.
+if [[ "$holding_lock" == true ]] && ((closed_editors > 0)); then
+    write_build_lease running waiting-for-commandlets
+    if ! wait_for_commandlets "after the editor closed"; then
+        write_build_lease refused done 8 "" 0 none "" "A commandlet of the project was still running after $commandlet_timeout s; the editor was closed, nothing was built."
+        exit 8
+    fi
+fi
 
 if [[ "$clean" == true ]]; then
     remove_artifacts "$project_root/Binaries" "$project_root/Intermediate"

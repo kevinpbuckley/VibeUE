@@ -35,9 +35,13 @@
 #include "UObject/ReferencerFinder.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectHash.h"
 #include "BlueprintActionDatabase.h"   // A13 false-refusal fix: clear transient node spawners like the engine's own delete path
 #include "BlueprintAssetHandler.h"     // A13: engine fallback for a non-Blueprint asset that still owns a UBlueprint
 #include "Engine/Blueprint.h"          // A13: complete UBlueprint type for the UBlueprint* -> UObject* base conversion above
+#include "Engine/Level.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
 #include "UObject/GCObject.h"          // A13: UGCObjectReferencer — the native GC root a Python global appears as (refusal signal)
 #include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
@@ -55,6 +59,8 @@
 #include "UObject/SoftObjectPath.h"
 #include "HAL/FileManager.h"                // P16: confirm the package file really left the disk
 #include "Editor/Transactor.h"              // P16: UTransactor::GetQueueLength, to report the engine's undo reset
+#include "UObject/ObjectRedirector.h"       // AB#273 MoveAssetsClean: redirectors left at the old paths
+#include "Tools/PythonTools.h"              // AB#273 MoveAssetsClean: GetResidentMaps after the fix-up
 
 namespace
 {
@@ -935,14 +941,60 @@ FUnattendedDeleteResult UAssetDiscoveryService::DeleteAssetUnattended(const FStr
 
 	// The registry lags a freshly saved referencer (a montage built on this clip seconds ago is
 	// not in its dependency map yet), so also ask memory: every loaded asset package that holds
-	// a pointer to this object counts. Transient / compiled-in outers are the Python wrapper and
-	// the editor itself, not references worth refusing over.
-	const TArray<UObject*> Referencees = { Asset };
-	for (UObject* Referencer : FReferencerFinder::GetAllReferencers(Referencees, nullptr))
+	// a pointer to this object or its owned subobjects counts.
+	TArray<UObject*> Referencees;
+	GetObjectsWithOuter(Asset, Referencees);
+	Referencees.Add(Asset);
+	if (const UBlueprint* Blueprint = Cast<UBlueprint>(Asset))
 	{
-		UPackage* Package = Referencer ? Referencer->GetOutermost() : nullptr;
-		if (!Package || Package == Asset->GetOutermost() || Package == GetTransientPackage() || Package->HasAnyPackageFlags(PKG_CompiledIn))
+		if (Blueprint->GeneratedClass)
 		{
+			Referencees.Add(Blueprint->GeneratedClass);
+		}
+	}
+	// Match the engine's delete check: weak caches such as Blueprint
+	// CachedDependents do not keep an asset alive. Strong references to a
+	// Blueprint's generated class still count, including unsaved child assets.
+	for (UObject* Referencer : FReferencerFinder::GetAllReferencers(
+		Referencees, nullptr, EReferencerFinderFlags::SkipWeakReferences))
+	{
+		if (!IsValid(Referencer))
+		{
+			continue;
+		}
+		UPackage* Package = Referencer->GetOutermost();
+		if (!Package || Package == Asset->GetOutermost())
+		{
+			continue;
+		}
+		// Unsaved editor maps use transient package paths. Their placed actors still
+		// own references which a non-forced delete must preserve.
+		AActor* Actor = Cast<AActor>(Referencer);
+		if (!Actor) Actor = Referencer->GetTypedOuter<AActor>();
+		UWorld* EditorWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (IsValid(Actor) && !Actor->IsTemplate() && EditorWorld
+			&& EditorWorld->WorldType == EWorldType::Editor && Actor->GetWorld() == EditorWorld
+			&& Actor->GetLevel() && Actor->GetLevel()->Actors.Contains(Actor))
+		{
+			Result.Referencers.AddUnique(Referencer->GetPathName());
+			continue;
+		}
+		if (Package == GetTransientPackage())
+		{
+			continue;
+		}
+		if (Package->HasAnyPackageFlags(PKG_CompiledIn))
+		{
+			// A native class default or one of its subobjects can hold the asset
+			// without appearing in the asset registry.
+			for (UObject* Outer = Referencer; Outer && Outer != Package; Outer = Outer->GetOuter())
+			{
+				if (Outer->HasAnyFlags(RF_ClassDefaultObject))
+				{
+					Result.Referencers.AddUnique(Referencer->GetPathName());
+					break;
+				}
+			}
 			continue;
 		}
 		const FString ReferencerPackage = Package->GetName();
@@ -1170,5 +1222,344 @@ FString UAssetDiscoveryService::ReimportAsset(const FString& AssetPath, const FS
 	{
 		VibeUE::RaiseToolError(TEXT("ReimportAsset"), Error.IsEmpty() ? FString(TEXT("it failed without giving a reason")) : Error);
 	}
+	return Result;
+}
+
+// =================================================================================================
+// MoveAssetsClean / CheckMovedAsset (AB#273): a move whose result is read back, not trusted.
+// =================================================================================================
+
+namespace VibeUEMoveAssets
+{
+	/** "/Game/A/B.B" or "/Game/A/B" -> "/Game/A/B" */
+	static FString ToPackageName(const FString& Path)
+	{
+		FString Trimmed = Path.TrimStartAndEnd();
+		return Trimmed.Contains(TEXT(".")) ? FPackageName::ObjectPathToPackageName(Trimmed) : Trimmed;
+	}
+
+	/** Live (valid, not garbage) objects of a package in memory, split into redirectors and real assets */
+	static void LiveObjectsIn(const FString& PackageName, TArray<UObjectRedirector*>& OutRedirectors, TArray<UObject*>& OutAssets)
+	{
+		UPackage* Package = FindPackage(nullptr, *PackageName);
+		if (!Package || !IsValid(Package))
+		{
+			return;
+		}
+		ForEachObjectWithPackage(Package, [&OutRedirectors, &OutAssets](UObject* Object)
+		{
+			if (!IsValid(Object))
+			{
+				return true;
+			}
+			if (UObjectRedirector* Redirector = Cast<UObjectRedirector>(Object))
+			{
+				OutRedirectors.Add(Redirector);
+			}
+			else if (Object->IsAsset())
+			{
+				OutAssets.Add(Object);
+			}
+			return true;
+		}, EGetObjectsFlags::None);
+	}
+
+	/** Registry classes at a package (in-memory entries included) */
+	static TArray<FString> RegistryClassesAt(IAssetRegistry& Registry, const FString& PackageName)
+	{
+		TArray<FAssetData> Assets;
+		Registry.GetAssetsByPackageName(FName(*PackageName), Assets, /*bIncludeOnlyOnDiskAssets=*/false);
+		TArray<FString> Classes;
+		for (const FAssetData& Data : Assets)
+		{
+			Classes.Add(Data.AssetClassPath.GetAssetName().ToString());
+		}
+		return Classes;
+	}
+
+	/** The read-back shared by MoveAssetsClean and CheckMovedAsset */
+	static FVibeUEAssetMoveEntry Inspect(const FString& Source, const FString& Destination)
+	{
+		FVibeUEAssetMoveEntry Entry;
+		Entry.Source = Source;
+		Entry.Destination = Destination;
+		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+
+		// Disk first: a file the registry does not know about (the twin case) is rescanned so its class is read.
+		FString SourceFile;
+		Entry.bSourceFileOnDisk = FPackageName::DoesPackageExist(Source, &SourceFile);
+		if (Entry.bSourceFileOnDisk)
+		{
+			Registry.ScanFilesSynchronous({ FPaths::ConvertRelativePathToFull(SourceFile) }, /*bForceRescan=*/true);
+		}
+
+		TArray<UObjectRedirector*> SourceRedirectors;
+		TArray<UObject*> SourceAssets;
+		LiveObjectsIn(Source, SourceRedirectors, SourceAssets);
+		UPackage* SourcePackage = FindPackage(nullptr, *Source);
+		const bool bSourceInMemory = SourceRedirectors.Num() > 0 || SourceAssets.Num() > 0;
+
+		// A registry entry with no file and nothing in memory is stale bookkeeping, not a leftover.
+		if (Entry.bSourceFileOnDisk || bSourceInMemory)
+		{
+			Entry.SourceClasses = RegistryClassesAt(Registry, Source);
+		}
+		const bool bRegistryRedirector = Entry.SourceClasses.Contains(TEXT("ObjectRedirector"));
+		const bool bRegistryReal = Entry.SourceClasses.ContainsByPredicate([](const FString& C) { return C != TEXT("ObjectRedirector"); });
+
+		// Destination: a real asset in memory or in the registry.
+		TArray<UObjectRedirector*> DestRedirectors;
+		TArray<UObject*> DestAssets;
+		LiveObjectsIn(Destination, DestRedirectors, DestAssets);
+		if (DestAssets.Num() > 0)
+		{
+			Entry.DestinationClass = DestAssets[0]->GetClass()->GetName();
+		}
+		else
+		{
+			for (const FString& Class : RegistryClassesAt(Registry, Destination))
+			{
+				if (Class != TEXT("ObjectRedirector"))
+				{
+					Entry.DestinationClass = Class;
+					break;
+				}
+			}
+		}
+
+		if (Entry.DestinationClass.IsEmpty())
+		{
+			Entry.Status = TEXT("failed");
+			Entry.Message = FString::Printf(TEXT("No asset arrived at %s; the Output Log has the engine's reason."), *Destination);
+			return Entry;
+		}
+
+		if (SourceRedirectors.Num() > 0 || bRegistryRedirector)
+		{
+			Entry.Status = TEXT("redirector_left");
+			TArray<FName> Referencers;
+			Registry.GetReferencers(FName(*Source), Referencers);
+			for (const FName& Referencer : Referencers)
+			{
+				if (Referencer.ToString() != Source)
+				{
+					Entry.RedirectorReferencers.Add(Referencer.ToString());
+				}
+			}
+			Entry.Message = FString::Printf(
+				TEXT("An ObjectRedirector is still at %s (%d referencer(s) could not be re-saved: read-only or failed to save). Make ")
+				TEXT("them writable and fix up the redirector (EditorToolset.AssetToolset FixUpRedirectors), then check_moved_asset again."),
+				*Source, Entry.RedirectorReferencers.Num());
+			return Entry;
+		}
+
+		if (SourceAssets.Num() > 0 || bRegistryReal || Entry.bSourceFileOnDisk)
+		{
+			Entry.Status = TEXT("twin_left");
+			if (SourcePackage && SourcePackage->IsDirty())
+			{
+				SourcePackage->SetDirtyFlag(false);
+				Entry.bSourceDirtyFlagCleared = true;
+			}
+			Entry.Message = FString::Printf(
+				TEXT("A copy is still at %s beside %s (a live object held the asset during the move). Do NOT save %s. Relaunch the ")
+				TEXT("editor, run check_moved_asset again, confirm nothing references the old path, then delete it with ")
+				TEXT("delete_asset_unattended."),
+				*Source, *Destination, *Source);
+			return Entry;
+		}
+
+		Entry.Status = TEXT("moved");
+		return Entry;
+	}
+}
+
+FVibeUEAssetMoveEntry UAssetDiscoveryService::CheckMovedAsset(const FString& SourcePath, const FString& DestinationPath)
+{
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.check_moved_asset");
+	const FString Source = VibeUEMoveAssets::ToPackageName(SourcePath);
+	const FString Destination = VibeUEMoveAssets::ToPackageName(DestinationPath);
+	if (!FPackageName::IsValidLongPackageName(Source) || !FPackageName::IsValidLongPackageName(Destination))
+	{
+		FVibeUEAssetMoveEntry Entry;
+		Entry.Source = SourcePath;
+		Entry.Destination = DestinationPath;
+		Entry.Status = TEXT("refused");
+		Entry.Message = TEXT("SourcePath and DestinationPath must be long package names such as /Game/Folder/Asset.");
+		return Entry;
+	}
+	return VibeUEMoveAssets::Inspect(Source, Destination);
+}
+
+FVibeUEMoveAssetsResult UAssetDiscoveryService::MoveAssetsClean(const TArray<FString>& SourcePaths, const TArray<FString>& DestinationPaths)
+{
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.move_assets_clean");
+	FVibeUEMoveAssetsResult Result;
+
+	if (SourcePaths.Num() == 0 || SourcePaths.Num() != DestinationPaths.Num())
+	{
+		Result.ErrorCode = TEXT("INVALID_ARGUMENTS");
+		Result.ErrorMessage = FString::Printf(TEXT("SourcePaths (%d) and DestinationPaths (%d) must be non-empty and the same length."),
+			SourcePaths.Num(), DestinationPaths.Num());
+		return Result;
+	}
+	if (GEditor && GEditor->IsTransactionActive())
+	{
+		Result.ErrorCode = TEXT("TRANSACTION_OPEN");
+		Result.ErrorMessage = TEXT("Refusing to move assets while an editor transaction is open (a ScopedEditorTransaction block, or an ")
+			TEXT("execute_python script with no top-level await): the rename can delete packages and reset the undo buffer. Leave the ")
+			TEXT("transaction (start the script with `await asyncio.sleep(0)`), then retry.");
+		return Result;
+	}
+
+	IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+	if (Registry.IsLoadingAssets())
+	{
+		Registry.WaitForCompletion();
+	}
+
+	// 1. Validate every pair before anything moves.
+	TArray<FAssetRenameData> RenameData;
+	TSet<FString> Destinations;
+	bool bAnyRefused = false;
+	for (int32 Index = 0; Index < SourcePaths.Num(); ++Index)
+	{
+		FVibeUEAssetMoveEntry& Entry = Result.Entries.AddDefaulted_GetRef();
+		const FString Source = VibeUEMoveAssets::ToPackageName(SourcePaths[Index]);
+		FString Destination = DestinationPaths[Index].TrimStartAndEnd();
+		if (Destination.EndsWith(TEXT("/")))
+		{
+			Destination = Destination.LeftChop(1) / FPackageName::GetShortName(Source);
+		}
+		Destination = VibeUEMoveAssets::ToPackageName(Destination);
+		Entry.Source = Source;
+		Entry.Destination = Destination;
+
+		FString Refusal;
+		UObject* Asset = nullptr;
+		if (!FPackageName::IsValidLongPackageName(Source) || !FPackageName::IsValidLongPackageName(Destination))
+		{
+			Refusal = TEXT("source and destination must be long package names such as /Game/Folder/Asset");
+		}
+		else if (Source.Equals(Destination, ESearchCase::IgnoreCase))
+		{
+			Refusal = TEXT("source and destination are the same package (case-only renames are not supported here)");
+		}
+		else if (Destinations.Contains(Destination))
+		{
+			Refusal = TEXT("another pair moves to the same destination");
+		}
+		else if (FindPackage(nullptr, *Destination) || FPackageName::DoesPackageExist(Destination)
+			|| VibeUEMoveAssets::RegistryClassesAt(Registry, Destination).Num() > 0)
+		{
+			Refusal = TEXT("the destination already exists (on disk, in the registry or in memory)");
+		}
+		else
+		{
+			const TArray<FString> Classes = VibeUEMoveAssets::RegistryClassesAt(Registry, Source);
+			if (Classes.Contains(TEXT("ObjectRedirector")))
+			{
+				Refusal = TEXT("the source is an ObjectRedirector: fix it up instead of moving it");
+			}
+			else
+			{
+				Asset = VibeUE::LoadAssetAnyState(Source);
+				if (!Asset || Cast<UObjectRedirector>(Asset))
+				{
+					Refusal = TEXT("no asset at the source");
+				}
+			}
+		}
+		Destinations.Add(Destination);
+
+		if (!Refusal.IsEmpty())
+		{
+			Entry.Status = TEXT("refused");
+			Entry.Message = Refusal;
+			bAnyRefused = true;
+			continue;
+		}
+		RenameData.Emplace(Asset, FPackageName::GetLongPackagePath(Destination), FPackageName::GetShortName(Destination));
+	}
+	if (bAnyRefused)
+	{
+		for (FVibeUEAssetMoveEntry& Entry : Result.Entries)
+		{
+			if (Entry.Status.IsEmpty())
+			{
+				Entry.Status = TEXT("not_attempted");
+			}
+		}
+		Result.ErrorCode = TEXT("REFUSED");
+		Result.ErrorMessage = TEXT("Nothing was moved: at least one pair was refused (see each entry's Message).");
+		return Result;
+	}
+
+	// 2. One rename call, no prompts.
+	{
+		TGuardValue<bool> Unattended(GIsRunningUnattendedScript, true);
+		FAssetToolsModule& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools");
+		Result.bEngineRenameReturned = AssetTools.Get().RenameAssets(RenameData);
+	}
+
+	// 3. Fix up the redirectors the rename left at the old paths (maps it did not load, unsaveable referencers).
+	TArray<UObjectRedirector*> Redirectors;
+	for (const FVibeUEAssetMoveEntry& Entry : Result.Entries)
+	{
+		TArray<UObjectRedirector*> Found;
+		TArray<UObject*> Ignored;
+		VibeUEMoveAssets::LiveObjectsIn(Entry.Source, Found, Ignored);
+		if (Found.Num() == 0 && VibeUEMoveAssets::RegistryClassesAt(Registry, Entry.Source).Contains(TEXT("ObjectRedirector")))
+		{
+			const FString ObjectPath = Entry.Source + TEXT(".") + FPackageName::GetShortName(Entry.Source);
+			if (UObjectRedirector* Loaded = Cast<UObjectRedirector>(StaticLoadObject(UObjectRedirector::StaticClass(), nullptr, *ObjectPath, nullptr, LOAD_NoRedirects)))
+			{
+				Found.Add(Loaded);
+			}
+		}
+		Redirectors.Append(Found);
+	}
+	FString FixupNote;
+	if (Redirectors.Num() > 0)
+	{
+		FAssetToolsModule& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools");
+		const TOptional<TArray<UObjectRedirector*>> NotFixed = AssetTools.Get().FixupReferencersForScript(Redirectors, /*bDeleteRedirectors=*/true);
+		if (NotFixed.IsSet())
+		{
+			Result.RedirectorsFixedUp = Redirectors.Num() - NotFixed.GetValue().Num();
+		}
+		else
+		{
+			FixupNote = TEXT(" The redirector fix-up could not run.");
+		}
+	}
+
+	// 4. Read every pair back.
+	TArray<FString> Problems;
+	for (FVibeUEAssetMoveEntry& Entry : Result.Entries)
+	{
+		Entry = VibeUEMoveAssets::Inspect(Entry.Source, Entry.Destination);
+		if (Entry.Status == TEXT("redirector_left"))
+		{
+			++Result.RedirectorsLeft;
+		}
+		else if (Entry.Status == TEXT("twin_left"))
+		{
+			++Result.TwinsLeft;
+		}
+		if (Entry.Status != TEXT("moved"))
+		{
+			Problems.Add(FString::Printf(TEXT("%s: %s"), *Entry.Source, *Entry.Status));
+		}
+	}
+	Result.ResidentMaps = UPythonTools::GetResidentMaps();
+	Result.bSuccess = Problems.Num() == 0;
+	if (!Result.bSuccess || !FixupNote.IsEmpty())
+	{
+		Result.ErrorMessage = FString::Join(Problems, TEXT("; ")) + FixupNote;
+	}
+	UE_LOG(LogTemp, Log, TEXT("UAssetDiscoveryService::MoveAssetsClean: %d pair(s), engine returned %s, %d redirector(s) fixed up, %d left, %d twin(s) left%s"),
+		Result.Entries.Num(), Result.bEngineRenameReturned ? TEXT("true") : TEXT("false"), Result.RedirectorsFixedUp,
+		Result.RedirectorsLeft, Result.TwinsLeft, *FixupNote);
 	return Result;
 }
