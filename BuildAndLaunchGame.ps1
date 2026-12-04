@@ -668,12 +668,17 @@ function Test-OwnEditor($Process, $CommandLine = $null) {
     if ($AllUnrealProcesses) { return $true }
     $cmd = if ($null -ne $CommandLine) { $CommandLine } else { Get-ProcessCommandLine $Process.Id }
     if (-not $cmd) { return $false }
-    return $cmd.IndexOf($projectPath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-           $cmd.IndexOf($projectPath.Replace('\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0
+    $owner = Get-CommandLineProject $cmd
+    return $owner -and [string]::Equals($owner, $projectPath, [StringComparison]::OrdinalIgnoreCase)
+}
+function Get-LauncherArguments([string]$CommandLine) {
+    [regex]::Matches($CommandLine, '(?:"[^"]*"?|[^\s"])+') | Select-Object -Skip 1 | ForEach-Object { $_.Value.Replace('"', '') }
 }
 function Get-CommandLineProject([string]$CommandLine) {
-    $m = [regex]::Match([string]$CommandLine, '([A-Za-z]:[\\/][^"]*?\.uproject)', 'IgnoreCase')
-    if ($m.Success) { return $m.Groups[1].Value.Replace('/', '\') }
+    foreach ($argument in (Get-LauncherArguments $CommandLine)) {
+        $candidate = $argument -replace '^-project=', ''
+        if ($candidate -match '^(?:[a-z]:[\\/]|\\\\).+\.uproject$') { return $candidate.Replace('/', '\') }
+    }
     return $null
 }
 # A commandlet, decided per argument the way the engine does (LaunchEngineLoop: a switch starting with -run=, or a
@@ -681,8 +686,7 @@ function Get-CommandLineProject([string]$CommandLine) {
 # on whitespace outside double quotes, quotes removed, so -run= inside another argument (-ExecCmds="a -run=b") is not
 # a commandlet and -run="Name" is. The first argument (the executable) is skipped.
 function Get-CommandletRun([string]$CommandLine) {
-    $tokens = @([regex]::Matches([string]$CommandLine, '(?:"[^"]*"?|[^\s"])+') | ForEach-Object { $_.Value.Replace('"', '') })
-    foreach ($t in @($tokens | Select-Object -Skip 1)) {
+    foreach ($t in (Get-LauncherArguments $CommandLine)) {
         if ($t -match '^-run=\S') { return $t }
         if ($t -notmatch '^-' -and $t -match '\S+Commandlet$') { return $t }
     }

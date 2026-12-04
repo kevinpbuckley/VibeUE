@@ -197,6 +197,14 @@ try {
     Check "other project's commandlet: exit 0" 0 $code
     Check "other project's commandlet: not waited for" 0 (Count "t10" 'Waiting for .*commandlet')
 
+
+    # A backup whose file name starts with our entire project path belongs to another project.
+    $cl = Start-FakeCommandlet "$proj\FakeProj.uproject.backup.uproject" 16
+    Start-Sleep -Seconds 1
+    $code = Wait-Invocation (Start-Invocation "prefix" "-NoLaunch -CommandletTimeoutSec 1" 0)
+    Stop-FakeCommandlet $cl
+    Check "similar project path: exit 0" 0 $code
+    Check "similar project path: no wait" 0 (Count "prefix" 'Waiting for .*commandlet')
     # 11. "-run=" inside another argument ("-ExecCmds=echo -run=Cook") is not a commandlet: the process is an editor
     #     (here one that cannot be asked over MCP and has no window, so it is refused with exit 5, not waited for)
     $ed = Start-FakeEditor "ping -n 30 127.0.0.1 >nul & rem `"$proj\FakeProj.uproject`" `"-ExecCmds=echo -run=Cook`"" $false
