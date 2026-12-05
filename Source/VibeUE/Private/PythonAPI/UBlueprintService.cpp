@@ -1886,7 +1886,7 @@ bool UBlueprintService::AddComponent(
 	
 	// Mark blueprint as modified and recompile so the Blueprint Editor viewport refreshes immediately.
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("AddComponent: Added '%s' of type '%s' to %s"), *ComponentName, *ComponentType, *BlueprintPath);
 	return true;
@@ -2157,7 +2157,7 @@ bool UBlueprintService::SetComponentProperty(
 
 	// Mark blueprint as structurally modified (covers mesh/component visual changes) and recompile.
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("SetComponentProperty: Set '%s.%s' = '%s'"), *ComponentName, *PropertyName, *PropertyValue);
 	return true;
@@ -3374,6 +3374,19 @@ bool UBlueprintService::CreateMacroGraph(const FString& BlueprintPath, const FSt
 	return true;
 }
 
+// Mirrors the editor's FBaseBlueprintGraphActionDetails::OnParamsChanged: rebuild the edited entry/result node from its
+// signature, then let the schema reconstruct every call site of the function (FParamsChangedHelper). Without this,
+// existing call nodes keep the old pin list until they are refreshed by hand ("Could not find a pin" on connect).
+static void ApplyFunctionSignatureChange(UK2Node_EditablePinBase* Node)
+{
+	const bool bCurDisableOrphanSaving = Node->bDisableOrphanPinSaving;
+	Node->bDisableOrphanPinSaving = true;
+	Node->ReconstructNode();
+	Node->bDisableOrphanPinSaving = bCurDisableOrphanSaving;
+
+	GetDefault<UEdGraphSchema_K2>()->HandleParameterDefaultValueChanged(Node);
+}
+
 bool UBlueprintService::AddFunctionParameter(
 	const FString& BlueprintPath,
 	const FString& FunctionName,
@@ -3426,10 +3439,11 @@ bool UBlueprintService::AddFunctionParameter(
 		PinType.bIsReference = true;
 	}
 
-	// Find the appropriate node (entry for inputs, result for outputs)
+	// Edited nodes: the entry node for inputs; for outputs every result node, since each return node carries its own copy
+	// of the signature (the editor's OnAddNewOutputClicked adds the pin to all of them).
+	TArray<UK2Node_EditablePinBase*> TargetNodes;
 	if (bIsOutput)
 	{
-		// Add to function result node
 		TArray<UK2Node_FunctionResult*> ResultNodes;
 		FunctionGraph->GetNodesOfClass(ResultNodes);
 
@@ -3443,26 +3457,54 @@ bool UBlueprintService::AddFunctionParameter(
 			ResultNodes.Add(ResultNode);
 		}
 
-		if (ResultNodes.Num() > 0 && ResultNodes[0])
+		for (UK2Node_FunctionResult* ResultNode : ResultNodes)
 		{
-			ResultNodes[0]->CreateUserDefinedPin(FName(*ParameterName), PinType, EGPD_Input);
+			if (ResultNode)
+			{
+				TargetNodes.Add(ResultNode);
+			}
 		}
 	}
 	else
 	{
-		// Add to function entry node
 		TArray<UK2Node_FunctionEntry*> EntryNodes;
 		FunctionGraph->GetNodesOfClass(EntryNodes);
 
 		if (EntryNodes.Num() > 0 && EntryNodes[0])
 		{
-			EntryNodes[0]->CreateUserDefinedPin(FName(*ParameterName), PinType, EGPD_Output);
+			TargetNodes.Add(EntryNodes[0]);
 		}
 		else
 		{
 			UE_LOG(LogTemp, Error, TEXT("AddFunctionParameter: No entry node found in function '%s'"), *FunctionName);
 			return false;
 		}
+	}
+
+	// One name for all result nodes, or their signatures would diverge when the requested name is taken.
+	const FName PinName = TargetNodes.Num() > 0 ? TargetNodes[0]->CreateUniquePinName(FName(*ParameterName)) : FName(*ParameterName);
+	for (UK2Node_EditablePinBase* Node : TargetNodes)
+	{
+		Node->Modify();
+		if (!Node->CreateUserDefinedPin(PinName, PinType, bIsOutput ? EGPD_Input : EGPD_Output, false))
+		{
+			UE_LOG(LogTemp, Error, TEXT("AddFunctionParameter: Could not create pin '%s' in function '%s'"), *PinName.ToString(), *FunctionName);
+			return false;
+		}
+
+		if (!DefaultValue.IsEmpty())
+		{
+			for (const TSharedPtr<FUserPinInfo>& PinInfo : Node->UserDefinedPins)
+			{
+				if (PinInfo.IsValid() && PinInfo->PinName == PinName)
+				{
+					Node->ModifyUserDefinedPinDefaultValue(PinInfo, DefaultValue);
+					break;
+				}
+			}
+		}
+
+		ApplyFunctionSignatureChange(Node);
 	}
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
@@ -3784,6 +3826,7 @@ bool UBlueprintService::RemoveFunctionParameter(
 					Pin->BreakAllPinLinks();
 				}
 				Node->RemoveUserDefinedPinByName(PinName);
+				ApplyFunctionSignatureChange(Node);
 				return true;
 			}
 		}
@@ -3823,7 +3866,7 @@ bool UBlueprintService::RemoveFunctionParameter(
 	}
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("RemoveFunctionParameter: Removed parameter '%s' from function '%s'"), *ParameterName, *FunctionName);
 	return true;
@@ -3897,7 +3940,7 @@ bool UBlueprintService::RemoveFunctionLocalVariable(
 	// Remove any variable nodes referencing this local
 	FBlueprintEditorUtils::RemoveVariableNodes(Blueprint, VarFName, true, FunctionGraph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("RemoveFunctionLocalVariable: Removed local variable '%s' from function '%s'"), *VariableName, *FunctionName);
 	return true;
@@ -4001,7 +4044,7 @@ bool UBlueprintService::UpdateFunctionLocalVariable(
 	if (bModified)
 	{
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-		FKismetEditorUtilities::CompileBlueprint(Blueprint);
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 		UE_LOG(LogTemp, Log, TEXT("UpdateFunctionLocalVariable: Updated local variable '%s' in function '%s'"), *VariableName, *FunctionName);
 	}
 
@@ -8014,7 +8057,7 @@ bool UBlueprintService::RefreshNode(
 	// Compile if requested
 	if (bCompile)
 	{
-		FKismetEditorUtilities::CompileBlueprint(Blueprint);
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 	}
 
 	UE_LOG(LogTemp, Log, TEXT("RefreshNode: Refreshed node '%s' in graph '%s'"), *NodeId, *GraphName);
@@ -9802,7 +9845,7 @@ bool UBlueprintService::SetCollisionSettings(
 	FPropertyChangedEvent PropertyChangedEvent(nullptr, EPropertyChangeType::ValueSet);
 	PrimComp->PostEditChangeProperty(PropertyChangedEvent);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("SetCollisionSettings: Updated collision on '%s' in %s"), *ComponentName, *BlueprintPath);
 	return true;
@@ -11264,7 +11307,7 @@ FBuildGraphResult UBlueprintService::BuildGraph(
 		FCompilerResultsLog CompileResults;
 		CompileResults.bSilentMode = false;
 		CompileResults.bLogInfoOnly = false;
-		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &CompileResults);
+		FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave, &CompileResults);
 
 		OutResult.bCompiled = true;
 		OutResult.CompileErrors = CompileResults.NumErrors;
@@ -11308,7 +11351,7 @@ FBlueprintCompileResult UBlueprintService::CompileBlueprint(const FString& Bluep
 	FCompilerResultsLog CompileResults;
 	CompileResults.bSilentMode = false;
 	CompileResults.bLogInfoOnly = false;
-	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::None, &CompileResults);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave, &CompileResults);
 
 	Result.NumErrors = CompileResults.NumErrors;
 	Result.NumWarnings = CompileResults.NumWarnings;
@@ -12606,7 +12649,7 @@ bool UBlueprintService::AddInterface(
 	FBlueprintEditorUtils::ImplementNewInterface(Blueprint, InterfaceAssetPath);
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("AddInterface: Added interface '%s' to '%s'"),
 		*InterfaceClass->GetName(), *Blueprint->GetName());
@@ -12665,7 +12708,7 @@ bool UBlueprintService::RemoveInterface(
 	FBlueprintEditorUtils::RemoveInterface(Blueprint, InterfaceAssetPath);
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
-	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 
 	UE_LOG(LogTemp, Log, TEXT("RemoveInterface: Removed interface '%s' from '%s'"),
 		*InterfaceClass->GetName(), *Blueprint->GetName());

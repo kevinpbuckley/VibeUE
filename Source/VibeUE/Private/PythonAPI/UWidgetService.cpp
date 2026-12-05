@@ -590,7 +590,7 @@ namespace
 
 		if (!WidgetBP->GeneratedClass || WidgetBP->Status == BS_Dirty)
 		{
-			FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+			FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 		}
 
 		if (!WidgetBP->GeneratedClass || !WidgetBP->GeneratedClass->IsChildOf(UUserWidget::StaticClass()))
@@ -1384,7 +1384,7 @@ TSubclassOf<UWidget> UWidgetService::FindWidgetClass(const FString& TypeName, co
 				if (!WBP->GeneratedClass || WBP->Status == BS_Dirty)
 				{
 					UE_LOG(LogTemp, Log, TEXT("UWidgetService: Compiling WBP '%s' before resolving class"), *TypeName);
-					FKismetEditorUtilities::CompileBlueprint(WBP);
+					FKismetEditorUtilities::CompileBlueprint(WBP, EBlueprintCompileOptions::SkipSave);
 				}
 
 				if (WBP->GeneratedClass && WBP->GeneratedClass->IsChildOf(UWidget::StaticClass()))
@@ -1788,7 +1788,7 @@ FWidgetAddComponentResult UWidgetService::AddComponent(
 		// any deferred operations (like auto-save) try to process it,
 		// which would otherwise crash in Slate prepass with stack overflow.
 		UE_LOG(LogTemp, Log, TEXT("UWidgetService: Compiling parent WBP after adding UserWidget child '%s'"), *ComponentName);
-		FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+		FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	}
 	else
 	{
@@ -2933,7 +2933,7 @@ bool UWidgetService::CreateAnimation(
 
 	WidgetBP->Animations.Add(NewAnimation);
 	MarkWidgetBlueprintModified(WidgetBP, true);
-	FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+	FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	return true;
 }
 
@@ -2957,7 +2957,7 @@ bool UWidgetService::RemoveAnimation(
 	WidgetBP->Animations.Remove(Animation);
 	Animation->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors);
 	MarkWidgetBlueprintModified(WidgetBP, true);
-	FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+	FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	return true;
 }
 
@@ -3048,7 +3048,7 @@ bool UWidgetService::AddAnimationTrack(
 	}
 
 	MarkWidgetBlueprintModified(WidgetBP, true);
-	FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+	FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	return true;
 }
 
@@ -3166,7 +3166,7 @@ bool UWidgetService::AddKeyframe(
 	}
 
 	MarkWidgetBlueprintModified(WidgetBP, true);
-	FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+	FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	return true;
 }
 
@@ -3323,7 +3323,7 @@ FPIEWidgetHandle UWidgetService::SpawnWidgetInPIE(
 
 	if (!WidgetBP->GeneratedClass || WidgetBP->Status == BS_Dirty)
 	{
-		FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+		FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	}
 
 	if (!WidgetBP->GeneratedClass || !WidgetBP->GeneratedClass->IsChildOf(UUserWidget::StaticClass()))
@@ -3557,7 +3557,7 @@ bool UWidgetService::BindEvent(
 			Widget->bIsVariable = true;
 		}
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
-		FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+		FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 		VariableProperty = FindWidgetVarProp();
 	}
 	if (!VariableProperty)
@@ -3621,7 +3621,7 @@ bool UWidgetService::BindEvent(
 
 	// 6. Persist and verify.
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
-	FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+	FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 
 	const bool bBound = FKismetEditorUtilities::FindBoundEventForComponent(WidgetBP, EventFName, VariableProperty->GetFName()) != nullptr;
 	UE_LOG(LogTemp, Log, TEXT("UWidgetService::BindEvent: %s — Widget: %s, Event: %s -> Function: %s"),
@@ -5313,7 +5313,7 @@ FWidgetBuildLayoutResult UWidgetService::BuildLayout(
 	{
 		// Same reason as AddComponent: get the parent WBP into a valid compiled state before any
 		// deferred work (auto-save, Slate prepass) touches the new user-widget children.
-		FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+		FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	}
 	else
 	{
