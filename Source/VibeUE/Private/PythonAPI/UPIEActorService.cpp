@@ -268,7 +268,7 @@ namespace
 			{
 				if (!Blueprint->GeneratedClass || Blueprint->Status == BS_Dirty)
 				{
-					FKismetEditorUtilities::CompileBlueprint(Blueprint);
+					FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave);
 				}
 				// Re-read after compile — never cache the pre-compile pointer.
 				Candidate = Blueprint->GeneratedClass;
