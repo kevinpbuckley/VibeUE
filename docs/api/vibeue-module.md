@@ -1523,6 +1523,14 @@ writes <folder>/<name>_<mode>.png at the same size and camera (mode names as Sce
 ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
 "SceneDepth", ...). Returns the paths in that order.
 
+Every path is worked out before the first shot, and two captures that would share a file raise
+ValueError naming both and the path, with nothing captured: a pose named like another pose's buffer
+file ("ridge_BaseColor" beside "ridge" with buffers=("BaseColor",)), a buffer mode given twice, or
+names that become one file name ("a b" and "a_b"). File names are compared without regard to case on
+every platform, Linux included, so "Ridge" and "ridge" conflict everywhere and a set of names that
+works on one machine works on all. `buffers` is read once (a generator is fine) and every pose gets
+every mode; a bare string is refused (write buffers=("BaseColor",)).
+
 hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
 never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
 capture_game() for a shot with the UI). screen_percentage (default 100) is set for the run so the
