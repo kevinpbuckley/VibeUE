@@ -256,6 +256,12 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   `(name, pose)` pairs); a pose is `(location, yaw, pitch)`, `(location, yaw, pitch, fov)` or a dict
   with `location` / `yaw` / `pitch` / `roll` / `fov`. Per pose: the camera moves there, the game runs
   `settle` seconds (streaming, exposure and temporal history catch up), then the shot.
+- **No two captures may share a file.** Every path is worked out before the first shot; a clash raises
+  `ValueError` naming both captures and the path, with nothing captured. It catches a pose named like
+  another pose's buffer file (`ridge_BaseColor` beside `ridge` with `buffers=("BaseColor",)`), a buffer
+  mode given twice, and names that become one file name (`a b` / `a_b`). Names are compared **without
+  regard to case on every platform**, so `Ridge` and `ridge` conflict on Linux too. `buffers` must be a
+  list or tuple of mode names (a generator is read once and serves every pose); a bare string is refused.
 - **How the fixed size works.** `CaptureGameViewport` only scales the viewport down. The engine's
   `HighResShot WxH` draws the game viewport into a separate viewport of exactly that size, after
   `r.HighResScreenshotDelay` run-up frames: a 1280x688 PIE viewport (what a 1280x720 floating window

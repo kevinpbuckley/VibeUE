@@ -3400,6 +3400,41 @@ async def _buffer_capture(world, parsed, mode, path, width, height):
     return _png_size(path)
 
 
+def _pose_capture_plan(names, buffers, folder) -> list:
+    """Every file capture_poses will write, in capture order: [(shot_path, [(mode, buffer_path), ...]), ...],
+    one entry per pose name. Touches nothing on disk.
+
+    Raises ValueError naming both captures and the shared path when two of them would be written to the same
+    file: two pose names with one file name ("a b" and "a_b"), a pose named like another pose's buffer file
+    ("ridge_BaseColor" beside "ridge" with buffers=("BaseColor",)), a buffer mode given twice, or names that
+    differ only by case. Case is ignored on every platform, so a set of names that works on one works on all.
+    """
+    folder = os.path.abspath(folder)
+    plan, taken = [], {}
+
+    def claim(path, what):
+        key = os.path.normpath(path).casefold()
+        other = taken.get(key)
+        if other is not None:
+            raise ValueError(
+                "capture_poses: {} and {} would both be written to {} (file names are compared without regard "
+                "to case, on every platform), so one image would replace the other. Rename a pose or drop the "
+                "repeated buffer mode; nothing was captured.".format(other, what, path))
+        taken[key] = what
+
+    for name in names:
+        stem = _safe_file_stem(name)
+        shot = os.path.join(folder, stem + ".png")
+        claim(shot, "the shot of pose {!r}".format(name))
+        extra = []
+        for mode in buffers:
+            path = os.path.join(folder, "{}_{}.png".format(stem, _safe_file_stem(mode)))
+            claim(path, "buffer {!r} of pose {!r}".format(mode, name))
+            extra.append((mode, path))
+        plan.append((shot, extra))
+    return plan
+
+
 async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = True,
                         settle: float = 2.0, buffers=(), *, screen_percentage: Optional[float] = 100.0,
                         run_up_frames: Optional[int] = 8, world=None) -> list:
@@ -3420,6 +3455,14 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
     ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
     "SceneDepth", ...). Returns the paths in that order.
+
+    Every path is worked out before the first shot, and two captures that would share a file raise
+    ValueError naming both and the path, with nothing captured: a pose named like another pose's buffer
+    file ("ridge_BaseColor" beside "ridge" with buffers=("BaseColor",)), a buffer mode given twice, or
+    names that become one file name ("a b" and "a_b"). File names are compared without regard to case on
+    every platform, Linux included, so "Ridge" and "ridge" conflict everywhere and a set of names that
+    works on one machine works on all. `buffers` is read once (a generator is fine) and every pose gets
+    every mode; a bare string is refused (write buffers=("BaseColor",)).
 
     hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
     never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
@@ -3443,9 +3486,11 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     parsed_all = [(str(n), _parse_pose(n, p)) for n, p in items]     # validate before touching anything
     if not parsed_all:
         raise ValueError("capture_poses: no poses given")
-    stems = [_safe_file_stem(n) for n, _ in parsed_all]
-    if len(set(stems)) != len(stems):
-        raise ValueError("capture_poses: pose names must give distinct file names: {}".format(stems))
+    if isinstance(buffers, (str, bytes)):
+        raise ValueError("capture_poses: buffers must be a list of mode names, e.g. buffers=({!r},), got the "
+                         "string {!r}".format(buffers, buffers))
+    buffers = tuple(str(mode) for mode in (buffers or ()))     # read once: a generator serves every pose
+    plan = _pose_capture_plan([n for n, _ in parsed_all], buffers, folder)   # refuses shared files up front
     if world is None:
         world = game_world()
     if world is None or not _pie_running():
@@ -3465,18 +3510,16 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
             cvars.set("r.ScreenPercentage", float(screen_percentage))
         if run_up_frames is not None:
             cvars.set("r.HighResScreenshotDelay", int(run_up_frames), read=_cvar_int)
-        for (name, pose), stem in zip(items, stems):
+        for (name, pose), (shot, extra) in zip(items, plan):
             parsed = camera.set_pose(name, pose)
             await asyncio.sleep(max(0.0, float(settle)))
-            shot = os.path.join(folder, stem + ".png")
             got = await _highres_shot(world, shot, width, height)
             if got != (width, height):
                 raise PoseCaptureError("vibeue: {} is {}x{}, expected {}x{}".format(
                     shot, got[0], got[1], width, height))
             paths.append(shot)
-            for mode in buffers:
-                buffer_path = os.path.join(folder, "{}_{}.png".format(stem, _safe_file_stem(mode)))
-                await _buffer_capture(world, parsed, str(mode), buffer_path, width, height)
+            for mode, buffer_path in extra:
+                await _buffer_capture(world, parsed, mode, buffer_path, width, height)
                 paths.append(buffer_path)
         return paths
     finally:
