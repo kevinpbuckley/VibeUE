@@ -188,7 +188,7 @@ FString UWorkflowService::RunBulkMaintenance(const FString& PlanJson, bool bAppl
 						bAttemptedMutation = true;
 						if (!Description.IsEmpty()) { FBlueprintEditorUtils::SetBlueprintVariableMetaData(Blueprint, *Variable, nullptr, TEXT("tooltip"), Description); }
 						if (!Category.IsEmpty()) { FBlueprintEditorUtils::SetBlueprintVariableCategory(Blueprint, *Variable, nullptr, FText::FromString(Category), true); }
-						FKismetEditorUtilities::CompileBlueprint(Blueprint); bOk = Blueprint->Status != BS_Error && UEditorAssetLibrary::SaveLoadedAsset(Blueprint, false);
+						FKismetEditorUtilities::CompileBlueprint(Blueprint, EBlueprintCompileOptions::SkipSave); bOk = Blueprint->Status != BS_Error && UEditorAssetLibrary::SaveLoadedAsset(Blueprint, false);
 						if (!bOk) { Error = TEXT("metadata changed but compile/save verification failed"); }
 					}
 				}
