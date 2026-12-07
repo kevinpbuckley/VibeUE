@@ -575,7 +575,7 @@ namespace
 
 		if (!WidgetBP->GeneratedClass || WidgetBP->Status == BS_Dirty)
 		{
-			FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+			FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 		}
 
 		if (!WidgetBP->GeneratedClass || !WidgetBP->GeneratedClass->IsChildOf(UUserWidget::StaticClass()))
@@ -1321,7 +1321,7 @@ FPIEWidgetHandle UWidgetService::SpawnWidgetInPIE(
 
 	if (!WidgetBP->GeneratedClass || WidgetBP->Status == BS_Dirty)
 	{
-		FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+		FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 	}
 
 	if (!WidgetBP->GeneratedClass || !WidgetBP->GeneratedClass->IsChildOf(UUserWidget::StaticClass()))
@@ -1424,7 +1424,7 @@ bool UWidgetService::BindEvent(
 			Widget->bIsVariable = true;
 		}
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
-		FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+		FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 		VariableProperty = FindWidgetVarProp();
 	}
 	if (!VariableProperty)
@@ -1488,7 +1488,7 @@ bool UWidgetService::BindEvent(
 
 	// 6. Persist and verify.
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(WidgetBP);
-	FKismetEditorUtilities::CompileBlueprint(WidgetBP);
+	FKismetEditorUtilities::CompileBlueprint(WidgetBP, EBlueprintCompileOptions::SkipSave);
 
 	const bool bBound = FKismetEditorUtilities::FindBoundEventForComponent(WidgetBP, EventFName, VariableProperty->GetFName()) != nullptr;
 	UE_LOG(LogTemp, Log, TEXT("UWidgetService::BindEvent: %s — Widget: %s, Event: %s -> Function: %s"),
