@@ -261,6 +261,44 @@ When `set_realtime(False)`, the viewport only repaints on interaction. All Viewp
 > the read-back to gate logic when in a split layout. (Other fields like view type / FOV / camera read back
 > correctly across layouts.)
 
+### 📸 Epic's `Capture` action: the PNG is not in the text
+
+The off-screen capture action is **`SceneCaptureToolset.SceneCaptureToolset.Capture`** (there is no
+`CaptureOffscreen` or `CaptureScene` action; `capture_scene` is the `ViewportService` Python method
+below). It takes an explicit world and camera and never touches a viewport:
+
+```json
+{"world": "/Game/Maps/L_Level.L_Level",
+ "camera": {"location": {"x": 1200, "y": -800, "z": 900},
+            "rotation": {"pitch": -20, "yaw": 45, "roll": 0},
+            "projectionMode": "Perspective", "fOV": 90},
+ "mode": "Lit",
+ "options": {"width": 1280, "height": 720, "screenPercentage": 1.0, "visualizationSubMode": ""}}
+```
+
+(`ListWorlds` gives the world paths, `ListModes` the mode names.)
+
+**Where the bytes arrive depends on how you call it:**
+
+- **Over MCP (`call_tool`)** the reply has two content blocks. The text block is
+  `{"returnValue": {"image": "urn:toolresult:Capture:...", "warnings": [...]}}` and the PNG is in a
+  separate **`image` content block** (`mimeType` `image/png`, base64 `data`). The `urn:toolresult:...`
+  string is a **reference to that block, not image data**: base64-decoding it writes a few dozen bytes
+  of garbage, not a PNG.
+- **From a shell**, let the client save the block:
+
+  ```bash
+  python Plugins/VibeUE/scripts/vibeue_client.py call --image-out C:/Proj/Saved/shot.png \
+      SceneCaptureToolset.SceneCaptureToolset.Capture '{"world": "...", "camera": {...}, "mode": "Lit", "options": {...}}'
+  ```
+
+  It checks the block is one complete PNG, writes it (the text is still printed), and exits 1 leaving
+  the file as it was when the tool failed or the reply has no image, several, or a broken one. Without
+  `--image-out` it prints the text and says on stderr that an image block came with it.
+- **In-process (`vibeue.exec_tool_await` inside `execute_python`)** there is no reference: the result's
+  `image` is `{"data": "<base64 PNG>", ...}`, which is what `vibeue.capture_poses(..., buffers=...)`
+  decodes for you.
+
 ### 📸 Capture that works while backgrounded
 
 Epic's viewport captures (`SceneCaptureToolset.CaptureEditorViewport`, called `CaptureViewport` in

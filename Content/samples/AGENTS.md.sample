@@ -17,6 +17,13 @@ never read or edit `.uasset` files from disk.
   error** (before a second guess), and **for cook, packaging and platform work**. It never touches the
   editor; the in-editor skills and tools do.
 
+## Geometry, physics and procedural placement
+
+Before wiring Blueprint or PCG nodes, state the measurable result, the input units and the coordinate
+space. Derive the relationship and work through one input with a known answer. For a difficult
+derivation, give Claude or Neon the same inputs, assumptions and target. Map the resulting operations
+to nodes and label any coefficients that depend on measurements in the current scene.
+
 ## The call contract
 
 **`call_tool`** (over MCP) takes the toolset's FULL name, the tool name and the tool's camelCase

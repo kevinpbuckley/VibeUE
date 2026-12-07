@@ -42,7 +42,7 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   Save-As duplicate), it unloads the leftover and opens the new map, or raises NewLevelIncomplete.
 - start_job() / job_status() / jobs() / cancel_job() / wait_job() / job_progress() — run a coroutine
   beyond the call that starts it, on the editor's asyncio loop, and read its progress, result or error
-  from any later call (or Saved/VibeUE/Jobs/<key>.json). wait_idle() / editor_busy() — await no slow
+  from any later call (or the job's JSON file under Saved/VibeUE/Jobs). wait_idle() / editor_busy() — await no slow
   task, no modal, no shader jobs and no asset compiling. (#700)
 - editor_state() / recent_transactions() / preserve_editor() — the first call of a session: world, PIE,
   dirty and resident maps, selection, viewport camera, throttling and the undo history split into the
@@ -85,6 +85,7 @@ import asyncio
 import base64
 import contextlib
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -915,7 +916,8 @@ def safe_new_level(level_path, *, template=None, partitioned=False, discard_temp
 # has returned, between calls and while no script runs (measured on UE 5.9: a task awaiting
 # asyncio.sleep and one awaiting call_tool both advanced between calls). A job's state lives in a registry
 # on the unreal module, so it survives importlib.reload(vibeue) and the fresh namespace of every call, and
-# in Saved/VibeUE/Jobs/<key>.json, which a later editor session (or a shell) can still read.
+# in one JSON file per key under Saved/VibeUE/Jobs (see _job_file), which a later editor session (or a
+# shell) can still read.
 #
 # A job shares the game thread with the editor: it runs only while it awaits. Give a long loop an
 # `await asyncio.sleep(0)` per step, or the editor (and every MCP call) waits for the step to finish.
@@ -981,9 +983,39 @@ def _jobs_dir() -> str:
     return os.path.normpath(os.path.join(saved, "VibeUE", "Jobs"))
 
 
+_JOB_FILE_PREFIX_MAX = 40       # the readable part of a job file's name; the digest carries the identity
+_JOB_FILE_DIGEST_HEX = 16
+
+
 def _job_file(key: str) -> str:
+    """A job's record: Saved/VibeUE/Jobs/<readable prefix>-<digest of the exact key>.json.
+
+    The prefix is the key with anything but letters, digits, "-", "_" and "." replaced by "_", cut to 40
+    characters, for a person listing the folder. The digest (16 hex digits of the key's SHA-256) makes the
+    name belong to this key alone: "bake pass" and "bake_pass", or "Bake" and "bake" on a file system that
+    ignores case, used to share one file, and each read the other's record after an editor restart. It also
+    keeps a long key within a file name's length and an empty one from being ".json".
+    """
+    digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:_JOB_FILE_DIGEST_HEX]
+    prefix = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in key)[:_JOB_FILE_PREFIX_MAX]
+    return os.path.join(_jobs_dir(), "{}-{}.json".format(prefix or "job", digest))
+
+
+def _legacy_job_file(key: str) -> str:
+    """Where a job's record was written before file names carried a digest: <sanitized key>.json. Read only,
+    and only believed when the record inside names this exact key (see job_status)."""
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in key)
     return os.path.join(_jobs_dir(), safe + ".json")
+
+
+def _read_job_record(path: str):
+    """The JSON object in a job file, or None when the file is missing, unreadable or not an object."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 class Job(object):
@@ -1137,9 +1169,11 @@ def start_job(work, key: Optional[str] = None, *, description: str = "", replace
         # ... any later call:
         vibeue.job_status("rebuild-materials")   # {"status": "running", "progress": 0.4, ...}
 
-    From a shell: `python scripts/vibeue_client.py job rebuild-materials`. job_status() also reads
-    Saved/VibeUE/Jobs/<key>.json, so a job's last state is readable after an editor restart (it then
-    reads "lost" if it was still running). The result is kept as a JSON-ready copy (objects as paths),
+    From a shell: `python scripts/vibeue_client.py job rebuild-materials`. The job's state is also written
+    to a JSON file of its own under Saved/VibeUE/Jobs, and job_status() reads it, so a job's last state is
+    readable after an editor restart (it then reads "lost" if it was still running). The returned dict's
+    "file" is that file's path: use it instead of building a name from the key, because the name ends in a
+    digest of the exact key (so "bake pass" and "bake_pass" never share a record). The result is kept as a JSON-ready copy (objects as paths),
     so a finished job never pins Unreal objects. Inside the work, job_progress() / current_job() reach
     the job without a parameter. A job runs only while it awaits: give long loops an
     `await asyncio.sleep(0)` per step. Never time.sleep in a job.
@@ -1204,18 +1238,33 @@ def job_status(key: str, log_lines: int = 10) -> dict:
     """The state of a start_job() job: {"key", "status", "progress", "message", "result", "error",
     "started", "finished", "elapsed_s", "log", "file"}.
 
-    A job this editor session does not know is read from Saved/VibeUE/Jobs/<key>.json; one that was still
-    "running" there reads "lost" (the editor restarted while it ran). Unknown everywhere: status "unknown".
+    A job this editor session does not know is read from its file under Saved/VibeUE/Jobs (the "file" that
+    start_job() and this dict name); one that was still "running" there reads "lost" (the editor restarted
+    while it ran). Unknown everywhere: status "unknown".
+
+    A record is returned only when it names exactly this key. A file written before job files carried a
+    digest (<key with other characters as "_">.json) is still read on that condition, so an older job stays
+    readable; when such a file holds a different key that shared its name ("bake_pass" for "bake pass"),
+    this key reads "unknown", not that job's result.
     """
-    job = _job_registry()["jobs"].get(str(key))
+    key = str(key)
+    job = _job_registry()["jobs"].get(key)
     if job is not None:
         return job.to_dict(log_lines=log_lines)
-    path = _job_file(str(key))
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return {"key": key, "status": "unknown", "error": "no job '{}' in this session and no {}".format(key, path)}
+    path = _job_file(key)
+    legacy = _legacy_job_file(key)
+    data, other = None, ""
+    for candidate in (path, legacy):
+        record = _read_job_record(candidate)
+        if record is None:
+            continue
+        if record.get("key") == key:
+            data = record
+            break
+        other += " ({} holds job {!r}, not this one)".format(candidate, record.get("key"))
+    if data is None:
+        return {"key": key, "status": "unknown",
+                "error": "no job '{}' in this session and no {}{}".format(key, path, other)}
     if data.get("status") == "running":
         data["status"] = "lost"
         data["error"] = ("this editor session has no such job running: the editor restarted (pid {} wrote the "
@@ -3400,6 +3449,41 @@ async def _buffer_capture(world, parsed, mode, path, width, height):
     return _png_size(path)
 
 
+def _pose_capture_plan(names, buffers, folder) -> list:
+    """Every file capture_poses will write, in capture order: [(shot_path, [(mode, buffer_path), ...]), ...],
+    one entry per pose name. Touches nothing on disk.
+
+    Raises ValueError naming both captures and the shared path when two of them would be written to the same
+    file: two pose names with one file name ("a b" and "a_b"), a pose named like another pose's buffer file
+    ("ridge_BaseColor" beside "ridge" with buffers=("BaseColor",)), a buffer mode given twice, or names that
+    differ only by case. Case is ignored on every platform, so a set of names that works on one works on all.
+    """
+    folder = os.path.abspath(folder)
+    plan, taken = [], {}
+
+    def claim(path, what):
+        key = os.path.normpath(path).casefold()
+        other = taken.get(key)
+        if other is not None:
+            raise ValueError(
+                "capture_poses: {} and {} would both be written to {} (file names are compared without regard "
+                "to case, on every platform), so one image would replace the other. Rename a pose or drop the "
+                "repeated buffer mode; nothing was captured.".format(other, what, path))
+        taken[key] = what
+
+    for name in names:
+        stem = _safe_file_stem(name)
+        shot = os.path.join(folder, stem + ".png")
+        claim(shot, "the shot of pose {!r}".format(name))
+        extra = []
+        for mode in buffers:
+            path = os.path.join(folder, "{}_{}.png".format(stem, _safe_file_stem(mode)))
+            claim(path, "buffer {!r} of pose {!r}".format(mode, name))
+            extra.append((mode, path))
+        plan.append((shot, extra))
+    return plan
+
+
 async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = True,
                         settle: float = 2.0, buffers=(), *, screen_percentage: Optional[float] = 100.0,
                         run_up_frames: Optional[int] = 8, world=None) -> list:
@@ -3420,6 +3504,14 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
     ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
     "SceneDepth", ...). Returns the paths in that order.
+
+    Every path is worked out before the first shot, and two captures that would share a file raise
+    ValueError naming both and the path, with nothing captured: a pose named like another pose's buffer
+    file ("ridge_BaseColor" beside "ridge" with buffers=("BaseColor",)), a buffer mode given twice, or
+    names that become one file name ("a b" and "a_b"). File names are compared without regard to case on
+    every platform, Linux included, so "Ridge" and "ridge" conflict everywhere and a set of names that
+    works on one machine works on all. `buffers` is read once (a generator is fine) and every pose gets
+    every mode; a bare string is refused (write buffers=("BaseColor",)).
 
     hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
     never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
@@ -3443,9 +3535,11 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     parsed_all = [(str(n), _parse_pose(n, p)) for n, p in items]     # validate before touching anything
     if not parsed_all:
         raise ValueError("capture_poses: no poses given")
-    stems = [_safe_file_stem(n) for n, _ in parsed_all]
-    if len(set(stems)) != len(stems):
-        raise ValueError("capture_poses: pose names must give distinct file names: {}".format(stems))
+    if isinstance(buffers, (str, bytes)):
+        raise ValueError("capture_poses: buffers must be a list of mode names, e.g. buffers=({!r},), got the "
+                         "string {!r}".format(buffers, buffers))
+    buffers = tuple(str(mode) for mode in (buffers or ()))     # read once: a generator serves every pose
+    plan = _pose_capture_plan([n for n, _ in parsed_all], buffers, folder)   # refuses shared files up front
     if world is None:
         world = game_world()
     if world is None or not _pie_running():
@@ -3465,18 +3559,16 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
             cvars.set("r.ScreenPercentage", float(screen_percentage))
         if run_up_frames is not None:
             cvars.set("r.HighResScreenshotDelay", int(run_up_frames), read=_cvar_int)
-        for (name, pose), stem in zip(items, stems):
+        for (name, pose), (shot, extra) in zip(items, plan):
             parsed = camera.set_pose(name, pose)
             await asyncio.sleep(max(0.0, float(settle)))
-            shot = os.path.join(folder, stem + ".png")
             got = await _highres_shot(world, shot, width, height)
             if got != (width, height):
                 raise PoseCaptureError("vibeue: {} is {}x{}, expected {}x{}".format(
                     shot, got[0], got[1], width, height))
             paths.append(shot)
-            for mode in buffers:
-                buffer_path = os.path.join(folder, "{}_{}.png".format(stem, _safe_file_stem(mode)))
-                await _buffer_capture(world, parsed, str(mode), buffer_path, width, height)
+            for mode, buffer_path in extra:
+                await _buffer_capture(world, parsed, mode, buffer_path, width, height)
                 paths.append(buffer_path)
         return paths
     finally:

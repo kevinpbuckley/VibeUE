@@ -18,9 +18,17 @@ the wrong case (corrected); `execute_python_code` with `code` (sent as `execute_
 <pattern>` (only the matches, one line each); `quit` on a clean editor (exit 0 once the pid has ended), on unsaved
 packages (exit 1, names them) and with the reply "Canceled" from an editor without vibeue.quit_editor (success); and
 an arrow in a result printed through a cp1252 stdout (exit 0, UTF-8 bytes; UnicodeEncodeError before).
+
+Image cases: a capture reply as UE 5.9 sends it over MCP, one text block whose `image` is a `urn:toolresult:...`
+reference plus one `image` content block with the PNG. Plain `call` prints the text unchanged and says on stderr that
+an image block came with it; `--json` prints both blocks; `call --image-out PATH` writes a file equal byte for byte to
+the PNG (with and without --json, creating the folder, replacing an older file). A destination seeded with known
+bytes keeps them, with exit 1 and a reason on stderr, after each of: no image block, two image blocks, invalid
+base64, a truncated PNG, a PNG with a bad CRC, a non-PNG mime type, and a tool error that carries an image.
 """
 
 import contextlib
+import base64
 import io
 import json
 import os
@@ -28,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +55,7 @@ class Script(object):
     """What the stand-in server answers to the n-th tools/call."""
 
     def __init__(self, answers, forget_session_once=False, hang=False, catalogue=None):
+        # Each answer is (kind, text) or (kind, text, [more content blocks, sent after the text block]).
         self.answers = list(answers)
         self.calls = 0
         self.initializes = 0
@@ -133,12 +143,13 @@ def make_handler(script):
                             "content": [{"type": "text", "text": text}], "isError": kind == "error"}})
                 script.calls += 1
                 answer = script.answers.pop(0) if script.answers else ("ok", '{"returnValue": "done"}')
-                kind, text = answer
+                kind, text = answer[0], answer[1]
                 if kind == "rpc-error":
                     return self._reply(400, {"jsonrpc": "2.0", "id": msg["id"], "error": {
                         "code": -32603, "message": "busy", "data": {"reason": text}}})
+                more = list(answer[2]) if len(answer) > 2 else []
                 return self._reply(200, {"jsonrpc": "2.0", "id": msg["id"], "result": {
-                    "content": [{"type": "text", "text": text}], "isError": kind == "error"}})
+                    "content": [{"type": "text", "text": text}] + more, "isError": kind == "error"}})
             if method == "tools/list":
                 return self._reply(200, {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [
                     {"name": "call_tool", "description": "Call a tool by name."},
@@ -249,6 +260,7 @@ def main():
     lenient_cases()
     quit_cases()
     utf8_case()
+    image_cases()
 
     vibeue_client.time.sleep = real_sleep
     failed = RESULTS.count(False)
@@ -359,6 +371,127 @@ def utf8_case():
                                "--port", str(port), "exec", "1"], env=env, capture_output=True, timeout=60)
     check("cp1252 stdout: exit code", 0, proc.returncode)
     check("cp1252 stdout: UTF-8 arrow", "\u2192 15\u00b0", proc.stdout.decode("utf-8", "replace").strip())
+
+
+def _png_chunk(kind, data):
+    return (len(data).to_bytes(4, "big") + kind + data
+            + (zlib.crc32(kind + data) & 0xFFFFFFFF).to_bytes(4, "big"))
+
+
+def _png_fixture():
+    """A complete 2x1 RGB PNG (red, blue), built here so the suite needs no binary file."""
+    header = (2).to_bytes(4, "big") + (1).to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    pixels = zlib.compress(b"\x00" + b"\xff\x00\x00" + b"\x00\x00\xff")
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", header) + _png_chunk(b"IDAT", pixels)
+            + _png_chunk(b"IEND", b""))
+
+
+CAPTURE = "SceneCaptureToolset.SceneCaptureToolset.Capture"
+CAPTURE_TEXT = json.dumps({"returnValue": {"image": "urn:toolresult:Capture:fixture:/returnValue/image",
+                                           "warnings": []}})
+
+
+def _image_block(data, mime="image/png"):
+    return {"type": "image", "mimeType": mime, "data": data}
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def image_cases():
+    png = _png_fixture()
+    good = _image_block(base64.b64encode(png).decode("ascii"))
+    reply = ("ok", CAPTURE_TEXT, [good])
+    folder = tempfile.mkdtemp(prefix="vibeue_client_image_")
+    shown = vibeue_client._unwrap_call_tool_text(CAPTURE_TEXT)
+
+    # 19. The reply shape itself: plain output is the text (the reference), and stderr says an image came with it.
+    script = Script([reply])
+    with server(script) as port:
+        code, out, err = run_client(["--port", str(port), "call", CAPTURE])
+    check("image, plain: exit code", 0, code)
+    check("image, plain: stdout is the unwrapped text, unchanged", shown, out.rstrip("\n"))
+    check("image, plain: stderr names --image-out", True, "--image-out" in err and "image content block" in err)
+
+    # 20. --json prints both blocks, bytes included, and needs no hint.
+    script = Script([reply])
+    with server(script) as port:
+        code, out, err = run_client(["--port", str(port), "--json", "call", CAPTURE])
+    raw = json.loads(out)
+    check("image, --json: exit code", 0, code)
+    check("image, --json: both content blocks", ["text", "image"], [c.get("type") for c in raw["content"]])
+    check("image, --json: the block decodes to the PNG", png, base64.b64decode(raw["content"][1]["data"]))
+    check("image, --json: no hint on stderr", "", err)
+
+    # 21. A reply without an image block prints no hint.
+    script = Script([("ok", '{"returnValue": "done"}')])
+    with server(script) as port:
+        code, out, err = run_client(["--port", str(port), "call", CAPTURE])
+    check("no image, plain: nothing on stderr", (0, "done", ""), (code, out.strip(), err))
+
+    # 22. --image-out writes the PNG byte for byte, creating the folder; stdout is what it is without the option.
+    target = os.path.join(folder, "new", "shot.png")
+    script = Script([reply])
+    with server(script) as port:
+        code, out, err = run_client(["--port", str(port), "call", "--image-out", target, CAPTURE])
+    check("--image-out: exit code", 0, code)
+    check("--image-out: file equals the PNG", png, _read_bytes(target))
+    check("--image-out: stdout unchanged", shown, out.rstrip("\n"))
+    check("--image-out: says what it wrote", True, "wrote" in err and "shot.png" in err)
+    check("--image-out: no temporary file left", ["shot.png"], os.listdir(os.path.dirname(target)))
+
+    # 23. After the positional arguments, with --json, over an older file: replaced, and stdout is the raw JSON.
+    with open(target, "wb") as handle:
+        handle.write(b"older capture")
+    script = Script([reply])
+    with server(script) as port:
+        code, out, err = run_client(["--port", str(port), "--json", "call", CAPTURE, "{}", "--image-out", target])
+    check("--image-out with --json: exit code", 0, code)
+    check("--image-out with --json: file replaced by the PNG", png, _read_bytes(target))
+    check("--image-out with --json: stdout is the raw result", ["text", "image"],
+          [c.get("type") for c in json.loads(out)["content"]])
+
+    # 24. Replies that must not be written: the seeded destination keeps its bytes, exit 1, a reason on stderr.
+    seeded = os.path.join(folder, "seeded.png")
+    seed = b"known bytes that must survive"
+    bad_crc = bytearray(png)
+    bad_crc[-13] ^= 0xFF                 # inside IDAT's CRC
+    refused = [
+        ("no image block", ("ok", CAPTURE_TEXT), "no image content block"),
+        ("two image blocks", ("ok", CAPTURE_TEXT, [good, good]), "2 image content blocks"),
+        ("invalid base64", ("ok", CAPTURE_TEXT, [_image_block("urn:toolresult:Capture:fixture")]), "base64"),
+        ("truncated PNG", ("ok", CAPTURE_TEXT, [_image_block(base64.b64encode(png[:-20]).decode("ascii"))]),
+         "not a complete PNG"),
+        ("PNG with a bad CRC", ("ok", CAPTURE_TEXT, [_image_block(base64.b64encode(bytes(bad_crc)).decode("ascii"))]),
+         "CRC"),
+        ("not a PNG", ("ok", CAPTURE_TEXT, [_image_block(base64.b64encode(b"GIF89a....").decode("ascii"))]),
+         "PNG signature"),
+        ("another mime type", ("ok", CAPTURE_TEXT, [_image_block(good["data"], "image/jpeg")]), "image/jpeg"),
+        ("tool error with an image", ("error", "Capture failed: no such world", [good]), "the tool failed"),
+    ]
+    for name, answer, reason in refused:
+        with open(seeded, "wb") as handle:
+            handle.write(seed)
+        script = Script([answer])
+        with server(script) as port:
+            code, out, err = run_client(["--port", str(port), "call", "--image-out", seeded, CAPTURE])
+        check("--image-out, {}: exit code".format(name), vibeue_client.EXIT_FAILED, code)
+        check("--image-out, {}: destination untouched".format(name), seed, _read_bytes(seeded))
+        check("--image-out, {}: stderr says why".format(name), True, reason in err)
+        check("--image-out, {}: the text is still printed".format(name), True, bool(out.strip()))
+    check("--image-out refusals: no temporary file left", ["new", "seeded.png"], sorted(os.listdir(folder)))
+
+    # 25. The missing-block message explains the reference when the text carries one, and not otherwise.
+    script = Script([("ok", '{"returnValue": "done"}')])
+    with server(script) as port:
+        code, out, err = run_client(["--port", str(port), "call", "--image-out", seeded, CAPTURE])
+    check("--image-out, plain result: exit code and no urn talk", (vibeue_client.EXIT_FAILED, False),
+          (code, "urn:toolresult" in err))
 
 
 if __name__ == "__main__":

@@ -124,7 +124,7 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   Save-As duplicate), it unloads the leftover and opens the new map, or raises NewLevelIncomplete.
 - start_job() / job_status() / jobs() / cancel_job() / wait_job() / job_progress() — run a coroutine
   beyond the call that starts it, on the editor's asyncio loop, and read its progress, result or error
-  from any later call (or Saved/VibeUE/Jobs/<key>.json). wait_idle() / editor_busy() — await no slow
+  from any later call (or the job's JSON file under Saved/VibeUE/Jobs). wait_idle() / editor_busy() — await no slow
   task, no modal, no shader jobs and no asset compiling. (#700)
 - editor_state() / recent_transactions() / preserve_editor() — the first call of a session: world, PIE,
   dirty and resident maps, selection, viewport camera, throttling and the undo history split into the
@@ -551,9 +551,11 @@ running, unless replace=True (the old one is cancelled first).
     # ... any later call:
     vibeue.job_status("rebuild-materials")   # {"status": "running", "progress": 0.4, ...}
 
-From a shell: `python scripts/vibeue_client.py job rebuild-materials`. job_status() also reads
-Saved/VibeUE/Jobs/<key>.json, so a job's last state is readable after an editor restart (it then
-reads "lost" if it was still running). The result is kept as a JSON-ready copy (objects as paths),
+From a shell: `python scripts/vibeue_client.py job rebuild-materials`. The job's state is also written
+to a JSON file of its own under Saved/VibeUE/Jobs, and job_status() reads it, so a job's last state is
+readable after an editor restart (it then reads "lost" if it was still running). The returned dict's
+"file" is that file's path: use it instead of building a name from the key, because the name ends in a
+digest of the exact key (so "bake pass" and "bake_pass" never share a record). The result is kept as a JSON-ready copy (objects as paths),
 so a finished job never pins Unreal objects. Inside the work, job_progress() / current_job() reach
 the job without a parameter. A job runs only while it awaits: give long loops an
 `await asyncio.sleep(0)` per step. Never time.sleep in a job.
@@ -589,8 +591,14 @@ def job_status(key: str, log_lines: int = 10) -> dict
 The state of a start_job() job: {"key", "status", "progress", "message", "result", "error",
 "started", "finished", "elapsed_s", "log", "file"}.
 
-A job this editor session does not know is read from Saved/VibeUE/Jobs/<key>.json; one that was still
-"running" there reads "lost" (the editor restarted while it ran). Unknown everywhere: status "unknown".
+A job this editor session does not know is read from its file under Saved/VibeUE/Jobs (the "file" that
+start_job() and this dict name); one that was still "running" there reads "lost" (the editor restarted
+while it ran). Unknown everywhere: status "unknown".
+
+A record is returned only when it names exactly this key. A file written before job files carried a
+digest (<key with other characters as "_">.json) is still read on that condition, so an older job stays
+readable; when such a file holds a different key that shared its name ("bake_pass" for "bake pass"),
+this key reads "unknown", not that job's result.
 ```
 
 ### jobs
@@ -1522,6 +1530,14 @@ a dummy viewport of that size) and, for each mode in `buffers`, Epic's SceneCapt
 writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
 ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
 "SceneDepth", ...). Returns the paths in that order.
+
+Every path is worked out before the first shot, and two captures that would share a file raise
+ValueError naming both and the path, with nothing captured: a pose named like another pose's buffer
+file ("ridge_BaseColor" beside "ridge" with buffers=("BaseColor",)), a buffer mode given twice, or
+names that become one file name ("a b" and "a_b"). File names are compared without regard to case on
+every platform, Linux included, so "Ridge" and "ridge" conflict everywhere and a set of names that
+works on one machine works on all. `buffers` is read once (a generator is fine) and every pose gets
+every mode; a bare string is refused (write buffers=("BaseColor",)).
 
 hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
 never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
