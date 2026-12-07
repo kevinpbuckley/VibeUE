@@ -273,6 +273,7 @@ connection, 5 no reply within `--timeout` (do not resend: check `job_status` or 
 python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"
 python Plugins/VibeUE/scripts/vibeue_client.py call PythonScriptingTools read_me      # short names resolved
 python Plugins/VibeUE/scripts/vibeue_client.py tools capture       # only the toolsets and tools named like it
+python Plugins/VibeUE/scripts/vibeue_client.py call --image-out shot.png SceneCaptureToolset.Capture '{...}'  # save the reply's PNG
 python Plugins/VibeUE/scripts/vibeue_client.py quit                # refused (exit 1) while packages are unsaved
 ```
 

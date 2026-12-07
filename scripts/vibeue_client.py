@@ -9,6 +9,7 @@ For sessions whose MCP tools never connected, for shell scripts, and for any cal
     python vibeue_client.py [options] exec "CODE"          run inline Python
     python vibeue_client.py [options] call TOOLSET TOOL ['{"json": "arguments"}']
     python vibeue_client.py [options] call TOOLSET.TOOL ['{"json": "arguments"}']
+    python vibeue_client.py [options] call --image-out PATH TOOLSET.TOOL [...]   also save the reply's PNG
     python vibeue_client.py [options] job KEY              vibeue.job_status(KEY) (a vibeue.start_job job)
     python vibeue_client.py [options] tools [PATTERN]      tools/list; with a pattern, only the toolsets and
                                                            tools whose names match, one line each
@@ -46,7 +47,14 @@ What it does that a bare HTTP call does not:
   waits up to --quit-wait seconds for the process to end. The "Canceled" reply an editor without that
   helper gives is the expected result of quitting and counts as success. Prints {"quit": true, ...};
 - output is written as UTF-8 whatever the console's code page (a cp1252 console used to raise
-  UnicodeEncodeError on an arrow in a result, which looked like a failed call).
+  UnicodeEncodeError on an arrow in a result, which looked like a failed call);
+- an image a tool returns (SceneCaptureToolset.Capture and the other capture actions) arrives over MCP as
+  its own `image` content block; the text only carries a reference to it (`"image": "urn:toolresult:..."`),
+  which is not the picture and does not decode to one. `call --image-out PATH` writes that block's PNG bytes
+  to PATH (checked to be a complete PNG first, written beside PATH and renamed over it) and prints the text
+  as usual. PATH is left as it was, and the exit code is 1, when the tool failed or the reply has no image
+  block, more than one, or one that is not a valid PNG. Without --image-out, a reply that carries an image
+  prints one line on stderr saying so.
 
 Exit codes: 0 ok, 1 the tool or script failed (its error is printed), 2 still busy after --busy-wait,
 3 a modal dialog is open, 4 cannot connect, 5 no reply within --timeout, 64 usage error.
@@ -56,10 +64,13 @@ Exit codes: 0 ok, 1 the tool or script failed (its error is printed), 2 still bu
     python vibeue_client.py call EditorToolset.EditorAppToolset IsPIERunning
     python vibeue_client.py call PythonScriptingTools read_me
     python vibeue_client.py tools capture
+    python vibeue_client.py call --image-out C:/Proj/Saved/shot.png SceneCaptureToolset.Capture '{"world": ...}'
     python vibeue_client.py quit
 """
 
 import argparse
+import base64
+import binascii
 import difflib
 import fnmatch
 import glob
@@ -72,6 +83,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 PYTHON_TOOLSET = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
 # Tool names of the UE 5.8 VibeUE line that agents still call: old name -> 5.9 name.
@@ -618,6 +630,99 @@ def _result_text(result):
     return "\n".join(parts)
 
 
+def _image_blocks(result):
+    """The `image` content blocks of a tools/call result (a capture's pixels travel there, not in the text)."""
+    if not isinstance(result, dict):
+        return []
+    return [c for c in result.get("content") or [] if isinstance(c, dict) and c.get("type") == "image"]
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_problem(data):
+    """None when data is one complete PNG (signature, IHDR first, every chunk's CRC, IEND last), else what is wrong."""
+    if not data.startswith(_PNG_SIGNATURE):
+        return "it does not start with the PNG signature"
+    offset, kinds = len(_PNG_SIGNATURE), []
+    while offset < len(data):
+        if len(data) - offset < 12:
+            return "it is cut short inside a chunk header"
+        length = int.from_bytes(data[offset:offset + 4], "big")
+        kind = data[offset + 4:offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            return "it is cut short inside its {} chunk".format(kind.decode("latin-1"))
+        if zlib.crc32(data[offset + 4:end - 4]) & 0xFFFFFFFF != int.from_bytes(data[end - 4:end], "big"):
+            return "its {} chunk fails its CRC".format(kind.decode("latin-1"))
+        kinds.append(kind)
+        offset = end
+        if kind == b"IEND":
+            break
+    if not kinds or kinds[0] != b"IHDR":
+        return "its first chunk is not IHDR"
+    if kinds[-1] != b"IEND":
+        return "it has no IEND chunk"
+    if offset != len(data):
+        return "{} bytes follow its IEND chunk".format(len(data) - offset)
+    return None
+
+
+def png_from_result(result):
+    """The bytes of the one PNG a tools/call result carries as an `image` content block.
+
+    Raises ValueError, saying what to do, when there is no image block, more than one, or one that is not a
+    complete PNG. Nothing is written here."""
+    blocks = _image_blocks(result)
+    if not blocks:
+        hint = ""
+        if "urn:toolresult:" in _result_text(result):
+            hint = (" The text's \"urn:toolresult:...\" value is a reference to an image block, not image data, "
+                    "and this reply came without that block.")
+        raise ValueError("the reply has no image content block, so there is nothing to save.{} Check that the "
+                         "tool is one that returns an image (e.g. SceneCaptureToolset.Capture) and read its "
+                         "warnings in the text above.".format(hint))
+    if len(blocks) > 1:
+        raise ValueError("the reply has {} image content blocks and --image-out saves exactly one. Call a tool "
+                         "that returns a single image, or use --json and decode the block you want.".format(
+                             len(blocks)))
+    block = blocks[0]
+    mime = block.get("mimeType") or ""
+    if mime and mime.lower() != "image/png":
+        raise ValueError("the reply's image is {}, and --image-out writes PNG only. Use --json and decode "
+                         "content[].data yourself.".format(mime))
+    data = block.get("data")
+    if not isinstance(data, str) or not data.strip():
+        raise ValueError("the reply's image content block has no data.")
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("the reply's image data is not valid base64 ({}).".format(exc))
+    problem = _png_problem(raw)
+    if problem:
+        raise ValueError("the reply's image data ({} bytes) is not a complete PNG: {}.".format(len(raw), problem))
+    return raw
+
+
+def write_file_atomic(path, data):
+    """Write bytes beside path and rename them over it, so path is the old file or the new one, never a part."""
+    path = os.path.abspath(path)
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    temp = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        with open(temp, "wb") as handle:
+            handle.write(data)
+        os.replace(temp, path)
+    except OSError:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def _unwrap_call_tool_text(text):
     """call_tool wraps the tool's value as {"returnValue": ...}; show the value itself."""
     try:
@@ -648,6 +753,8 @@ def main(argv=None):
     p_call.add_argument("toolset")
     p_call.add_argument("tool", nargs="?", default="")
     p_call.add_argument("arguments", nargs="?", default="{}")
+    p_call.add_argument("--image-out", metavar="PATH",
+                        help="write the reply's one PNG image block to PATH (the text is printed as usual)")
     p_job = sub.add_parser("job")
     p_job.add_argument("key")
     p_tools = sub.add_parser("tools")
@@ -731,6 +838,24 @@ def main(argv=None):
         print(json.dumps(raw, indent=1))
     else:
         print(text if is_error else _unwrap_call_tool_text(text))
+    image_out = getattr(args, "image_out", None)
+    if image_out:
+        if is_error:
+            _log("the tool failed, so no image was written to {}".format(image_out))
+            return EXIT_FAILED
+        try:
+            data = png_from_result(raw)
+            written = write_file_atomic(image_out, data)
+        except (ValueError, OSError) as exc:
+            _log("--image-out {}: {} The file was not written.".format(image_out, str(exc).rstrip()))
+            return EXIT_FAILED
+        _log("wrote {} ({} bytes)".format(written, len(data)))
+    elif not args.json and not is_error:
+        count = len(_image_blocks(raw))
+        if count:
+            _log("the reply also carries {} that this text does not show (an \"image\": \"urn:toolresult:...\" "
+                 "value is only a reference to it). Save it with `call --image-out PATH ...`, or print it with "
+                 "--json.".format("an image content block" if count == 1 else "{} image content blocks".format(count)))
     return EXIT_FAILED if is_error else EXIT_OK
 
 
