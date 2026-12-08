@@ -329,9 +329,10 @@ if bp_class:
 
 ### Which level a spawned actor lands in
 
-The subsystem's spawn calls put the actor in the world's **current level** (read in the 5.9 source:
-`World->GetCurrentLevel()`). When a sublevel is current, a new actor belongs to the sublevel and is saved
-with it, not with the map you opened. Check before spawning, and check the actor afterwards:
+`spawn_actor_from_class` and `spawn_actor_from_object` put the actor in the world's **current level**.
+When a sublevel is current, the new actor's outer is the sublevel, and the sublevel's package is the one
+marked dirty, not the map you opened. `unreal.EditorLevelUtils.add_level_to_world(...)` makes the
+sublevel it adds current. Check before spawning, and check the actor afterwards:
 
 ```python
 import unreal
