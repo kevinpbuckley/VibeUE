@@ -1481,7 +1481,8 @@ async def capture_scene_warm(location, rotation, path: str, width: int = 1280, h
     nearly black. This spawns a transient SceneCapture2D that captures every frame with a persistent
     view state, awaits warmup_frames rendered frames (the editor ticks while it awaits), writes the
     last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
-    automatic one, as capture_scene's does (higher is darker).
+    automatic one, with capture_scene's meaning: the exposure target in EV100, so HIGHER is DARKER and
+    negative brightens, about one stop per unit (a daylit scene: about -5).
 
     Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
     sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
@@ -1512,7 +1513,10 @@ async def capture_scene_warm(location, rotation, path: str, width: int = 1280, h
             settings.set_editor_property("override_auto_exposure_apply_physical_camera_exposure", True)
             settings.set_editor_property("auto_exposure_apply_physical_camera_exposure", False)
             settings.set_editor_property("override_auto_exposure_bias", True)
-            settings.set_editor_property("auto_exposure_bias", float(ev100))
+            # The engine's bias is a compensation of pow(2, bias): positive brightens. ev100 is a target,
+            # where higher is darker, so it is negated. (It was passed as it was until capture_scene got a
+            # view state: ev100=-4 then gave a black frame here, mean luma 0.1, and +4 a lit one, 65.)
+            settings.set_editor_property("auto_exposure_bias", -float(ev100))
             comp.set_editor_property("post_process_settings", settings)
         start = unreal.SystemLibrary.get_frame_count()
         deadline = time.monotonic() + float(timeout_s)

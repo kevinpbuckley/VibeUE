@@ -278,6 +278,15 @@ below). It takes an explicit world and camera and never touches a viewport:
 
 (`ListWorlds` gives the world paths, `ListModes` the mode names.)
 
+**`Lit` mode leaves everything outside direct light black on a Lumen map.** `Capture` builds its view
+without a view state, and Lumen needs one, so sky and bounced light are missing: the sky and the sunlit
+surfaces look right, every shaded surface is pure black, and `warnings` stays empty. Measured on a
+daylit courtyard with a real-time sky light (UE 5.9.0, shaded ground, mean of 255): `Capture` `Lit` 0.1,
+`Capture` `Unlit` 109, `CaptureEditorViewport` 153. This is not exposure and not a missing light. For a
+lit offscreen picture use `ViewportService.capture_scene` (below) or `vibeue.capture_scene_warm`; for
+the editor's own view use `CaptureEditorViewport` with a `captureTransform`, which needs the editor
+window visible; `Unlit` is enough to check geometry and base colours.
+
 **Where the bytes arrive depends on how you call it:**
 
 - **Over MCP (`call_tool`)** the reply has two content blocks. The text block is
@@ -317,7 +326,7 @@ res = unreal.ViewportService.capture_scene(
     unreal.Rotator(pitch=-20, yaw=45, roll=0),  # kwargs — Rotator positional order is (roll,pitch,yaw)
     1280, 720,                                # width, height (px)
     "C:/temp/shot.png",                       # absolute path, or relative → Saved/VibeUE/Captures
-    manual_ev100=-6.0)                        # 0 = auto (black when hidden); negative EV = brighter fixed exposure — see below
+    manual_ev100=-5.0)                        # 0 = auto; a fixed EV100 target for a hidden editor: lower = brighter — see below
 if res.success:
     print("wrote", res.output_path, res.file_size_bytes, "bytes")
 else:
@@ -333,20 +342,25 @@ else:
   few KB.)
 - **Format.** The render target is `RTF_RGBA8`. The engine default (`RTF_RGBA16f`, a float format)
   writes non-PNG bytes; `capture_scene` never uses it.
-- **Exposure.** Leave `manual_ev100=0` (default) to keep the engine's **automatic** exposure — fine
-  for a foreground / PIE window, but **black** when the editor is hidden (no converged eye adaptation).
-  A backgrounded editor needs a **fixed** exposure: pass `manual_ev100` != 0 and `capture_scene`
-  switches to a manual exposure **decoupled from the physical camera**, where the value is the exposure
-  **TARGET in EV100** — exactly like a camera's metered EV: **higher EV100 is DARKER** (it assumes a
-  brighter scene and stops down), lower/negative is brighter. Measured on a daylit scene from a
-  backgrounded editor (mean RGB luminance): `0` (auto) → 16.4, `+4` → 4.3, `-4` → 43.8, `-6` → 63.4,
-  `-8` → 86.0. **A daylit backgrounded scene reads well around `-6` to `-8`; try `-4` first for bright
-  scenes.** Tune by capturing.
-  > Note: the engine reads its underlying `AutoExposureBias` as a `pow(2,bias)` exposure *compensation*
-  > (so its docs say "positive brightens"), but in this decoupled-Manual SceneCapture path the observed,
-  > repeatable behaviour is the opposite — higher = darker — so treat `manual_ev100` as a camera EV
-  > target. Do **not** carry over any old "bias ~10–14 to brighten" advice; that was from a build that
-  > left the physical camera coupled, and here a large positive value is near-black.
+- **Lighting.** The capture renders with a view state of its own, so Lumen and the sky and bounced
+  light it carries apply, and surfaces outside direct sunlight are lit as in the viewport. Before
+  that, on a Lumen map with a real-time sky light, they came out **pure black** while the sky and the
+  sunlit surfaces looked right (shaded ground of a daylit courtyard, UE 5.9.0: 0.1 of 255 without the
+  view state, 83 with it). It is still one frame with nothing rendered before it;
+  `vibeue.capture_scene_warm` (the `pie-testing` pack) renders several first.
+- **Exposure.** Leave `manual_ev100=0` (default) to keep the engine's **automatic** exposure; it read
+  well with the editor window visible. In a hidden or offscreen editor pass a **fixed** exposure:
+  with `manual_ev100` != 0, `capture_scene` switches to a manual exposure **decoupled from the physical
+  camera**, where the value is the exposure **TARGET in EV100** — exactly like a camera's metered EV:
+  **higher EV100 is DARKER** (it assumes a brighter scene and stops down), lower/negative is brighter,
+  about one stop per unit. Measured on a daylit scene, mostly in shade (UE 5.9.0, mean of 255): `0`
+  (auto) → 92, `+1` → 1.6, `-2` → 19, `-4` → 65, `-5` → 103, `-6` → 145, `-8` → 210. **Try `-5` first
+  for a daylit scene.** Tune by capturing. `vibeue.capture_scene_warm(ev100=...)` reads the value the
+  same way.
+  > Note: the engine's own `AutoExposureBias` runs the other way (a compensation of `pow(2, bias)`:
+  > positive brightens). Both calls negate the value for you; set the bias yourself on a hand-built
+  > `SceneCapture2D` and a negative value is near-black. A `manual_ev100` tuned on a build where
+  > `capture_scene` had no view state gives a brighter picture now (`-6` was 63 of 255 there): tune again.
 - **Cleanup.** The transient capture actor and its render target are destroyed inside the call — no
   stray actors are left in the level.
 
@@ -363,7 +377,7 @@ res = unreal.ViewportService.capture_scene(
     2048, 2048,
     "minimap.png",                                  # → Saved/VibeUE/Captures/minimap.png
     ortho_width=map_size,
-    manual_ev100=-6.0)   # fixed exposure for a hidden editor; LOWER (more negative) = brighter
+    manual_ev100=-5.0)   # fixed exposure for a hidden editor; LOWER (more negative) = brighter
 ```
 
 - `ortho_width > 0` selects **orthographic** projection (and `fov` is ignored); `ortho_width == 0`
@@ -506,7 +520,7 @@ unreal.ViewportService.restore_viewport_info(info)
 - The ~1 MB base64 result of an engine capture still has to be decoded to a file before it can be viewed.
 - Outside PIE the MCP-driven viewport does not pump frames, so captures are stale — static actors render but dynamic FX are absent and `HighResShot` never fires. Call `PerformanceService.set_background_throttling(False)` first (still a VibeUE tool, and the only thing that defeats background throttling); asset thumbnails still render fine while backgrounded.
 - `CaptureEditorImage` returns the previous frame unless you call `editor_invalidate_viewports()` and wait briefly first.
-- Use `capture_scene` for a real off-screen render instead of hand-building a `SceneCapture2D`; a backgrounded editor has no converged eye adaptation, so pass a fixed `manual_ev100` (negative = brighter, around `-6`; see the measured table above) or the shot comes out black.
+- Use `capture_scene` for a real off-screen render instead of hand-building a `SceneCapture2D`; in a hidden or offscreen editor pass a fixed `manual_ev100` (an EV100 target: negative = brighter, around `-5` for daylight; see the measured values above) instead of relying on automatic exposure.
 - Never A/B a capture against one taken earlier in the session — streaming, LOD and lighting drift between moments; after a material change, recompile and discard one warm-up capture or the thumbnail shows the default checker.
 
 ## Reference pages

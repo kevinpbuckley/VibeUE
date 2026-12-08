@@ -737,7 +737,8 @@ not converged. In an offscreen editor (an isolated run with -RenderOffscreen) su
 nearly black. This spawns a transient SceneCapture2D that captures every frame with a persistent
 view state, awaits warmup_frames rendered frames (the editor ticks while it awaits), writes the
 last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
-automatic one, as capture_scene's does (higher is darker).
+automatic one, with capture_scene's meaning: the exposure target in EV100, so HIGHER is DARKER and
+negative brightens, about one stop per unit (a daylit scene: about -5).
 
 Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
 sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.

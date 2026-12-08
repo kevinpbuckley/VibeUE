@@ -744,6 +744,13 @@ FSceneCaptureResult UViewportService::CaptureScene(
 
 	CaptureComp->bCaptureEveryFrame = false;
 	CaptureComp->bCaptureOnMovement = false;
+	// Give the one frame a view state. A capture component only allocates one when it captures every
+	// frame or persists its rendering state (USceneCaptureComponent::GetViewState), and a view without
+	// one cannot use Lumen (Lumen::IsLumenFeatureAllowedForView requires View.State). On a Lumen map
+	// with a real-time sky light that left every surface outside direct sunlight pure black: the shaded
+	// ground of a daylit courtyard measured 0.1 of 255 without this flag and 83.3 with it (UE 5.9.0, one
+	// CaptureScene() call in both cases). The state belongs to the component and goes with the actor.
+	CaptureComp->bAlwaysPersistRenderingState = true;
 	CaptureComp->TextureTarget = RenderTarget;
 	// SCS_FinalColorLDR gives alpha 255; SCS_BaseColor writes alpha 0 (blank-looking PNGs).
 	CaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
@@ -759,21 +766,25 @@ FSceneCaptureResult UViewportService::CaptureScene(
 		CaptureComp->FOVAngle = FOV;
 	}
 
-	// Exposure. ManualEV100 == 0 keeps the engine's DEFAULT (automatic) exposure — correct for a
-	// foreground / PIE window. A backgrounded editor has no converged eye adaptation and captures
-	// black on auto, so a non-zero value switches to a FIXED manual exposure DECOUPLED from the
-	// physical camera (AutoExposureApplyPhysicalCameraExposure=false, so the exposure does not depend
-	// on the default f/4, 1/60, ISO100 physical settings).
+	// Exposure. ManualEV100 == 0 keeps the engine's DEFAULT (automatic) exposure. A non-zero value
+	// switches to a FIXED manual exposure DECOUPLED from the physical camera
+	// (AutoExposureApplyPhysicalCameraExposure=false, so the exposure does not depend on the default
+	// f/4, 1/60, ISO100 physical settings).
 	//
-	// In this decoupled-Manual path the engine's AutoExposureBias acts as the manual exposure TARGET
-	// in EV100 — exactly like a camera's metered EV: a HIGHER EV100 assumes a brighter scene and stops
-	// down, so the captured image gets DARKER; a lower/negative value brightens. This is the MEASURED
-	// behaviour (rebuilt UE 5.8, daylit scene from a backgrounded editor, mean RGB luminance):
-	//   EV100  0(auto)=16.4  +1=12.2  +2=8.8  +3=6.2  +4=4.3  -1=21.9  -2=28.1  -4=43.8  -6=63.4  -8=86.0
-	// (Note: the engine source reads AutoExposureBias as a pow(2,bias) exposure *compensation* —
-	// PostProcessEyeAdaptation.usf:179/193 — which would predict the opposite sign; the inversion above
-	// is empirical for this SceneCapture Manual path, so we document the measurement, not the formula.)
-	// A daylit backgrounded scene reads well around -6..-8; -4 is a good first try for bright scenes.
+	// ManualEV100 is the exposure TARGET in EV100, like a camera's metered EV: a HIGHER value assumes a
+	// brighter scene and stops down, so the image gets DARKER; a lower / negative value brightens. The
+	// engine's AutoExposureBias is the opposite, a compensation of pow(2, bias)
+	// (PostProcessEyeAdaptation.usf), so the bias is the NEGATED target.
+	//
+	// Until this capture had a view state (above) the bias was passed un-negated and the image still
+	// got darker as it rose: without a view state the manual exposure responds the other way round and
+	// over a much smaller range (UE 5.9.0, whole-image mean of 255: bias -8 = 14.0, -4 = 8.0, +4 = 1.5).
+	// With the view state the engine's formula holds, so the sign is flipped here to keep the meaning
+	// callers already rely on. Measured with the view state, same daylit scene (mostly in shade), mean
+	// of 255 for the whole image / the shaded ground:
+	//   ManualEV100  0(auto)=92/83  +1=1.6/0.1  -1=9.2/1.4  -2=19/7  -3=37/23  -4=65/53  -5=103/95
+	//                -6=145/141  -8=210/211
+	// Auto and -5 are about level here; -4 to -6 suits a daylit scene.
 	if (!FMath::IsNearlyZero(ManualEV100))
 	{
 		CaptureComp->PostProcessSettings.bOverride_AutoExposureMethod = true;
@@ -781,7 +792,7 @@ FSceneCaptureResult UViewportService::CaptureScene(
 		CaptureComp->PostProcessSettings.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
 		CaptureComp->PostProcessSettings.AutoExposureApplyPhysicalCameraExposure = false;
 		CaptureComp->PostProcessSettings.bOverride_AutoExposureBias = true;
-		CaptureComp->PostProcessSettings.AutoExposureBias = ManualEV100;
+		CaptureComp->PostProcessSettings.AutoExposureBias = -ManualEV100;
 	}
 
 	// --- Synchronous render + readback ---

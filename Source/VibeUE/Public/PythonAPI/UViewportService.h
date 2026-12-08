@@ -407,13 +407,18 @@ public:
 	 *   alpha 0, producing PNGs that render as a blank white page in most viewers.
 	 * - The render target is RTF_RGBA8. The default float format (RTF_RGBA16f) writes
 	 *   non-PNG bytes. The exported pixels are forced opaque (A=255) regardless.
-	 * - A backgrounded editor has no converged auto-exposure, so an auto-exposed capture
-	 *   comes out black. Pass ManualEV100 != 0 to force a FIXED manual exposure decoupled from the
-	 *   physical camera, where the value is the manual exposure TARGET in EV100 — exactly like a
-	 *   camera: a HIGHER EV100 assumes a brighter scene and stops down, so the image gets DARKER;
-	 *   a lower (negative) EV100 brightens. Measured on a daylit scene from a backgrounded editor:
-	 *   mean luminance 0->16.4 (auto), +4->4.3, -4->43.8, -8->86.0. A daylit backgrounded scene
-	 *   reads well around -6 to -8; try -4 first for bright scenes.
+	 * - The capture renders with a view state of its own, so Lumen and the sky light it carries
+	 *   apply: surfaces outside direct sunlight are lit as in the viewport. (Without a view state
+	 *   they came out pure black on a Lumen map.) It is still ONE frame with no earlier frames
+	 *   behind it; vibeue.capture_scene_warm renders several first.
+	 * - Exposure. ManualEV100 == 0 keeps the engine's automatic exposure. Pass ManualEV100 != 0 to
+	 *   force a FIXED manual exposure decoupled from the physical camera, where the value is the
+	 *   exposure TARGET in EV100 — exactly like a camera: a HIGHER EV100 assumes a brighter scene
+	 *   and stops down, so the image gets DARKER; a lower (negative) EV100 brightens, about one
+	 *   stop per unit. Measured on a daylit scene (UE 5.9.0, mean of 255): 0 (auto) -> 92,
+	 *   -2 -> 19, -4 -> 65, -5 -> 103, -6 -> 145, -8 -> 210, +1 -> 1.6. Try -5 first for a daylit
+	 *   scene. Automatic exposure was measured with the editor window visible; in a hidden or
+	 *   offscreen editor pass a fixed value.
 	 *
 	 * @param Location - World location of the capture camera.
 	 * @param Rotation - World rotation of the capture camera. For a north-up top-down
@@ -428,12 +433,11 @@ public:
 	 *        projection with this world-space width (for a minimap, pass the map size in uu).
 	 * @param FOV - Horizontal field of view in degrees for perspective mode (ignored when
 	 *        OrthoWidth > 0). Default 90.
-	 * @param ManualEV100 - 0 (default) = keep the engine's automatic exposure (correct for a
-	 *        foreground/PIE window). Non-zero = force a FIXED manual exposure decoupled from the
-	 *        physical camera, where this value is the exposure TARGET in EV100: HIGHER is DARKER,
-	 *        lower/negative is brighter (like a camera's metered EV). Use it for a backgrounded
-	 *        editor, which captures black on auto; a daylit scene reads well around -6 to -8, and
-	 *        -4 is a good first try for bright scenes.
+	 * @param ManualEV100 - 0 (default) = keep the engine's automatic exposure. Non-zero = force a
+	 *        FIXED manual exposure decoupled from the physical camera, where this value is the
+	 *        exposure TARGET in EV100: HIGHER is DARKER, lower/negative is brighter (like a camera's
+	 *        metered EV), about one stop per unit. Use it in a hidden or offscreen editor; a daylit
+	 *        scene reads well around -4 to -6, and -5 is a good first try.
 	 * @return FSceneCaptureResult with bSuccess, OutputPath, Width/Height, FileSizeBytes, ErrorMessage.
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Viewport")

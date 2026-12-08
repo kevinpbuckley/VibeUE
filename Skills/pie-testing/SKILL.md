@@ -224,9 +224,13 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   adaptation at its start value, Lumen not converged); in a game project's offscreen editor such shots came back
   nearly black. `r = await vibeue.capture_scene_warm(location, rotation, path, 1280, 720, warmup_frames=16)`
   captures every frame with a persistent view state for `warmup_frames` rendered frames, writes the last to a PNG
-  and reports `mean_luma` (0-255) so a black shot is caught without opening it; `ev100=` fixes the exposure. It
-  leaves the level clean. On the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image
-  (mean luma 89.9) while `ViewportService.capture_scene` came out darker: the black case was not reproduced there.
+  and reports `mean_luma` (0-255) so a black shot is caught without opening it; `ev100=` fixes the exposure (an
+  EV100 target as in `capture_scene`: lower is brighter, about `-5` for daylight). It leaves the level clean. On
+  the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image (mean luma 89.9). The black
+  case was reproduced later on a Lumen map with a real-time sky light: a one-shot capture WITHOUT a view state
+  left every surface outside direct sunlight pure black (0.1 of 255 against 83), whatever the frame count.
+  `ViewportService.capture_scene` now renders with a view state as well and lights them; Epic's
+  `SceneCaptureToolset.Capture` in `Lit` mode still does not (the `viewport` pack).
 
 ## Looking at the game from named places, at a fixed size (capture_poses, contact_sheet)
 
