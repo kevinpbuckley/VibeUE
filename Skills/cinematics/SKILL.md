@@ -127,7 +127,9 @@ Set the display rate first (`seq.set_display_rate(unreal.FrameRate(30, 1))`) and
   time_unit=unreal.MovieSceneTimeUnit.DISPLAY_RATE)`). Use the last frame inside the playback range when it
   must be gone before the end is reached. That is what the editor shows while scrubbing, and what a player
   with `pause_at_end` keeps on its last frame until `player.stop()`. A player that plays to the end
-  without pausing destroys all its spawnables when it finishes, whatever the spawn section says.
+  without pausing cleans up the spawnables the sequence owns when it finishes, whatever the spawn
+  section says. An externally owned actor (`SpawnOwnership.EXTERNAL`) can outlive playback, and `stop()`
+  leaves it alive too.
 - **Stand-ins gameplay replaces:** author them as spawnables, convert to a replaceable binding and tag it;
   at run time `lsa.set_binding_by_tag("Tag", [actor], False)` before `play()`. An overridden spawnable is
   never spawned; a possessable placeholder stays rendered where it stands. Never let two tags in one
