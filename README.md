@@ -166,7 +166,7 @@ Epic's guide: **[Unreal MCP in the Unreal Editor](https://dev.epicgames.com/docu
 2. **Edit → Editor Preferences → General → Model Context Protocol** → enable **Auto Start Server**
    (or run the console command `ModelContextProtocol.StartServer`). Default endpoint
    `http://127.0.0.1:8000/mcp` (port/path configurable). Enabling **Tool Search** keeps an agent's
-   context small — it sees `list_toolsets` / `describe_toolset` / `call_tool` and loads tools on demand.
+   context small — it sees `list_toolsets` / `describe_toolsets` / `describe_tools` / `call_tool` and loads tools on demand.
 
 ### Step 2 — Install VibeUE
 
@@ -259,7 +259,7 @@ call_tool(tool_name="GetSkills", toolset_name="ToolsetRegistry.AgentSkillToolset
 ```
 
 `ListSkills` is the **live source of truth** for what's available (it reads each pack's `SKILL.md`).
-Skills tell you *what* to do and *why*; use `get_symbol('unreal.<Name>Service')`
+Skills tell you *what* to do and *why*; use `get_symbol(name="<Name>Service")`
 for exact signatures before writing code.
 
 ---
@@ -422,8 +422,8 @@ for the editor to exit, as before.
 VibeUE intentionally keeps **no static method catalog** in this README — the surface evolves with the
 engine. The authoritative, always-current references are:
 - **`ListSkills`** → which domains exist and when to use them.
-- **`get_symbol('unreal.<Name>Service')`** → exact method signatures (engine-native).
-- **`describe_toolset('VibeUE.<Name>Service')`** → the toolset's tools + JSON schemas (token-heavy;
+- **`get_symbol(name="<Name>Service")`** (the bare class name: an `unreal.` prefix is refused) → exact method signatures (engine-native).
+- **`describe_toolsets`** (`toolset_names: ["VibeUE.<Name>Service"]`) → the toolset's tools; add `include_schemas: true` for the JSON schemas (token-heavy;
   prefer skills + discovery).
 
 ---

@@ -32,7 +32,7 @@ keywords:
   **`execute_python`** (the table below).
 - **Epic's 5.9 toolsets** (`EditorAppToolset`, `SceneCaptureToolset`) are **`call_tool` actions**.
   They carry no `PythonCallable`, so `unreal.EditorAppToolset` **does not exist** — run
-  `describe_toolset` on one for its exact action names and params.
+  `describe_toolsets` on one for its exact action names, with `include_schemas: true` for the params.
 
 Some getter/setter pairs are now **split across the two**. That is deliberate, not a bug: Epic ships
 a reader with no writer in one case and a writer with no reader in the other, so each side keeps the
@@ -195,7 +195,7 @@ unreal.ViewportService.set_viewport_type("iso")
 
 Setting the view mode is `EditorAppToolset.SetViewportViewMode` via `call_tool`
 (`set_view_mode` was removed). It takes the engine's full `EViewModeIndex`, so it reaches modes
-VibeUE's 9 strings never covered — run `describe_toolset` on `EditorAppToolset` for the live enum
+VibeUE's 9 strings never covered — run `describe_tools` on `EditorToolset.EditorAppToolset.SetViewportViewMode` for the live enum
 names.
 
 ```
@@ -301,9 +301,12 @@ below). It takes an explicit world and camera and never touches a viewport:
 
 ### 📸 Capture that works while backgrounded
 
-Epic's viewport captures (`SceneCaptureToolset.CaptureEditorViewport`, called `CaptureViewport` in
-5.8) and `CaptureEditorImage` — and `HighResShot` — return a **stale frame** when the MCP-driven
-editor is minimised or backgrounded, because the level viewport does not pump frames. The
+A viewport capture needs a visible viewport. When the editor window is hidden, minimised or in a
+background tab, 5.9's `SceneCaptureToolset.CaptureEditorViewport` (called `CaptureViewport` in 5.8)
+refuses with `the viewport Level Viewport (Perspective) is in a background tab or a hidden or
+minimized window`: it does not return an old frame. `CaptureEditorImage` and `HighResShot` were
+measured on 5.8 only, where they returned a **stale frame** because the level viewport does not
+pump frames. The
 reliable path is **`ViewportService.capture_scene(...)`**: it spawns a transient `ASceneCapture2D`,
 renders one frame synchronously with `CaptureScene()`, reads the pixels back and writes the PNG
 in-call. No viewport pumping, no `editor_invalidate_viewports()` + sleep dance.
@@ -502,7 +505,7 @@ unreal.ViewportService.restore_viewport_info(info)
 
 ## Additional gotchas
 
-- ⚠️ **UNVERIFIED AGAINST 5.9:** this pack used to state that Epic's `CaptureViewport` needed BOTH optional params present (`{"captureTransform":{}, "annotations":{}}`) and that `captureTransform` was ignored (always framing the world origin). That was **measured against the 5.8 tool name**. In 5.9 the action is `SceneCaptureToolset.CaptureEditorViewport(CaptureTransform, ...)` and it is *documented* to honour the transform and to restore camera and show flags on return. Treat the old claim as stale, not as current fact. VibeUE's `capture_with_view` is kept pending a live re-check of whether 5.9 actually honours `CaptureTransform`; until someone runs that check, prefer `capture_with_view` when the shot must come from a specific camera.
+- **5.9's `SceneCaptureToolset.CaptureEditorViewport` honours `captureTransform` and puts the viewport back.** Checked on 5.9.0 with only `captureTransform` passed (`translation`, `rotation`, `scale3D`; no `annotations`): the reply's `metadata.camera` was the requested pose, and `ViewportService.get_viewport_info()` read the same location and rotation before and after the call. The older statement in this pack, that both optional params had to be present and that the transform was ignored, was measured against 5.8's `CaptureViewport` and does not hold on 5.9. `capture_with_view` remains for what `CaptureEditorViewport` does not take: a field of view, a fixed exposure and an output size for the one shot, written straight to a PNG path.
 - The ~1 MB base64 result of an engine capture still has to be decoded to a file before it can be viewed.
 - Outside PIE the MCP-driven viewport does not pump frames, so captures are stale — static actors render but dynamic FX are absent and `HighResShot` never fires. Call `PerformanceService.set_background_throttling(False)` first (still a VibeUE tool, and the only thing that defeats background throttling); asset thumbnails still render fine while backgrounded.
 - `CaptureEditorImage` returns the previous frame unless you call `editor_invalidate_viewports()` and wait briefly first.

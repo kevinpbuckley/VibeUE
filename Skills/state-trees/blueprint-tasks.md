@@ -84,7 +84,7 @@ call_tool SaveAsset        {"assetPath": "<bp_path>"}                 # EditorTo
 ```
 
 `ListCompatibleEventFunctions` lists what a given Blueprint will accept, which beats typing an
-event name from memory. Run `describe_toolset BlueprintToolsets.BlueprintToolset` for AddEvent's
+event name from memory. Run `describe_tools` on `BlueprintToolsets.BlueprintToolset.AddEvent` for AddEvent's
 exact argument names and whether it takes a position.
 
 The `ReceiveLatentTick` node pins:
@@ -118,7 +118,7 @@ kind.** For an `STT_*` / `STE_*` / `STC_*` Blueprint node use these, through `ca
 | Blueprint consideration | `add_blueprint_consideration` | ~~`add_consideration`~~ |
 
 The struct variants take a `UScriptStruct`, so they cannot express a Blueprint class. They all live
-on `toolset_name="state_tree_toolset.state_tree.StateTreeToolset"`; run `describe_toolset` on it for
+on `toolset_name="state_tree_toolset.state_tree.StateTreeToolset"`; run `describe_toolsets` on it (`include_schemas: true`) for
 what each `add_blueprint_*` expects rather than guessing an argument list.
 
 Two things that have not changed:
