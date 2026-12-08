@@ -11,7 +11,7 @@
 >
 > **The current authority is [`Toolset-Comparison-5.9.md`](Toolset-Comparison-5.9.md)**, whose §6
 > carries the executed per-service verdicts. For what exists right now, the live sources are
-> `ListSkills`, `describe_toolset`, and the service headers under
+> `ListSkills`, `describe_toolsets` / `describe_tools`, and the service headers under
 > `Source/VibeUE/Public/PythonAPI/`.
 >
 > One method flaw in this document is worth knowing before trusting any of its overlap claims: the
@@ -146,6 +146,16 @@ services mostly take `FString`/JSON-string args and return JSON strings. This is
 ---
 
 ## 3. Epic's toolset catalog
+
+> **These are 5.8 names. Do not call them on 5.9.** Read back from a live 5.9.0 editor on
+> 2026-12-08: of the 18 `EditorToolset.*` names in the table below, only
+> `EditorToolset.EditorAppToolset` is still registered. The others answer
+> `Toolset '...' not found`. The Blueprint tools are now `BlueprintToolsets.BlueprintToolset` and
+> `BlueprintToolsets.BlueprintDslToolset`, with PascalCase tool names (`CreateNode`,
+> `CompileBlueprint`, `Read`), and the rest of the family is named `...Toolset`
+> (`EditorToolset.ActorToolset`, `EditorToolset.AssetToolset`, `EditorToolset.MaterialToolset`).
+> The `describe_toolset` this document mentions is `describe_toolsets` / `describe_tools` on 5.9.
+> Take current names from the skills or from `describe_toolsets`, not from here.
 
 ### Enabled in this project (confirmed live via `list_toolsets`)
 
