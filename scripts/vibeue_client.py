@@ -36,7 +36,11 @@ What it does that a bare HTTP call does not:
 - a modal dialog is NOT waited on: only a person can close it. It prints the dialog's title (from the
   health signal when --project is given) and exits 3, so a script never loops on it;
 - a reply that does not come within --timeout exits 5 and says so: the editor may still be running the
-  script, so do not send it again; read the Output Log or a job's status first;
+  script, so do not send it again; read the Output Log or a job's status first. With --project and a local
+  endpoint it adds one stderr line with the readings of that editor's health sample (its age, the game-thread
+  stall, the slow task, an open modal, the shader jobs), or says that no usable sample was found. A sample is
+  used only when its mcpPort is the endpoint's port with mcpListening true, its pid is a running process and
+  it is under 20 s old;
 - names are resolved leniently (#722): a short toolset name that one registered toolset ends with
   (`PythonScriptingTools`) is used as that toolset, a tool given as `Toolset.Tool` is split, a tool name
   in the wrong case is corrected, and the UE 5.8 `execute_python_code` (with its `code` argument) becomes
@@ -163,27 +167,88 @@ def port_open(url, timeout=1.0):
         return False
 
 
+def _local_port(url):
+    """The port a URL names on this machine (127.0.0.1, localhost, ::1), or None."""
+    from urllib.parse import urlparse
+    try:
+        parts = urlparse(url)
+        return parts.port if parts.hostname in ("127.0.0.1", "localhost", "::1") else None
+    except ValueError:
+        return None
+
+
 class HealthSignal(object):
     """Reads <project>/Saved/VibeUE/Signals/editor-<pid>-health.json (the newest one)."""
 
     def __init__(self, project):
         self.project = project
 
-    def read(self):
+    def samples(self):
+        """Every health file of the project that reads as a JSON object, newest first, with _age_s and _path."""
         if not self.project:
-            return None
+            return
         pattern = os.path.join(self.project, "Saved", "VibeUE", "Signals", "editor-*-health.json")
-        files = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
-        for path in files:
+
+        def modified(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:         # the editor deletes its file when it exits
+                return 0.0
+
+        for path in sorted(glob.glob(pattern), key=modified, reverse=True):
             try:
                 with open(path, "r", encoding="utf-8") as handle:
                     data = json.load(handle)
+                age = time.time() - os.path.getmtime(path)
             except (OSError, ValueError):
                 continue
-            data["_age_s"] = round(time.time() - os.path.getmtime(path), 1)
+            if not isinstance(data, dict):
+                continue
+            data["_age_s"] = round(age, 1)
             data["_path"] = path
-            return data
-        return None
+            yield data
+
+    def read(self):
+        return next(self.samples(), None)
+
+    def timeout_note(self, url):
+        """One line for stderr after a call to `url` got no reply: what that editor's health sample says.
+
+        None (nothing to print) without a project, or when `url` is not a port on this machine. A sample counts
+        as that editor's only when its mcpPort is the port, mcpListening is true, its pid is the one in its file
+        name and that process is running. Older than 20 s (it is rewritten every ~5 s) it is not described.
+        These are readings, not a diagnosis."""
+        port = _local_port(url)
+        if not self.project or not port:
+            return None
+        for data in self.samples():
+            try:
+                pid = int(data.get("pid") or 0)
+                if (int(data.get("mcpPort") or 0) != port or data.get("mcpListening") is not True or pid <= 0
+                        or os.path.basename(data["_path"]) != "editor-{}-health.json".format(pid)
+                        or not pid_alive(pid)):
+                    continue
+                if data["_age_s"] >= 20:
+                    return "no usable health sample for port {}: the newest (pid {}) is {:.0f} s old".format(
+                        port, pid, data["_age_s"])
+                seen = []
+                if "gameThreadStallSeconds" in data:
+                    seen.append("game thread stalled {:.1f} s".format(float(data["gameThreadStallSeconds"])))
+                if data.get("slowTask"):
+                    seen.append("slow task '{}' for {:.1f} s".format(
+                        data.get("slowTaskText") or "", float(data.get("slowTaskSeconds") or 0)))
+                elif "slowTask" in data:
+                    seen.append("no slow task")
+                if data.get("modal"):
+                    seen.append("modal dialog '{}'".format(data.get("modalTitle") or ""))
+                if "shaderJobs" in data and int(data["shaderJobs"]) >= 0:      # -1 until first sampled
+                    jobs = int(data["shaderJobs"])
+                    seen.append("{} shader job{}".format(jobs, "" if jobs == 1 else "s"))
+                return "health sample {:.1f} s old (pid {}): {}".format(
+                    data["_age_s"], pid, ", ".join(seen) or "no stall, slow-task or shader values in it")
+            except (OSError, TypeError, ValueError, OverflowError):
+                continue
+        return "no usable health sample for port {} (none from a running editor that listens on it)".format(port)
 
 
 def _process_alive(pid):
@@ -833,6 +898,10 @@ def main(argv=None):
             text, is_error, raw = client.call(toolset, tool, arguments)
     except ClientError as exc:
         _log(str(exc))
+        if exc.code == EXIT_TIMEOUT:
+            note = client.health.timeout_note(url)
+            if note:
+                _log(note)
         return exc.code
     if args.json:
         print(json.dumps(raw, indent=1))
