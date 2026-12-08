@@ -4142,6 +4142,59 @@ def mapping_context_priority(subsystem, ctx) -> Optional[int]:
         return None
 
 
+def hit_info(result) -> Optional[dict]:
+    """A trace result as a dict of named fields, or None for a miss.
+
+    unreal.HitResult has no readable attributes in Python (hit.actor, hit[9], unpacking and
+    get_editor_property all raise), and a trace that hits nothing returns None, not a HitResult. This
+    accepts None, a HitResult, or a tuple that holds one ((bool, HitResult), where a false bool is a
+    miss, or line_trace_component's (location, normal, bone, HitResult)) and returns
+    HitResult.to_dict() plus "actor" and "component" (the same objects as "hit_actor" and
+    "hit_component"). "impact_point" is where the surface was touched; "location" is the centre of the
+    swept shape at that moment (the same point for a line trace).
+
+    Example:
+        h = vibeue.hit_info(unreal.SystemLibrary.sphere_trace_single(world, a, b, 10.0, ...))
+        if h: print(h["actor"].get_actor_label(), h["impact_point"])
+    """
+    if result is None or result is False:
+        return None
+    if isinstance(result, (tuple, list)):
+        if result and result[0] is False:
+            return None
+        result = next((r for r in result if isinstance(r, unreal.HitResult)), None)
+        if result is None:
+            return None
+    if not isinstance(result, unreal.HitResult):
+        raise TypeError("hit_info: not a trace result: {}".format(type(result).__name__))
+    info = dict(result.to_dict())
+    info["actor"] = info.get("hit_actor")
+    info["component"] = info.get("hit_component")
+    return info
+
+
+def line_trace(start, end, *, world=None, ignore=(), trace_complex: bool = True,
+               channel=None) -> Optional[dict]:
+    """One line trace in the editor world (or `world`): hit_info() of the result, None for a miss.
+
+    channel defaults to TraceTypeQuery.ECC_VISIBILITY (TRACE_TYPE_QUERY1 is its deprecated alias).
+    ignore is a list of actors to skip. trace_complex=True traces the render triangles, False the
+    simple collision. A zero-width line can pass between two meshes at a seam: for a clearance or
+    support check sweep a shape (SystemLibrary.sphere_trace_single) and read it with hit_info().
+
+    Example:
+        h = vibeue.line_trace(unreal.Vector(x, y, 500), unreal.Vector(x, y, -500))
+        ground_z = h["impact_point"].z if h else None
+    """
+    world = world or unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    if world is None:
+        raise RuntimeError("line_trace: no editor world")
+    channel = channel or unreal.TraceTypeQuery.ECC_VISIBILITY
+    return hit_info(unreal.SystemLibrary.line_trace_single(
+        world, start, end, channel, bool(trace_complex), list(ignore),
+        unreal.DrawDebugTrace.NONE, True))
+
+
 def _split_asset_path(path: str):
     """'/Game/UI/W_X' or '/Game/UI/W_X.W_X' -> ('/Game/UI/W_X', 'W_X')."""
     package, _, asset = path.partition(".")

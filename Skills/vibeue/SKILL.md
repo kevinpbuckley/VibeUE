@@ -416,6 +416,9 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
 - `mapping_context_priority(subsystem, ctx)` returns the priority or None (priority 0 is common, so
   `bool()` of `has_mapping_context` is wrong). `canvas_slot` / `set_canvas_slot` edit a design-time
   `CanvasPanelSlot`.
+- `hit_info(result)` turns what a trace returned into a dict of named fields (`actor`, `component`,
+  `impact_point`, `distance`, ...) or None for a miss: a `HitResult` has no readable attributes.
+  `line_trace(start, end, ignore=[...])` runs one visibility trace in the editor world and returns that.
 - `exec_tool(toolset, tool, args)` / `exec_tool_await` call a tool from code that has no `call_tool` (a
   module, a tick callback): they fill missing optional arguments from the schema and decode the result.
   In a script, prefer `await call_tool(...)`.
