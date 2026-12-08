@@ -14,6 +14,10 @@ unreal_classes:
 
 # Asset Discovery & Management Skill
 
+Before a script reads or edits a mesh's vertices and triangles (Geometry Script, `DynamicMesh`,
+`StaticMeshDescription`), read [static mesh geometry from Python](references/static-mesh-geometry.md):
+the class names that exist, the return shapes, and which side of a triangle is the front.
+
 For static-mesh LOD reimport, lost textures or gray/default surfaces despite a
 correct component material, read [mesh reimport material mappings](references/mesh-reimport-materials.md).
 The bundled `scripts/mesh_material_slots.py` exposes explicit section inspection

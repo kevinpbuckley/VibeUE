@@ -40,6 +40,10 @@ an approved mesh merely because its shading has a sharp band.
 
 ## When NOT to Use This Service
 
+For vertex and triangle edits, or for reading a mesh's geometry with Geometry Script, see
+`references/static-mesh-geometry.md` in the `asset-management` skill: `GeometryScript_UVs` is the class
+that exists (`GeometryScript_MeshUVs` does not).
+
 UV transforms are the **wrong tool** for fixing a tiling material that looks bad on a basic shape (cube, sphere, cylinder, cone). Symptoms that say "this is not a UV problem":
 
 - "The bricks face the wrong way on this face."
