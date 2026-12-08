@@ -327,6 +327,32 @@ if bp_class:
     actor = subsys.spawn_actor_from_class(bp_class, unreal.Vector(500, 0, 100), unreal.Rotator(0, 0, 0))
 ```
 
+### Which level a spawned actor lands in
+
+The subsystem's spawn calls put the actor in the world's **current level** (read in the 5.9 source:
+`World->GetCurrentLevel()`). When a sublevel is current, a new actor belongs to the sublevel and is saved
+with it, not with the map you opened. Check before spawning, and check the actor afterwards:
+
+```python
+import unreal
+
+levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+short_name = world.get_outermost().get_name().rsplit("/", 1)[-1]     # "MyMap", not "/Game/Maps/MyMap"
+if not levels.set_current_level_by_name(short_name):                  # the persistent level
+    raise RuntimeError("no loaded level is named " + short_name)
+
+subsys = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+actor = subsys.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(0, 0, 100), unreal.Rotator())
+assert actor.get_outer() == levels.get_current_level()
+```
+
+- `set_current_level_by_name` matches a level's **short package name** only. The full package path and
+  `"Persistent Level"` return `False` and change nothing.
+- `unreal.EditorLevelUtils.make_level_current(x)` takes a `LevelStreaming`, so it selects sublevels only.
+  Given a `Level` it raises `TypeError: ... Cannot nativize 'Level' as 'InStreamingLevel'`. It also makes
+  that sublevel visible, which marked the map dirty in one run.
+
 ### Get Level Actors
 
 > ⚠️ **`unreal.EditorLevelLibrary` is DEPRECATED.** Always use `EditorActorSubsystem` instead.
