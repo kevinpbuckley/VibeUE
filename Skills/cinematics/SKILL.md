@@ -107,25 +107,27 @@ Set the display rate first (`seq.set_display_rate(unreal.FrameRate(30, 1))`) and
   lost. Sequencer auto-adds tracks you did not ask for (lens tracks on a camera, light colour and intensity,
   Control Rig on a MetaHuman), keyed at class defaults, and they override the template: key or remove them.
 - **Read and key a spawnable's components on the spawned actor, never on its template.**
-  `binding.get_object_template().get_components_by_class(unreal.ActorComponent)` returned `[]` for every
-  template tried: made from a class, made from an instance, and made by the older
-  `seq.add_spawnable_from_instance`. That is true even where a component exists: a Character's template
-  still had `CollisionCylinder` as its `root_component`. A template made from a Blueprint **class** whose
-  root comes from the Blueprint's component tree had no root at all; made from an **instance** it had one.
-  So scrub to a frame where the actor is spawned (`lib.set_global_position(
+  `binding.get_object_template().get_components_by_class(unreal.ActorComponent)` returns `[]` for every
+  template, as it does for any actor object outside a world: `unreal.new_object(cls)` lists none either.
+  The components are still there as subobjects: `unreal.find_object(None, template.get_path_name() + "."
+  + name)` finds each one, and its `get_owner()` is the template. A template made from a **class** holds
+  only the native components, so a Blueprint whose root comes from its component tree has no root at all.
+  A template made from an **instance** (`lse.add_spawnable_from_instance`) also holds the Blueprint's own
+  components. To list them, scrub to a frame where the actor is spawned (`lib.set_global_position(
   unreal.MovieSceneSequencePlaybackParams(frame=unreal.FrameTime(unreal.FrameNumber(f)),
   position_type=unreal.MovieScenePositionType.FRAME), unreal.MovieSceneTimeUnit.DISPLAY_RATE)`), take it with
   `actor, = lib.get_bound_objects(seq.get_binding_id(binding))` and list the components there. To key one:
   `cb = seq.add_possessable(component)`, `cb.set_parent(binding)`, then add the track to `cb`. A transform
   key on such a child of a class spawnable evaluated.
-- **A spawnable exists while its spawn section covers the frame, not while playback lasts.**
+- **While scrubbing, a spawnable exists wherever its spawn section covers the frame, playback range or not.**
   `track, = binding.find_tracks_by_type(unreal.MovieSceneSpawnTrack)`; its one section has one bool channel.
   With an unbounded section and `True` keyed at 0, the actor was still spawned when the editor scrubbed to
   the exclusive playback end, and past it. To remove it, end the section at the frame where it should be
   gone (`section.set_range(0, f)`), or key it off there (`channel.add_key(unreal.FrameNumber(f), False,
   time_unit=unreal.MovieSceneTimeUnit.DISPLAY_RATE)`). Use the last frame inside the playback range when it
-  must be gone before the end is reached. Measured by scrubbing in the editor; what a finished player
-  leaves behind in PIE was not measured.
+  must be gone before the end is reached. That is what the editor shows while scrubbing, and what a player
+  with `pause_at_end` keeps on its last frame until `player.stop()`. A player that plays to the end
+  without pausing destroys all its spawnables when it finishes, whatever the spawn section says.
 - **Stand-ins gameplay replaces:** author them as spawnables, convert to a replaceable binding and tag it;
   at run time `lsa.set_binding_by_tag("Tag", [actor], False)` before `play()`. An overridden spawnable is
   never spawned; a possessable placeholder stays rendered where it stands. Never let two tags in one
