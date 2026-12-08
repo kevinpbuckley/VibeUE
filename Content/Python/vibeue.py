@@ -4178,9 +4178,10 @@ def line_trace(start, end, *, world=None, ignore=(), trace_complex: bool = True,
     """One line trace in the editor world (or `world`): hit_info() of the result, None for a miss.
 
     channel defaults to TraceTypeQuery.ECC_VISIBILITY (TRACE_TYPE_QUERY1 is its deprecated alias).
-    ignore is a list of actors to skip. trace_complex=True traces the render triangles, False the
-    simple collision. A zero-width line can pass between two meshes at a seam: for a clearance or
-    support check sweep a shape (SystemLibrary.sphere_trace_single) and read it with hit_info().
+    ignore is a list of actors to skip. trace_complex requests a complex (True) or simple (False)
+    collision query; the mesh's Collision Complexity setting determines the geometry that answers
+    it. A zero-width line can pass between two meshes at a seam: for a clearance or support check
+    sweep a shape (SystemLibrary.sphere_trace_single) and read it with hit_info().
 
     Example:
         h = vibeue.line_trace(unreal.Vector(x, y, 500), unreal.Vector(x, y, -500))
