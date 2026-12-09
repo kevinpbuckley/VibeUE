@@ -21,7 +21,7 @@ and remapping through the existing engine Python API; no native service rebuild.
 
 > 🔀 **Engine owns general asset ops now.** In the Unreal 5.8 consolidation, searching, loading,
 > saving, moving, renaming, duplicating, and deleting assets moved to Unreal's native **`AssetTools`**
-> toolset (reach it via `call_tool`; run `describe_toolset` for its actions) — or you can drive
+> toolset (reach it via `call_tool`; run `describe_toolsets` for its actions) — or you can drive
 > `unreal.EditorAssetLibrary` / `unreal.AssetRegistryHelpers` directly from `execute_python`.
 > The old **`manage_asset` MCP tool is GONE.** VibeUE's `AssetDiscoveryService` was trimmed to only
 > the crash-safe delta the engine doesn't provide:
@@ -107,7 +107,7 @@ There is **no `DataAssetService` / `DataTableService`**. Drive them natively:
 import unreal
 
 # --- Data Assets (UPrimaryDataAsset / UDataAsset subclasses) ---
-# Create: engine DataAssetTools toolset via call_tool (describe_toolset for the action), OR a factory.
+# Create: engine DataAssetTools toolset via call_tool (describe_toolsets for the action), OR a factory.
 da = unreal.load_asset("/Game/Data/DA_Thing")
 val = da.get_editor_property("MyField")          # read
 da.set_editor_property("MyField", 42)            # write — works for any UPROPERTY

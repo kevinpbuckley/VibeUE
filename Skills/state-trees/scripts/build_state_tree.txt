@@ -12,7 +12,7 @@
 #     Never a call_tool tool.
 #
 # The tool NAMES below are verified. Argument names are shown as {...} on purpose: run
-# describe_toolset before relying on an exact parameter list, and do not invent an argument spelling
+# describe_toolsets (include_schemas: true) before relying on an exact parameter list, and do not invent an argument spelling
 # to go with a real tool name — a confidently wrong argument list is worse than a placeholder.
 #
 # ---------------------------------------------------------------------------------------------
@@ -27,10 +27,10 @@
 # derivation rule.
 #
 # Enable the StateTreeToolset plugin if list_toolsets() does not show ST, then:
-#   describe_toolset(ST)       -> exact args for add_sub_tree / add_child_state / add_task /
+#   describe_toolsets([ST], include_schemas=true)       -> exact args for add_sub_tree / add_child_state / add_task /
 #                                 get_node_instance_data / set_node_instance_data / compile
-#   describe_toolset(OBJ)      -> exact args for GetProperties / SetProperties
-#   describe_toolset(ASSETTS)  -> exact args for SaveAsset
+#   describe_toolsets([OBJ], include_schemas=true)      -> exact args for GetProperties / SetProperties
+#   describe_toolsets([ASSETTS], include_schemas=true)  -> exact args for SaveAsset
 
 
 # ---------------------------------------------------------------------------------------------

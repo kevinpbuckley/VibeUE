@@ -17,7 +17,7 @@ the gotchas — read those first. For the binding workflows behind the `bind_*` 
 | VibeUE's 45 survivors | — | `unreal.StateTreeService.<snake_case>()` in `execute_python` | `create_state_tree`, `bind_task_property_to_context` |
 
 There is no `unreal.StateTreeToolset`. The tool names here are verified; **parameter names come from
-`describe_toolset`**, never from guesswork. `SKILL.md` has the rule for deriving any other toolset's
+`describe_toolsets` (`include_schemas: true`)**, never from guesswork. `SKILL.md` has the rule for deriving any other toolset's
 registered name (C++ `<Module>.<ClassName>`, Python `<package>.<module>.<ClassName>`).
 
 # Part 1 — VibeUE's 45 surviving tools
@@ -218,7 +218,7 @@ Blueprint name (`"STT_Rotate"`), editor display name (`"STT Rotate"`), or the ra
 # Part 2 — Epic's `StateTreeToolset` (`call_tool`, snake_case)
 
 `toolset_name="state_tree_toolset.state_tree.StateTreeToolset"`. Enable the **StateTreeToolset**
-plugin if `list_toolsets` does not show it. Run `describe_toolset` before relying on an exact
+plugin if `list_toolsets` does not show it. Run `describe_toolsets` (`include_schemas: true`) before relying on an exact
 parameter list — what follows are the verified tool *names*, grouped by job.
 
 | Job | Tools |

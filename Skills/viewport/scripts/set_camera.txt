@@ -8,7 +8,7 @@
 # exist — do not try to call them from Python.
 
 # 1) View mode — Epic's EditorAppToolset (VibeUE's set_view_mode was removed).
-#    Takes the full EViewModeIndex; describe_toolset EditorAppToolset lists the live names.
+#    Takes the full EViewModeIndex; describe_tools on EditorToolset.EditorAppToolset.SetViewportViewMode lists the live names.
 call_tool SetViewportViewMode {"viewMode": "VMI_Lit"}
 
 # 2) Camera transform — Epic's EditorAppToolset (FocusOnActors frames actors instead of guessing).

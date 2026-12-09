@@ -241,7 +241,7 @@ Each struct field is read-only data already populated; just read it.
 
 **`BranchingPointInfo`** (from `list_branching_points`): `index`, `notify_name`, `trigger_time`, `section_name`.
 
-> Tip: when unsure, call `get_symbol('unreal.MontageInfo, unreal.AnimSegmentInfo, unreal.MontageSectionInfo')`
+> Tip: when unsure, call `get_symbol` once each with `name="MontageInfo"`, `"AnimSegmentInfo"` and `"MontageSectionInfo"` (bare names, no `unreal.` prefix)
 > — the `Editor Properties` block lists every valid field name. Cheaper than a crash-and-retry loop.
 
 ## Key Workflows

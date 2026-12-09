@@ -53,8 +53,8 @@ not VibeUE's:
 - **Epic's toolsets** — `PerfToolset` (with `StatsToolset`, `CsvProfilerToolset`,
   `GpuProfilerToolset`), `ConsoleToolset` (with `LogsToolset`), `EditorAppToolset`,
   `FileSystemToolset`, `RewindDebuggerToolset` — are **`call_tool` actions**. They carry no
-  `PythonCallable`, so `unreal.PerfToolset` **does not exist**. Run `describe_toolset` on one for
-  its exact action names and params.
+  `PythonCallable`, so `unreal.PerfToolset` **does not exist**. Run `describe_toolsets` on one for
+  its exact action names, with `include_schemas: true` for the params.
 - **VibeUE's 7 surviving `PerformanceService` methods** are `unreal.PerformanceService.<method>()`
   run through **`execute_python`**, and each returns a JSON string. Read the live signatures with
   `get_symbol(name="PerformanceService")`.

@@ -33,7 +33,7 @@ keywords:
 
 ### Mesh Path Required
 
-All placement methods require a valid `UStaticMesh` or `UFoliageType` asset path. Use `get_symbol('unreal.FoliageService')` to see available methods.
+All placement methods require a valid `UStaticMesh` or `UFoliageType` asset path. Use `get_symbol(name="FoliageService")` to see available methods.
 
 ### Surface Trace: ignore invisible blockers with `trace_landscape_only`
 

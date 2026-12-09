@@ -36,7 +36,7 @@ keywords:
 > **Loading skills:** skills load through the engine's `AgentSkillToolset` (`ListSkills`/`GetSkills`) —
 > there is no `vibeue-skills-manager` tool. Run VibeUE services with `execute_python`
 > (`unreal.SkeletonService.<method>()`); reach engine tools with `call_tool` (discover with
-> `list_toolsets` / `describe_toolset`).
+> `list_toolsets` / `describe_toolsets`).
 >
 > **Related Skills:**
 > - **animsequence / animation-editing** - For editing animations with constraint validation (uses skeleton profiles) and keyframes
@@ -47,7 +47,7 @@ keywords:
 ## Sockets, bone enumeration, inspection → engine SkeletalMeshTools
 
 These moved to the engine. Check a tool's parameters with
-`get_symbol("EditorToolset.SkeletalMeshToolset.<Tool>")` (cheaper than `describe_toolset`). Tool names
+`get_symbol("EditorToolset.SkeletalMeshToolset.<Tool>")` (cheaper than `describe_toolsets`). Tool names
 are PascalCase and arguments are camelCase (`socketName`, `boneName`, `lodIndex`). Over MCP the `mesh`
 argument is a `{"refPath": "<SkeletalMesh object path>"}` object; inside `execute_python` pass the loaded
 asset itself.

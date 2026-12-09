@@ -74,7 +74,7 @@ ASSET = "EditorToolset.AssetToolset"                       # C++
 ```
 
 Enable the **StateTreeToolset** plugin if `list_toolsets` does not show `ST`. The tool *names* in
-this skill are verified, but **run `describe_toolset` before relying on an exact parameter list** —
+this skill are verified, but **run `describe_toolsets` (`include_schemas: true`) before relying on an exact parameter list** —
 Epic arguments are written `{...}` here wherever the spelling was not verified, and a confidently
 wrong argument list is worse than a placeholder.
 
@@ -321,25 +321,25 @@ call_tool(toolset_name="ToolsetRegistry.AgentSkillToolset", tool_name="GetSkills
 
 When editing `STT_*` Blueprint task graphs:
 
-1. Use `override_function()` for StateTree task events like `ReceiveLatentEnterState`.
+1. Add StateTree task events such as `ReceiveLatentEnterState` with `BlueprintToolsets.BlueprintToolset.AddEvent` (`override_function()` was removed). The call returns the event node's handle.
 2. Find the created event node by its **graph title** such as `Event EnterState`, not by the raw function name.
 3. For node wiring, timer callbacks, and custom events, follow the detailed workflow in the `blueprint-graphs` skill.
 4. For non-blocking waits, prefer `Set Timer by Event`, not `Delay`.
 5. If the requested callback is a custom event, the callback must exist as a real `Custom Event` node in `EventGraph`, not as a `Create Event` delegate node plus a separate function graph.
 6. Use `FinishTask` with pin name `bSucceeded`.
-7. After wiring, always inspect `get_nodes_in_graph()`, `get_connections()`, and `compile_blueprint(...).success` before claiming success.
+7. After wiring, always read the scope back with `BlueprintDslToolset.Read` (wires are explicit in the DSL), or check each node with `BlueprintToolset.FindNodes` + `GetNodeInfos`, then run `BlueprintToolset.CompileBlueprint` before claiming success. `CompileBlueprint` returns no `success` field: read what the call reports, and pass `bWarningsAsErrors: true` to make warnings fail too.
 8. For complex graphs, create and verify one node at a time before creating the next node.
-9. If any node-create step fails, stop, audit the graph, clean up orphaned nodes with `delete_node()` / `disconnect_pin()`, and only then retry.
+9. If any node-create step fails, stop, audit the graph, clean up orphaned nodes with `BlueprintToolset.DeleteNode` / `DisconnectPins`, and only then retry.
 
 ### STT Strict Graph Build Mode
 
 For `STT_*` task graphs built from screenshots or multi-node requests, use this execution order:
 
 1. Create one node.
-2. Confirm its GUID exists in a fresh `get_nodes_in_graph()` result.
-3. Inspect its pins with `get_node_pins()`.
+2. Confirm the call returned a node handle (`refPath`) and that a fresh `BlueprintToolset.FindNodes` on the graph returns that node. Epic's toolset identifies a node by its handle, not by a GUID string.
+3. Inspect its pins with `GetNodeInfos` (`InputPins`, `OutputPins`) or `GetNodeTypePins`.
 4. Only then create the next node.
-5. After all nodes are proven present, connect one wire at a time and verify each new edge appears in `get_connections()`.
+5. After all nodes are proven present, connect one wire at a time (`BlueprintToolset.ConnectPins`) and verify each new wire appears in a fresh `BlueprintDslToolset.Read` of the scope.
 
 Do not batch unresolved function-call nodes into a single tool call. If the graph depends on nodes such as `Get Actor Location`, `Set Actor Location`, or `VInterp To`, discover the exact node first through the Blueprint graph workflow instead of guessing the underlying function name.
 
@@ -355,7 +355,9 @@ For `STT_*` graph edits, do not report success until the output explicitly shows
 6. Compile succeeds.
 
 If compile succeeds but any of the checks above fail, the graph is still wrong.
-If compile succeeds but some required node IDs were empty during creation, the graph is still wrong.
+If compile succeeds but some create call returned no node handle, the graph is still wrong.
+
+The removed `BlueprintService` calls and their replacements are listed in the migration table at the end of the `blueprint-graphs` skill.
 
 ## Key Concepts
 
@@ -383,7 +385,7 @@ Root/Walking/Idle   → child of Walking named Idle
 
 Epic's tools address the **state itself** — the objects `get_root_states`, `get_all_states` and
 `get_children` return — so resolve a path to a state object first and keep it for the rest of the
-batch. Run `describe_toolset` for the exact argument names.
+batch. Run `describe_toolsets` (`include_schemas: true`) for the exact argument names.
 
 ## ⚠️ Common Mistakes
 
@@ -405,7 +407,7 @@ OBJ   = "EditorToolset.ObjectToolset"
 ASSET = "EditorToolset.AssetToolset"
 ```
 
-**Run `describe_toolset` once for each of the three before the first write** — the argument names
+**Run `describe_toolsets` (`include_schemas: true`) once for each of the three before the first write** — the argument names
 below are shown as `{...}` on purpose, because this skill does not guess Epic's parameter spellings.
 
 **Step 1 — create the asset (VibeUE, `execute_python`).** Epic has no asset creation.
@@ -491,7 +493,7 @@ Blueprint node use `add_blueprint_task`, `add_blueprint_global_task`, `add_bluep
 `add_blueprint_enter_condition` or `add_blueprint_consideration` — **not** the struct variant
 (`add_task`, `add_global_task`, …), which takes a `UScriptStruct`. Never pass
 `"StateTreeBlueprintTaskWrapper"` anywhere: that is the internal wrapper struct, not the Blueprint
-class you want. Run `describe_toolset` for what each `add_blueprint_*` expects.
+class you want. Run `describe_toolsets` (`include_schemas: true`) for what each `add_blueprint_*` expects.
 
 ### ⚠️ Blueprint Task Names in VibeUE's Binding Tools
 

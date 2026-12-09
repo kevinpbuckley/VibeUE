@@ -11,6 +11,8 @@ Fails (exit 1) on:
                    `description:` (UE 5.9's native markdown skill discovery
                    reads it, and Epic's AgentSkillToolset.ListSkills HIDES
                    skills whose description is empty — an invisible skill)
+  * `describe_toolset` — the singular tool name in a skill file or the README (the MCP
+                   tools are describe_toolsets and describe_tools)
   * a stale API reference — docs/api behind Source/ or Content/Python/vibeue.py
                    (scripts/check_api_docs.py, run from here; #723)
 
@@ -84,6 +86,18 @@ def main():
             errors.append(
                 f"{slug}/SKILL.md has no frontmatter description — the registered "
                 "skill would be hidden from ListSkills")
+
+    # The MCP tools are describe_toolsets and describe_tools. The singular name does not exist, and
+    # an agent that copies it gets "tool not found".
+    singular = re.compile(r"describe_toolset(?![s\w])")
+    docs = [p for p in SKILLS_DIR.rglob("*") if p.suffix in (".md", ".txt")] + [REPO / "README.md"]
+    for path in sorted(docs):
+        if not path.is_file():
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if singular.search(line):
+                errors.append(f"{path.relative_to(REPO).as_posix()}:{number} says "
+                              "describe_toolset: the tools are describe_toolsets and describe_tools")
 
     # The static API reference (docs/api) must match the source it documents (#723).
     api_status = check_api_docs.main()
