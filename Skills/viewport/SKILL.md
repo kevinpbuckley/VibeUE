@@ -261,6 +261,26 @@ When `set_realtime(False)`, the viewport only repaints on interaction. All Viewp
 > the read-back to gate logic when in a split layout. (Other fields like view type / FOV / camera read back
 > correctly across layouts.)
 
+### Epic's capture tools: the names that exist
+
+All of these are on `SceneCaptureToolset.SceneCaptureToolset` (read from the live toolset, 5.9.0). Names
+that agents have guessed and that do not exist: `CaptureScene`, `CaptureFromCamera`, `CaptureOffscreen`,
+`CaptureWorld`, `RenderViews`.
+
+| Tool | Required arguments | What it captures |
+|---|---|---|
+| `Capture` | `world`, `camera`, `mode`, `options` (all four) | Offscreen, from any camera, in a view or buffer mode |
+| `CaptureActiveEditorView` | `mode`, `options` | Offscreen, from the editor camera, without changing the viewport |
+| `CaptureEditorViewport` | none (`captureTransform`, `annotations`, `bShowUI`, `viewportId` are optional) | The editor viewport itself, redrawn; needs a visible window |
+| `CaptureGameViewport` | `world`, `maxResolution` | The PIE or game viewport as drawn, with UI |
+| `ListModes` | `bIncludeUnavailable` (`{}` is refused: "input params are required") | The mode names `Capture` takes |
+| `DescribeMode` | `mode` | One mode |
+| `ListWorlds` / `ListViews` | none / `world` | World paths / cameras to capture from |
+| `GetActiveEditorView`, `ListEditorViewports` | none | The editor camera / viewport ids |
+
+The same toolset records video: `RecordViewport`, `StartViewportRecording`, `StopViewportRecording`,
+`ListViewportRecordings`.
+
 ### 📸 Epic's `Capture` action: the PNG is not in the text
 
 The off-screen capture action is **`SceneCaptureToolset.SceneCaptureToolset.Capture`** (there is no
