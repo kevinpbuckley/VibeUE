@@ -285,7 +285,11 @@ only) handles the session, runs `py <file>`, `exec "<code>"`, `call <toolset> <t
 <key>`, retries a call refused for a slow task (it made no change) until `--busy-wait` runs out, and stops
 with exit code 3 and the dialog's title on a modal instead of looping. Pass `--project <project folder>` so
 it reads the health file above. Exit codes: 0 ok, 1 the call failed, 2 still busy, 3 modal, 4 no
-connection, 5 no reply within `--timeout` (do not resend: check `job_status` or the Output Log).
+connection, 5 no reply within `--timeout` (do not resend: check `job_status` or the Output Log). With
+`--project` and a local endpoint, exit 5 also prints one stderr line with the readings of that editor's
+health file (its age, the game-thread stall, the slow task, an open modal, the shader jobs), or says that no
+usable sample was found; a file counts only when its `mcpPort` is the endpoint's port with `mcpListening`
+true, its `pid` is running and it is under 20 s old.
 
 ```
 python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"
