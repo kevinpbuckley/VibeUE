@@ -375,9 +375,9 @@ actor.set_actor_transform(
 
 ### Sweep Moves & Collision Checks (HitResult)
 
-Three verified gotchas (UE 5.7):
+Verified gotchas (2 and 3 on UE 5.7; 1 and 4 to 7 on UE 5.9.0):
 
-1. **`HitResult` fields cannot be read as attributes** — `hit.blocking_hit` / `hit.bBlockingHit` raise "property is protected". Use `hit.to_tuple()[0]` (the blocking-hit bool) or `hit.export_text()` (full readable dump: Location, ImpactPoint, Normal, Distance, Time).
+1. **`HitResult` fields cannot be read as attributes** — `hit.blocking_hit`, `hit.actor`, `hit[9]`, unpacking (`a, b = hit`) and `hit.get_editor_property(...)` all raise ("protected" or "Failed to find property"). Read by name with `hit.to_dict()`: `blocking_hit`, `hit_actor`, `hit_component`, `impact_point` (where the surface was touched), `location` (the centre of the swept shape at that moment: the same point for a line, one radius away for a sphere), `impact_normal`, `distance`, `face_index`. `hit.to_tuple()` holds the same values by position ([0] blocking, [5] impact point, [9] actor, [10] component). **A trace that hits nothing returns `None`**, not a `HitResult` with a false flag, so test `if hit:` first.
 2. **`set_actor_location(loc, sweep=True, ...)` does NOT detect collisions in the editor world** — it reports no hit even when moving straight through another actor. Don't rely on it for collision checks.
 3. **The definitive checks:** compare the actor's final position to the target, and/or trace the path explicitly with `SystemLibrary.line_trace_single` (this DOES hit editor actors):
 
@@ -398,7 +398,18 @@ hit = unreal.SystemLibrary.line_trace_single(
 if hit and hit.to_tuple()[0]:                  # [0] = blocking hit bool
     blocker = hit.to_tuple()[9]                # [9] = hit Actor, [10] = hit Component
     print(f"Blocked by {blocker.get_actor_label()}: {hit.export_text()[:200]}")
+# The same read by name:
+info = hit.to_dict() if hit else None          # None = nothing in the way
+if info:
+    print(info["hit_actor"].get_actor_label(), info["hit_component"].get_name(), info["impact_point"])
 ```
+
+4. **`line_trace_multi` stops at the first blocking hit.** It returns the overlaps in front of the first solid surface and that surface, and nothing behind it: straight down through a parking lot it returned one entry, and the ground mesh 4 cm under the lot went unseen. To list every surface along a line, repeat `line_trace_single` and add each hit actor to `actors_to_ignore`. That gives one hit per actor, so two surfaces of one actor count once.
+5. **A zero-width line finds gaps a body would not fall through, and misses edges a body would catch.** On the seam between two meshes it can pass between them, and on a joint it hits whichever strip is there. For a support or clearance check, probe a little inside each side of the seam, or sweep a shape: `sphere_trace_single(world, start, end, radius, ...)`, `capsule_trace_single` and `box_trace_single` return the same `HitResult` or `None`. Take the offset and the radius from the scene: the clearance the thing needs, not a fixed number.
+6. **Start a downward probe below anything overhead.** A probe from high above reports the top of an arch, roof or canopy, not the floor under it. Start under the overhead geometry, and keep a separate upward or swept check for head clearance.
+7. **Pick the channel for the question.** `TraceTypeQuery.ECC_VISIBILITY` hits what blocks the Visibility channel and `ECC_CAMERA` what blocks the camera; a mesh that ignores the channel is not hit. To hit by object type instead, use `line_trace_single_for_objects`. `trace_complex` requests a complex (`True`) or simple (`False`) collision query. The mesh's Collision Complexity setting determines the geometry that answers it: with "Use Complex Collision As Simple" both requests return the same hit, and with the project default the two can give different heights on the same mesh.
+
+Compare what a probe returns with a tolerance sized to the job (`abs(a - b) < tol`), never with `==`.
 
 ### Organize: Rename, Folders, Attach/Detach, Tags
 
