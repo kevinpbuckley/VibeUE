@@ -75,6 +75,8 @@ this page is rendered from the file itself. Back to the [API index](index.md).
 - [`measure_ab`](#measure_ab)
 - [`measure_ab_jobs`](#measure_ab_jobs)
 - [`mapping_context_priority`](#mapping_context_priority)
+- [`hit_info`](#hit_info)
+- [`line_trace`](#line_trace)
 - [`canvas_slot`](#canvas_slot)
 - [`set_canvas_slot`](#set_canvas_slot)
 
@@ -1693,6 +1695,48 @@ unknown).
 Example:
     prio = vibeue.mapping_context_priority(eis, imc)
     print("applied" if prio is not None else "absent", prio)
+```
+
+### hit_info
+
+```python
+def hit_info(result) -> Optional[dict]
+```
+
+```text
+A trace result as a dict of named fields, or None for a miss.
+
+unreal.HitResult has no readable attributes in Python (hit.actor, hit[9], unpacking and
+get_editor_property all raise), and a trace that hits nothing returns None, not a HitResult. This
+accepts None, a HitResult, or a tuple that holds one ((bool, HitResult), where a false bool is a
+miss, or line_trace_component's (location, normal, bone, HitResult)) and returns
+HitResult.to_dict() plus "actor" and "component" (the same objects as "hit_actor" and
+"hit_component"). "impact_point" is where the surface was touched; "location" is the centre of the
+swept shape at that moment (the same point for a line trace).
+
+Example:
+    h = vibeue.hit_info(unreal.SystemLibrary.sphere_trace_single(world, a, b, 10.0, ...))
+    if h: print(h["actor"].get_actor_label(), h["impact_point"])
+```
+
+### line_trace
+
+```python
+def line_trace(start, end, *, world=None, ignore=(), trace_complex: bool = True, channel=None) -> Optional[dict]
+```
+
+```text
+One line trace in the editor world (or `world`): hit_info() of the result, None for a miss.
+
+channel defaults to TraceTypeQuery.ECC_VISIBILITY (TRACE_TYPE_QUERY1 is its deprecated alias).
+ignore is a list of actors to skip. trace_complex requests a complex (True) or simple (False)
+collision query; the mesh's Collision Complexity setting determines the geometry that answers
+it. A zero-width line can pass between two meshes at a seam: for a clearance or support check
+sweep a shape (SystemLibrary.sphere_trace_single) and read it with hit_info().
+
+Example:
+    h = vibeue.line_trace(unreal.Vector(x, y, 500), unreal.Vector(x, y, -500))
+    ground_z = h["impact_point"].z if h else None
 ```
 
 ### canvas_slot
