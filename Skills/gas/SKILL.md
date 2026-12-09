@@ -42,7 +42,7 @@ the routing map plus the live-verified gotchas.
 | Tag CRUD (add/remove/rename/move/list tags, tag sources, referencers) | Epic **`GameplayTagsToolset`** (11 tools) via `call_tool` |
 | Getting a real `FGameplayTag` **value** into a Python session | `unreal.GameplayTagService.request_tag("A.B.C")` / `request_tag_container([...])` — VibeUE's only remaining tag tools (see below) |
 | Create GameplayAbility / GameplayEffect / AttributeSet **Blueprint** subclasses, CDO config | Epic `BlueprintTools` + `ObjectTools` (or native Python `BlueprintFactory` with the right `ParentClass`) |
-| Ability / cue Blueprint graphs | Epic `BlueprintTools` + `unreal.BlueprintService.build_graph` (see `blueprint-graphs`) |
+| Ability / cue Blueprint graphs | Epic `BlueprintToolsets.BlueprintDslToolset` / `BlueprintToolset` via `call_tool` (see `blueprint-graphs`; `BlueprintService.build_graph` was removed) |
 | GameplayEffect legacy tag containers (Asset/Target Tags) | `unreal.BlueprintService.set_property` — maps them onto the UE 5.3+ GE Components (VibeUE #539/#541) |
 | Runtime PIE testing | `EditorToolset.EditorAppToolset` StartPIE/StopPIE + Python on live actors (below) |
 | Native C++ attribute sets / effects / abilities | **Coding-agent handoff** — C++ patterns below are for that agent, not for editor tools |

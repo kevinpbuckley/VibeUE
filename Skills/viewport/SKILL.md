@@ -32,7 +32,7 @@ keywords:
   **`execute_python`** (the table below).
 - **Epic's 5.9 toolsets** (`EditorAppToolset`, `SceneCaptureToolset`) are **`call_tool` actions**.
   They carry no `PythonCallable`, so `unreal.EditorAppToolset` **does not exist** — run
-  `describe_toolset` on one for its exact action names and params.
+  `describe_toolsets` on one for its exact action names, with `include_schemas: true` for the params.
 
 Some getter/setter pairs are now **split across the two**. That is deliberate, not a bug: Epic ships
 a reader with no writer in one case and a writer with no reader in the other, so each side keeps the
@@ -195,7 +195,7 @@ unreal.ViewportService.set_viewport_type("iso")
 
 Setting the view mode is `EditorAppToolset.SetViewportViewMode` via `call_tool`
 (`set_view_mode` was removed). It takes the engine's full `EViewModeIndex`, so it reaches modes
-VibeUE's 9 strings never covered — run `describe_toolset` on `EditorAppToolset` for the live enum
+VibeUE's 9 strings never covered — run `describe_tools` on `EditorToolset.EditorAppToolset.SetViewportViewMode` for the live enum
 names.
 
 ```
@@ -261,6 +261,26 @@ When `set_realtime(False)`, the viewport only repaints on interaction. All Viewp
 > the read-back to gate logic when in a split layout. (Other fields like view type / FOV / camera read back
 > correctly across layouts.)
 
+### Epic's capture tools: the names that exist
+
+All of these are on `SceneCaptureToolset.SceneCaptureToolset` (read from the live toolset, 5.9.0). Names
+that agents have guessed and that do not exist: `CaptureScene`, `CaptureFromCamera`, `CaptureOffscreen`,
+`CaptureWorld`, `RenderViews`.
+
+| Tool | Required arguments | What it captures |
+|---|---|---|
+| `Capture` | `world`, `camera`, `mode`, `options` (all four) | Offscreen, from any camera, in a view or buffer mode |
+| `CaptureActiveEditorView` | `mode`, `options` | Offscreen, from the editor camera, without changing the viewport |
+| `CaptureEditorViewport` | none (`captureTransform`, `annotations`, `bShowUI`, `viewportId` are optional) | The editor viewport itself, redrawn; needs a visible window |
+| `CaptureGameViewport` | `world`, `maxResolution` | The PIE or game viewport as drawn, with UI |
+| `ListModes` | `bIncludeUnavailable` (`{}` is refused: "input params are required") | The mode names `Capture` takes |
+| `DescribeMode` | `mode` | One mode |
+| `ListWorlds` / `ListViews` | none / `world` | World paths / cameras to capture from |
+| `GetActiveEditorView`, `ListEditorViewports` | none | The editor camera / viewport ids |
+
+The same toolset records video: `RecordViewport`, `StartViewportRecording`, `StopViewportRecording`,
+`ListViewportRecordings`.
+
 ### 📸 Epic's `Capture` action: the PNG is not in the text
 
 The off-screen capture action is **`SceneCaptureToolset.SceneCaptureToolset.Capture`** (there is no
@@ -277,6 +297,15 @@ below). It takes an explicit world and camera and never touches a viewport:
 ```
 
 (`ListWorlds` gives the world paths, `ListModes` the mode names.)
+
+**`Lit` mode leaves everything outside direct light black on a Lumen map.** `Capture` builds its view
+without a view state, and Lumen needs one, so sky and bounced light are missing: the sky and the sunlit
+surfaces look right, every shaded surface is pure black, and `warnings` stays empty. Measured on a
+daylit courtyard with a real-time sky light (UE 5.9.0, shaded ground, mean of 255): `Capture` `Lit` 0.1,
+`Capture` `Unlit` 109, `CaptureEditorViewport` 153. This is not exposure and not a missing light. For a
+lit offscreen picture use `ViewportService.capture_scene` (below) or `vibeue.capture_scene_warm`; for
+the editor's own view use `CaptureEditorViewport` with a `captureTransform`, which needs the editor
+window visible; `Unlit` is enough to check geometry and base colours.
 
 **Where the bytes arrive depends on how you call it:**
 
@@ -301,9 +330,12 @@ below). It takes an explicit world and camera and never touches a viewport:
 
 ### 📸 Capture that works while backgrounded
 
-Epic's viewport captures (`SceneCaptureToolset.CaptureEditorViewport`, called `CaptureViewport` in
-5.8) and `CaptureEditorImage` — and `HighResShot` — return a **stale frame** when the MCP-driven
-editor is minimised or backgrounded, because the level viewport does not pump frames. The
+A viewport capture needs a visible viewport. When the editor window is hidden, minimised or in a
+background tab, 5.9's `SceneCaptureToolset.CaptureEditorViewport` (called `CaptureViewport` in 5.8)
+refuses with `the viewport Level Viewport (Perspective) is in a background tab or a hidden or
+minimized window`: it does not return an old frame. `CaptureEditorImage` and `HighResShot` were
+measured on 5.8 only, where they returned a **stale frame** because the level viewport does not
+pump frames. The
 reliable path is **`ViewportService.capture_scene(...)`**: it spawns a transient `ASceneCapture2D`,
 renders one frame synchronously with `CaptureScene()`, reads the pixels back and writes the PNG
 in-call. No viewport pumping, no `editor_invalidate_viewports()` + sleep dance.
@@ -317,7 +349,7 @@ res = unreal.ViewportService.capture_scene(
     unreal.Rotator(pitch=-20, yaw=45, roll=0),  # kwargs — Rotator positional order is (roll,pitch,yaw)
     1280, 720,                                # width, height (px)
     "C:/temp/shot.png",                       # absolute path, or relative → Saved/VibeUE/Captures
-    manual_ev100=-6.0)                        # 0 = auto (black when hidden); negative EV = brighter fixed exposure — see below
+    manual_ev100=-5.0)                        # 0 = auto; a fixed EV100 target for a hidden editor: lower = brighter — see below
 if res.success:
     print("wrote", res.output_path, res.file_size_bytes, "bytes")
 else:
@@ -333,20 +365,25 @@ else:
   few KB.)
 - **Format.** The render target is `RTF_RGBA8`. The engine default (`RTF_RGBA16f`, a float format)
   writes non-PNG bytes; `capture_scene` never uses it.
-- **Exposure.** Leave `manual_ev100=0` (default) to keep the engine's **automatic** exposure — fine
-  for a foreground / PIE window, but **black** when the editor is hidden (no converged eye adaptation).
-  A backgrounded editor needs a **fixed** exposure: pass `manual_ev100` != 0 and `capture_scene`
-  switches to a manual exposure **decoupled from the physical camera**, where the value is the exposure
-  **TARGET in EV100** — exactly like a camera's metered EV: **higher EV100 is DARKER** (it assumes a
-  brighter scene and stops down), lower/negative is brighter. Measured on a daylit scene from a
-  backgrounded editor (mean RGB luminance): `0` (auto) → 16.4, `+4` → 4.3, `-4` → 43.8, `-6` → 63.4,
-  `-8` → 86.0. **A daylit backgrounded scene reads well around `-6` to `-8`; try `-4` first for bright
-  scenes.** Tune by capturing.
-  > Note: the engine reads its underlying `AutoExposureBias` as a `pow(2,bias)` exposure *compensation*
-  > (so its docs say "positive brightens"), but in this decoupled-Manual SceneCapture path the observed,
-  > repeatable behaviour is the opposite — higher = darker — so treat `manual_ev100` as a camera EV
-  > target. Do **not** carry over any old "bias ~10–14 to brighten" advice; that was from a build that
-  > left the physical camera coupled, and here a large positive value is near-black.
+- **Lighting.** The capture renders with a view state of its own, so Lumen and the sky and bounced
+  light it carries apply, and surfaces outside direct sunlight are lit as in the viewport. Before
+  that, on a Lumen map with a real-time sky light, they came out **pure black** while the sky and the
+  sunlit surfaces looked right (shaded ground of a daylit courtyard, UE 5.9.0: 0.1 of 255 without the
+  view state, 83 with it). It is still one frame with nothing rendered before it;
+  `vibeue.capture_scene_warm` (the `pie-testing` pack) renders several first.
+- **Exposure.** Leave `manual_ev100=0` (default) to keep the engine's **automatic** exposure; it read
+  well with the editor window visible. In a hidden or offscreen editor pass a **fixed** exposure:
+  with `manual_ev100` != 0, `capture_scene` switches to a manual exposure **decoupled from the physical
+  camera**, where the value is the exposure **TARGET in EV100** — exactly like a camera's metered EV:
+  **higher EV100 is DARKER** (it assumes a brighter scene and stops down), lower/negative is brighter,
+  about one stop per unit. Measured on a daylit scene, mostly in shade (UE 5.9.0, mean of 255): `0`
+  (auto) → 92, `+1` → 1.6, `-2` → 19, `-4` → 65, `-5` → 103, `-6` → 145, `-8` → 210. **Try `-5` first
+  for a daylit scene.** Tune by capturing. `vibeue.capture_scene_warm(ev100=...)` reads the value the
+  same way.
+  > Note: the engine's own `AutoExposureBias` runs the other way (a compensation of `pow(2, bias)`:
+  > positive brightens). Both calls negate the value for you; set the bias yourself on a hand-built
+  > `SceneCapture2D` and a negative value is near-black. A `manual_ev100` tuned on a build where
+  > `capture_scene` had no view state gives a brighter picture now (`-6` was 63 of 255 there): tune again.
 - **Cleanup.** The transient capture actor and its render target are destroyed inside the call — no
   stray actors are left in the level.
 
@@ -363,7 +400,7 @@ res = unreal.ViewportService.capture_scene(
     2048, 2048,
     "minimap.png",                                  # → Saved/VibeUE/Captures/minimap.png
     ortho_width=map_size,
-    manual_ev100=-6.0)   # fixed exposure for a hidden editor; LOWER (more negative) = brighter
+    manual_ev100=-5.0)   # fixed exposure for a hidden editor; LOWER (more negative) = brighter
 ```
 
 - `ortho_width > 0` selects **orthographic** projection (and `fov` is ignored); `ortho_width == 0`
@@ -502,11 +539,11 @@ unreal.ViewportService.restore_viewport_info(info)
 
 ## Additional gotchas
 
-- ⚠️ **UNVERIFIED AGAINST 5.9:** this pack used to state that Epic's `CaptureViewport` needed BOTH optional params present (`{"captureTransform":{}, "annotations":{}}`) and that `captureTransform` was ignored (always framing the world origin). That was **measured against the 5.8 tool name**. In 5.9 the action is `SceneCaptureToolset.CaptureEditorViewport(CaptureTransform, ...)` and it is *documented* to honour the transform and to restore camera and show flags on return. Treat the old claim as stale, not as current fact. VibeUE's `capture_with_view` is kept pending a live re-check of whether 5.9 actually honours `CaptureTransform`; until someone runs that check, prefer `capture_with_view` when the shot must come from a specific camera.
+- **5.9's `SceneCaptureToolset.CaptureEditorViewport` honours `captureTransform` and puts the viewport back.** Checked on 5.9.0 with only `captureTransform` passed (`translation`, `rotation`, `scale3D`; no `annotations`): the reply's `metadata.camera` was the requested pose, and `ViewportService.get_viewport_info()` read the same location and rotation before and after the call. The older statement in this pack, that both optional params had to be present and that the transform was ignored, was measured against 5.8's `CaptureViewport` and does not hold on 5.9. `capture_with_view` remains for what `CaptureEditorViewport` does not take: a field of view, a fixed exposure and an output size for the one shot, written straight to a PNG path.
 - The ~1 MB base64 result of an engine capture still has to be decoded to a file before it can be viewed.
 - Outside PIE the MCP-driven viewport does not pump frames, so captures are stale — static actors render but dynamic FX are absent and `HighResShot` never fires. Call `PerformanceService.set_background_throttling(False)` first (still a VibeUE tool, and the only thing that defeats background throttling); asset thumbnails still render fine while backgrounded.
 - `CaptureEditorImage` returns the previous frame unless you call `editor_invalidate_viewports()` and wait briefly first.
-- Use `capture_scene` for a real off-screen render instead of hand-building a `SceneCapture2D`; a backgrounded editor has no converged eye adaptation, so pass a fixed `manual_ev100` (negative = brighter, around `-6`; see the measured table above) or the shot comes out black.
+- Use `capture_scene` for a real off-screen render instead of hand-building a `SceneCapture2D`; in a hidden or offscreen editor pass a fixed `manual_ev100` (an EV100 target: negative = brighter, around `-5` for daylight; see the measured values above) instead of relying on automatic exposure.
 - Never A/B a capture against one taken earlier in the session — streaming, LOD and lighting drift between moments; after a material change, recompile and discard one warm-up capture or the thumbnail shows the default checker.
 
 ## Reference pages

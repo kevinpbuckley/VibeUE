@@ -14,6 +14,10 @@ unreal_classes:
 
 # Asset Discovery & Management Skill
 
+Before a script reads or edits a mesh's vertices and triangles (Geometry Script, `DynamicMesh`,
+`StaticMeshDescription`), read [static mesh geometry from Python](references/static-mesh-geometry.md):
+the class names that exist, the return shapes, and which side of a triangle is the front.
+
 For static-mesh LOD reimport, lost textures or gray/default surfaces despite a
 correct component material, read [mesh reimport material mappings](references/mesh-reimport-materials.md).
 The bundled `scripts/mesh_material_slots.py` exposes explicit section inspection
@@ -21,7 +25,7 @@ and remapping through the existing engine Python API; no native service rebuild.
 
 > 🔀 **Engine owns general asset ops now.** In the Unreal 5.8 consolidation, searching, loading,
 > saving, moving, renaming, duplicating, and deleting assets moved to Unreal's native **`AssetTools`**
-> toolset (reach it via `call_tool`; run `describe_toolset` for its actions) — or you can drive
+> toolset (reach it via `call_tool`; run `describe_toolsets` for its actions) — or you can drive
 > `unreal.EditorAssetLibrary` / `unreal.AssetRegistryHelpers` directly from `execute_python`.
 > The old **`manage_asset` MCP tool is GONE.** VibeUE's `AssetDiscoveryService` was trimmed to only
 > the crash-safe delta the engine doesn't provide:
@@ -107,7 +111,7 @@ There is **no `DataAssetService` / `DataTableService`**. Drive them natively:
 import unreal
 
 # --- Data Assets (UPrimaryDataAsset / UDataAsset subclasses) ---
-# Create: engine DataAssetTools toolset via call_tool (describe_toolset for the action), OR a factory.
+# Create: engine DataAssetTools toolset via call_tool (describe_toolsets for the action), OR a factory.
 da = unreal.load_asset("/Game/Data/DA_Thing")
 val = da.get_editor_property("MyField")          # read
 da.set_editor_property("MyField", 42)            # write — works for any UPROPERTY
@@ -653,7 +657,7 @@ result's `asset_class_path.asset_name` to learn the real class name.
 - `EditDefaultsOnly` properties cannot be written on instances from Python; a server-only `UPROPERTY()` with no Blueprint flag reads as "protected"; and when a bool `bIsDead` and a `UFUNCTION IsDead()` both map to `is_dead`, the property wins.
 - `TInstancedStruct` authoring: `inst = unreal.InstancedStruct(); inst.import_text('/Script/<Module>.<Struct>(Field=...)')`; a `TSoftClassPtr` UPROPERTY wants the loaded class, not a `SoftClassPath`.
 - `LevelEditorPlaySettings` is not in the Python stub — reach it via `load_class(None, "/Script/UnrealEd.LevelEditorPlaySettings")` and exact CamelCase property names.
-- Editor-world traces need a real world: `line_trace_single(actor.get_world(), ...)` (`LevelEditorSubsystem.get_world()` is a null context); `HitResult.component`/`actor` are read-protected, so read `export_text()`.
+- Editor-world traces need a real world: `line_trace_single(actor.get_world(), ...)` (`LevelEditorSubsystem.get_world()` is a null context). To read the hit (`hit.to_dict()`, and `None` for a miss), see "Sweep Moves & Collision Checks (HitResult)" in the `level-actors` skill.
 - World subsystems have no Python accessor — reach one via `ObjectIterator(unreal.YourSubsystem)` filtered on `get_outer().get_path_name()`.
 - Never `save_dirty_packages(True, True)` — save by explicit path; a dirty package you did not touch is the user's work.
 

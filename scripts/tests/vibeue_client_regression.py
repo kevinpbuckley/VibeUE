@@ -25,6 +25,13 @@ an image block came with it; `--json` prints both blocks; `call --image-out PATH
 the PNG (with and without --json, creating the folder, replacing an older file). A destination seeded with known
 bytes keeps them, with exit 1 and a reason on stderr, after each of: no image block, two image blocks, invalid
 base64, a truncated PNG, a PNG with a bad CRC, a non-PNG mime type, and a tool error that carries an image.
+
+Timeout cases, with health files written into a temporary project: after "no reply within" (both of the client's
+timeout branches, exit 5 and the do-not-resend note unchanged) one more stderr line gives the age and readings of the
+health sample whose mcpPort is the endpoint's port and whose pid is running, also when another editor's file is
+newer. One line says no usable sample was found for a stale sample, malformed files, values of the wrong type, another
+port, a pid that has ended or is not the file's, an editor that is not listening, and no file. Nothing is added
+without --project or for an endpoint on another machine.
 """
 
 import contextlib
@@ -32,10 +39,14 @@ import base64
 import io
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -261,6 +272,7 @@ def main():
     quit_cases()
     utf8_case()
     image_cases()
+    timeout_health_cases()
 
     vibeue_client.time.sleep = real_sleep
     failed = RESULTS.count(False)
@@ -492,6 +504,152 @@ def image_cases():
         code, out, err = run_client(["--port", str(port), "call", "--image-out", seeded, CAPTURE])
     check("--image-out, plain result: exit code and no urn talk", (vibeue_client.EXIT_FAILED, False),
           (code, "urn:toolresult" in err))
+
+
+def _write_health(signals, pid, port, age_s=0.0, name_pid=None, **fields):
+    """A health file as VibeUEHealthSignal.cpp writes it, for editor `pid` on `port`, last written age_s ago."""
+    data = {"signal": "health", "pid": pid, "gameThreadStallSeconds": 0.03, "mcpPort": port, "mcpListening": True,
+            "shaderJobs": 0, "assetCompilations": 0, "slowTask": False, "slowTaskText": "", "slowTaskSeconds": 0,
+            "modal": False, "modalTitle": "", "modalSeconds": 0}
+    data.update(fields)
+    path = os.path.join(signals, "editor-{}-health.json".format(pid if name_pid is None else name_pid))
+    with open(path, "w") as handle:
+        json.dump(data, handle)
+    stamp = time.time() - age_s
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+@contextlib.contextmanager
+def no_reply(error):
+    """urlopen raises `error` at once: the client's timeout handling without the wait or a server."""
+    real_urlopen = vibeue_client.urllib.request.urlopen
+
+    def raising(*args, **kwargs):
+        raise error
+
+    vibeue_client.urllib.request.urlopen = raising
+    try:
+        yield
+    finally:
+        vibeue_client.urllib.request.urlopen = real_urlopen
+
+
+def timeout_health_cases():
+    """After a timeout: one more stderr line from the health sample of the editor on that port, exit 5 as before."""
+    project = tempfile.mkdtemp(prefix="vibeue_client_timeout_")
+    signals = os.path.join(project, "Saved", "VibeUE", "Signals")
+    os.makedirs(signals)
+    me = os.getpid()                     # a running process stands in for the editor
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])   # a second running editor
+    timed_out = socket.timeout("timed out")
+    port = 8765                          # nothing listens here: urlopen is stubbed in every case but the first
+
+    def clear():
+        for name in os.listdir(signals):
+            os.remove(os.path.join(signals, name))
+
+    def run(*extra):
+        return run_client(list(extra) + ["--project", project, "exec", "1+1"])
+
+    def lines(err):
+        return [line for line in err.splitlines() if line.strip()]
+
+    try:
+        # 26. A fresh sample of the editor on this port, against a server that never answers (the first timeout
+        # branch): exit 5 and the do-not-resend note as before, then the sample's age and readings.
+        script = Script([], hang=True)
+        with server(script) as live:
+            _write_health(signals, me, live, gameThreadStallSeconds=12.34, slowTask=True, slowTaskText="Saving...",
+                          slowTaskSeconds=11.9, shaderJobs=14)
+            code, out, err = run("--port", str(live), "--timeout", "1")
+        check("timeout, fresh sample: exit code", vibeue_client.EXIT_TIMEOUT, code)
+        check("timeout, fresh sample: says do not resend", True, "do not send it again; read the Output Log" in err)
+        check("timeout, fresh sample: two stderr lines", 2, len(lines(err)))
+        check("timeout, fresh sample: age and readings", True, bool(re.search(
+            r"health sample \d+\.\d s old \(pid {}\): game thread stalled 12\.3 s, slow task 'Saving\.\.\.' for "
+            r"11\.9 s, 14 shader jobs$".format(me), err.strip())))
+
+        # 27. The second timeout branch (URLError around a timeout, as a connect that times out raises): the same.
+        clear()
+        _write_health(signals, me, port)
+        with no_reply(urllib.error.URLError(timed_out)):
+            code, out, err = run("--port", str(port))
+        check("timeout, URLError branch: exit code", vibeue_client.EXIT_TIMEOUT, code)
+        check("timeout, URLError branch: says do not resend", True, "do not send it again." in err)
+        check("timeout, URLError branch: readings of an idle editor", True, bool(re.search(
+            r"health sample \d+\.\d s old \(pid {}\): game thread stalled 0\.0 s, no slow task, 0 shader jobs$".format(
+                me), err.strip())))
+
+        # 28. Two editors of one project: the sample is the one for this port, not the newest file. An open modal
+        # is named; shaderJobs -1 (not sampled yet) is left out.
+        clear()
+        _write_health(signals, me, port, age_s=4, modal=True, modalTitle="Message", shaderJobs=-1)
+        _write_health(signals, other.pid, port + 1, gameThreadStallSeconds=99)
+        with no_reply(timed_out):
+            code, out, err = run("--port", str(port))
+        check("timeout, two editors: exit code", vibeue_client.EXIT_TIMEOUT, code)
+        check("timeout, two editors: the sample for this port", True, bool(re.search(
+            r"health sample [45]\.\d s old \(pid {}\): game thread stalled 0\.0 s, no slow task, modal dialog "
+            r"'Message'$".format(me), err.strip())))
+
+        # 29. Samples that are not usable: one short line, never the readings, exit 5 unchanged.
+        def stale():
+            _write_health(signals, me, port, age_s=300, gameThreadStallSeconds=77)
+
+        def malformed():
+            for pid, text in ((me, '{"signal": "health", "pid": '), (other.pid, "[]"), (gone.pid, '"health"')):
+                with open(os.path.join(signals, "editor-{}-health.json".format(pid)), "w") as handle:
+                    handle.write(text)
+
+        def wrong_types():
+            _write_health(signals, me, "eight thousand")
+            _write_health(signals, other.pid, port, gameThreadStallSeconds="long")
+
+        unusable = [
+            ("stale sample", stale, r"no usable health sample for port {}: the newest \(pid {}\) is 30\d s old$".format(
+                port, me)),
+            ("malformed files", malformed, None),
+            ("values of the wrong type", wrong_types, None),
+            ("another port", lambda: _write_health(signals, me, port + 1, gameThreadStallSeconds=77), None),
+            ("a pid that has ended", lambda: _write_health(signals, gone.pid, port, gameThreadStallSeconds=77), None),
+            ("a pid that is not the file's", lambda: _write_health(signals, me, port, name_pid=gone.pid), None),
+            ("an editor that is not listening", lambda: _write_health(signals, me, port, mcpListening=False), None),
+            ("no health file", lambda: None, None),
+        ]
+        for name, prepare, pattern in unusable:
+            clear()
+            prepare()
+            with no_reply(timed_out):
+                code, out, err = run("--port", str(port))
+            pattern = pattern or r"no usable health sample for port {} \(none from a running editor".format(port)
+            check("timeout, {}: exit code".format(name), vibeue_client.EXIT_TIMEOUT, code)
+            check("timeout, {}: says do not resend".format(name), True, "do not send it again" in err)
+            check("timeout, {}: one line, no readings".format(name), (2, True, False),
+                  (len(lines(err)), bool(re.search(pattern, lines(err)[-1])), "game thread" in err))
+        clear()
+        malformed()
+        check("malformed files: the reader skips them (a TypeError before)", None,
+              vibeue_client.HealthSignal(project).read())
+
+        # 30. Nothing is added without --project, or for an endpoint on another machine: stderr is the one line.
+        clear()
+        _write_health(signals, me, port, gameThreadStallSeconds=77)
+        with no_reply(timed_out):
+            code_bare, _, err_bare = run_client(["--port", str(port), "exec", "1+1"])
+            code_far, _, err_far = run("--url", "http://192.0.2.1:{}/mcp".format(port))
+            code_name, _, err_name = run("--url", "http://localhost:{}/mcp".format(port))
+        check("timeout, no --project: exit code and one stderr line", (vibeue_client.EXIT_TIMEOUT, 1),
+              (code_bare, len(lines(err_bare))))
+        check("timeout, remote --url: exit code and one stderr line", (vibeue_client.EXIT_TIMEOUT, 1),
+              (code_far, len(lines(err_far))))
+        check("timeout, localhost --url: the sample is read", (vibeue_client.EXIT_TIMEOUT, True),
+              (code_name, "game thread stalled 77.0 s" in err_name))
+    finally:
+        other.kill()
+        other.wait()
 
 
 if __name__ == "__main__":

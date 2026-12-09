@@ -17,7 +17,7 @@ OBJ   = "EditorToolset.ObjectToolset"                      # C++
 ASSET = "EditorToolset.AssetToolset"                       # C++
 ```
 
-The tool names below are verified; **run `describe_toolset` before relying on an exact parameter
+The tool names below are verified; **run `describe_toolsets` (`include_schemas: true`) before relying on an exact parameter
 list.** Epic arguments are written `{...}` wherever the spelling was not verified. `SKILL.md`
 explains how a toolset's registered name is derived, if you need another one.
 

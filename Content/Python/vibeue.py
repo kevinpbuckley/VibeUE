@@ -1481,7 +1481,8 @@ async def capture_scene_warm(location, rotation, path: str, width: int = 1280, h
     nearly black. This spawns a transient SceneCapture2D that captures every frame with a persistent
     view state, awaits warmup_frames rendered frames (the editor ticks while it awaits), writes the
     last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
-    automatic one, as capture_scene's does (higher is darker).
+    automatic one, with capture_scene's meaning: the exposure target in EV100, so HIGHER is DARKER and
+    negative brightens, about one stop per unit (a daylit scene: about -5).
 
     Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
     sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
@@ -1512,7 +1513,10 @@ async def capture_scene_warm(location, rotation, path: str, width: int = 1280, h
             settings.set_editor_property("override_auto_exposure_apply_physical_camera_exposure", True)
             settings.set_editor_property("auto_exposure_apply_physical_camera_exposure", False)
             settings.set_editor_property("override_auto_exposure_bias", True)
-            settings.set_editor_property("auto_exposure_bias", float(ev100))
+            # The engine's bias is a compensation of pow(2, bias): positive brightens. ev100 is a target,
+            # where higher is darker, so it is negated. (It was passed as it was until capture_scene got a
+            # view state: ev100=-4 then gave a black frame here, mean luma 0.1, and +4 a lit one, 65.)
+            settings.set_editor_property("auto_exposure_bias", -float(ev100))
             comp.set_editor_property("post_process_settings", settings)
         start = unreal.SystemLibrary.get_frame_count()
         deadline = time.monotonic() + float(timeout_s)
@@ -4140,6 +4144,60 @@ def mapping_context_priority(subsystem, ctx) -> Optional[int]:
         return int(found)
     except (TypeError, ValueError):
         return None
+
+
+def hit_info(result) -> Optional[dict]:
+    """A trace result as a dict of named fields, or None for a miss.
+
+    unreal.HitResult has no readable attributes in Python (hit.actor, hit[9], unpacking and
+    get_editor_property all raise), and a trace that hits nothing returns None, not a HitResult. This
+    accepts None, a HitResult, or a tuple that holds one ((bool, HitResult), where a false bool is a
+    miss, or line_trace_component's (location, normal, bone, HitResult)) and returns
+    HitResult.to_dict() plus "actor" and "component" (the same objects as "hit_actor" and
+    "hit_component"). "impact_point" is where the surface was touched; "location" is the centre of the
+    swept shape at that moment (the same point for a line trace).
+
+    Example:
+        h = vibeue.hit_info(unreal.SystemLibrary.sphere_trace_single(world, a, b, 10.0, ...))
+        if h: print(h["actor"].get_actor_label(), h["impact_point"])
+    """
+    if result is None or result is False:
+        return None
+    if isinstance(result, (tuple, list)):
+        if result and result[0] is False:
+            return None
+        result = next((r for r in result if isinstance(r, unreal.HitResult)), None)
+        if result is None:
+            return None
+    if not isinstance(result, unreal.HitResult):
+        raise TypeError("hit_info: not a trace result: {}".format(type(result).__name__))
+    info = dict(result.to_dict())
+    info["actor"] = info.get("hit_actor")
+    info["component"] = info.get("hit_component")
+    return info
+
+
+def line_trace(start, end, *, world=None, ignore=(), trace_complex: bool = True,
+               channel=None) -> Optional[dict]:
+    """One line trace in the editor world (or `world`): hit_info() of the result, None for a miss.
+
+    channel defaults to TraceTypeQuery.ECC_VISIBILITY (TRACE_TYPE_QUERY1 is its deprecated alias).
+    ignore is a list of actors to skip. trace_complex requests a complex (True) or simple (False)
+    collision query; the mesh's Collision Complexity setting determines the geometry that answers
+    it. A zero-width line can pass between two meshes at a seam: for a clearance or support check
+    sweep a shape (SystemLibrary.sphere_trace_single) and read it with hit_info().
+
+    Example:
+        h = vibeue.line_trace(unreal.Vector(x, y, 500), unreal.Vector(x, y, -500))
+        ground_z = h["impact_point"].z if h else None
+    """
+    world = world or unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    if world is None:
+        raise RuntimeError("line_trace: no editor world")
+    channel = channel or unreal.TraceTypeQuery.ECC_VISIBILITY
+    return hit_info(unreal.SystemLibrary.line_trace_single(
+        world, start, end, channel, bool(trace_complex), list(ignore),
+        unreal.DrawDebugTrace.NONE, True))
 
 
 def _split_asset_path(path: str):

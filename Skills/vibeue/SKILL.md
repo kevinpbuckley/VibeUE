@@ -19,9 +19,19 @@ call_tool(toolset_name="EditorToolset.EditorAppToolset", tool_name="StartPIE",
           arguments={"options": {"playMode": "PlayMode_InEditorFloating", "warmupSeconds": 2}})
 ```
 
-A bare toolset name (`"EditorAppToolset"`, `"AutomationTestToolset"`) is not found. Look a tool up with
-`search_symbols` (`kinds=["TOOL"]`) or `get_symbol(name="<toolset or full tool name>")` rather than
-`describe_toolsets`, which dumps every schema in the toolset.
+A bare toolset name (`"EditorAppToolset"`, `"AutomationTestToolset"`) is not found. Each of the four MCP
+tools wants its names in a different shape (checked on 5.9.0):
+
+| MCP tool | Names it takes | What comes back |
+|---|---|---|
+| `call_tool` | `toolset_name` = the toolset's full name, `tool_name` = the tool alone (`"ListWorlds"`; the joined name is accepted there too). The joined name in `tool_name` with NO `toolset_name` is refused: `Tool 'SceneCaptureToolset.SceneCaptureToolset.ListWorlds' not found` | The tool's result |
+| `describe_tools` | `tool_names`: full joined names, `<toolset full name>.<Tool>`. A shortened `PythonScriptingTools.execute_python` is `not found` | The full input and output schema of each tool: the smallest way to read one tool's arguments |
+| `describe_toolsets` | `toolset_names`: full toolset names | Tool names and descriptions. Schemas only with `include_schemas: true`, and then every schema in the toolset |
+| `list_toolsets` | none | Every toolset with its description: 137 toolsets and about 89,000 characters in one 5.9 project, which that session's MCP client did not pass on whole. Do not call it to find one tool |
+
+`read_me`, `execute_python`, `get_symbol` and `search_symbols` are tools OF the Python toolset below, not MCP
+tools of their own: `call_tool(tool_name="get_symbol")` with no toolset is `Tool 'get_symbol' not found`. Look a
+tool up with `search_symbols` (`kinds=["TOOL"]`) or `get_symbol(name="<toolset or full tool name>")`.
 
 **No editor attached, or reviewing code offline?** The same reference is on disk in the plugin:
 `docs/api/index.md` (`Plugins/VibeUE/docs/api/` in a project). One page per service (`<Name>Service.md`: every
@@ -78,14 +88,21 @@ pie = await call_tool("EditorToolset.EditorAppToolset.IsPIERunning")
 | `unrecognized parameter(s) [code]`, `Unable to import JSON value into property script` | The old `execute_python_code` shape | `arguments={"script": {"language": "Python", "content": "..."}}` |
 | `imports must be at the top level of the script` | An import inside a function / `if` / `try` | Move every import to the top |
 | `KeyError: 'returnValue'`, a KeyError listing fields | Unwrapping an envelope `call_tool` already removed, or a guessed field name | Use the value as returned; check field names with `get_symbol(name="<full tool name>")` |
-| `Toolset ... not found`, `ToolsetIsNotRegistered` | Short toolset name | Full name, e.g. `SceneCaptureToolset.SceneCaptureToolset` |
+| `Toolset ... not found`, `ToolsetIsNotRegistered` | Short toolset name | Full name, e.g. `SceneCaptureToolset.SceneCaptureToolset` (the error names the closest registered toolsets) |
+| `Tool '<Toolset>.<Tool>' not found` from `call_tool` | The joined name in `tool_name` and no `toolset_name` | Pass `toolset_name` and `tool_name` |
+| `Tool 'PythonScriptingTools.execute_python' not found` from `describe_tools` | A shortened toolset name | The full joined name, `editor_toolset.toolsets.python_scripting.PythonScriptingTools.execute_python` |
+| `Tool 'get_symbol' not found` (also `read_me`, `search_symbols`) | Called as an MCP tool of its own | `call_tool` with `toolset_name="editor_toolset.toolsets.python_scripting.PythonScriptingTools"` |
+| `No top-level class, function, toolset, tool, or tool struct named 'unreal.X'` | `unreal.` prefix in `get_symbol` | The bare name: `get_symbol(name="ViewportService.set_fov")` |
+| `search_symbols` ... `unrecognized parameter(s) [query]` | There is no `query` argument | `pattern` |
+| `'REGEX' is not a valid value for enum ApiSymbolMatch` | `match` says where to search, not how | `pattern` is always a regular expression; `match` is `NAME`, `SIGNATURE` or `DOCUMENTATION` |
 | `get_symbol` rejects `class_name` / `method_filter` | Old VibeUE discovery shape | `get_symbol(name="LandscapeService")` or `get_symbol(name="LandscapeService.import_heightmap")`; `search_symbols(pattern="landscape.*layer")` |
 
 **Discover before you write.** `search_symbols(pattern, kinds, match, accepts, returns)` searches the
 registered tools AND the whole `unreal` module of this editor session; `get_symbol(name=...)` returns one
 type (its editor properties, enum values and methods), member (`"Class.member"`), toolset or tool.
-Class names are top-level names without the `unreal.` prefix. Skills say which class and why; discovery
-gives the exact call.
+Class names are top-level names without the `unreal.` prefix. `pattern` is a case-insensitive regular
+expression; `match` chooses what it is matched against: the symbol's `NAME`, its `SIGNATURE` (the default)
+or also its `DOCUMENTATION`. Skills say which class and why; discovery gives the exact call.
 
 **No auto-save.** `execute_python` never saves for you (the old `auto_save` sweep and its
 `saved_packages` / `dirtied_packages` reply fields are gone). Save explicitly when you mean to:
@@ -268,7 +285,11 @@ only) handles the session, runs `py <file>`, `exec "<code>"`, `call <toolset> <t
 <key>`, retries a call refused for a slow task (it made no change) until `--busy-wait` runs out, and stops
 with exit code 3 and the dialog's title on a modal instead of looping. Pass `--project <project folder>` so
 it reads the health file above. Exit codes: 0 ok, 1 the call failed, 2 still busy, 3 modal, 4 no
-connection, 5 no reply within `--timeout` (do not resend: check `job_status` or the Output Log).
+connection, 5 no reply within `--timeout` (do not resend: check `job_status` or the Output Log). With
+`--project` and a local endpoint, exit 5 also prints one stderr line with the readings of that editor's
+health file (its age, the game-thread stall, the slow task, an open modal, the shader jobs), or says that no
+usable sample was found; a file counts only when its `mcpPort` is the endpoint's port with `mcpListening`
+true, its `pid` is running and it is under 20 s old.
 
 ```
 python Plugins/VibeUE/scripts/vibeue_client.py --port 8000 exec "unreal.SystemLibrary.get_engine_version()"
@@ -416,6 +437,9 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
 - `mapping_context_priority(subsystem, ctx)` returns the priority or None (priority 0 is common, so
   `bool()` of `has_mapping_context` is wrong). `canvas_slot` / `set_canvas_slot` edit a design-time
   `CanvasPanelSlot`.
+- `hit_info(result)` turns what a trace returned into a dict of named fields (`actor`, `component`,
+  `impact_point`, `distance`, ...) or None for a miss: a `HitResult` has no readable attributes.
+  `line_trace(start, end, ignore=[...])` runs one visibility trace in the editor world and returns that.
 - `exec_tool(toolset, tool, args)` / `exec_tool_await` call a tool from code that has no `call_tool` (a
   module, a tick callback): they fill missing optional arguments from the schema and decode the result.
   In a script, prefer `await call_tool(...)`.

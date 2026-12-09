@@ -12,7 +12,7 @@ Minimal emitter needs:
 
 > **Creating the emitter and adding its built-in modules/renderer is an engine `NiagaraToolsets`
 > operation** (create system / add emitter / add module / add renderer / compile). Discover the tools
-> with `describe_toolset("NiagaraToolsets.NiagaraToolset_System")` and call via `call_tool`. Stage
+> with `describe_toolsets` (`toolset_names: ["NiagaraToolsets.NiagaraToolset_System"]`) and call via `call_tool`. Stage
 > still matters: **SpawnRate is an EMITTER module → `EmitterUpdate`, NOT `ParticleUpdate`** (a
 > mis-staged SpawnRate compiles to an INVALID system).
 Once the emitter + modules exist, set the spawn rate with Epic's stack-input tool. Read the input's
@@ -198,7 +198,9 @@ Call it **once** at the end of a batch of graph edits — not after every node c
 
 ```python
 import unreal
-methods = unreal.SystemLibrary.get_function_names(unreal.NiagaraScratchPadService.static_class())
-# or via VibeUE:
-print(unreal.get_symbol("unreal.NiagaraScratchPadService"))
+[name for name in dir(unreal.NiagaraScratchPadService) if not name.startswith("_")]
 ```
+
+For signatures, call the Python toolset's `get_symbol` tool with `name="NiagaraScratchPadService"` (the bare
+name) or `name="NiagaraScratchPadService.<method>"`. Neither `unreal.get_symbol` nor
+`unreal.SystemLibrary.get_function_names` exists.
