@@ -39,6 +39,7 @@ half Epic's skills omit: playing, scrubbing and capturing a sequence in PIE. Cal
 |---|---|
 | `'MovieSceneObjectBindingID' object has no attribute 'guid'`, `Cannot nativize 'MovieSceneObjectBindingID' as 'Guid'` | A binding ID is an opaque struct (guid + sequence ID), neither a Guid nor a binding. Make one with `seq.get_binding_id(binding)` or `root_seq.get_portable_binding_id(dest_seq, binding)`; turn one back into a binding with `root_seq.resolve_binding_id(bid)` **(not run)**. |
 | `MovieSceneBindingProxy: Cannot find the requested movie scene binding` | The proxy points at nothing: `seq.find_binding_by_name` matches the internal name, not the display name; `convert_to_custom_binding` / `convert_to_spawnable` return NEW proxies; the sequence was recreated. Test `binding.is_valid()` and re-read `seq.get_bindings()` after any structural change. |
+| A spawnable call returns a proxy whose `is_valid()` is `False`, and nothing is raised (`lse.add_spawnable_from_class(seq, cls)`) | `seq` is not the sequence focused in Sequencer. With Sequencer closed nothing is logged; with another sequence focused the log says `AddSpawnableFromClass requires that the requested sequence <name> be open in the editor`. Open it and check before the call: `lib = unreal.LevelSequenceEditorBlueprintLibrary`, `lib.open_level_sequence(seq)`, `lib.get_focused_level_sequence() == seq`; test `binding.is_valid()` after it. `add_spawnable_from_instance` starts with the same check **(read in the source, not run unfocused)**. |
 | `Cannot nativize 'float' as 'MovieSceneTimeWarpVariant'` | An animation section's `params.play_rate` is a variant: `v = unreal.MovieSceneTimeWarpVariant(); v.set_fixed_play_rate(0.7)`; read with `v.to_fixed_play_rate()`. |
 | `MovieSceneEasingSettings: Failed to find property 'manual_ease_in_duration'` | The easing fields are not exposed: `section.set_ease_in_duration(ticks)` / `set_ease_out_duration(ticks)` **(not run)**. Tick-resolution frames, not display frames. |
 | `MovieSceneMarkedFrame ... 'frame_number' ... is read-only`, `no attribute 'comment'` | `seq.add_marked_frame_range_to_sequence(unreal.FrameNumber(s), unreal.FrameNumber(e), unreal.MovieSceneTimeUnit.DISPLAY_RATE, "label")`, or `m.set_editor_property("frame_number", ...)` then `seq.add_marked_frame_to_sequence(m, unit)`; comment by index with `seq.set_marked_frame_comment(i, text)` **(not run)**. |
@@ -100,10 +101,35 @@ Set the display rate first (`seq.set_display_rate(unreal.FrameRate(30, 1))`) and
   (`binding.add_track(cls)`, `binding.get_tracks()`). A **`MovieSceneObjectBindingID`** is only for places
   that store a reference: camera cut sections and runtime overrides.
 - `lse = unreal.get_editor_subsystem(unreal.LevelSequenceEditorSubsystem)`: its spawnable, camera and
-  bound-object calls need the sequence OPEN in Sequencer.
+  bound-object calls need the sequence OPEN in Sequencer and focused. Otherwise a spawnable call returns
+  an invalid proxy and raises nothing (section 1).
 - After changing a spawnable's live actor, `lse.save_default_spawnable_state(binding)` or the change is
   lost. Sequencer auto-adds tracks you did not ask for (lens tracks on a camera, light colour and intensity,
   Control Rig on a MetaHuman), keyed at class defaults, and they override the template: key or remove them.
+- **Read and key a spawnable's components on the spawned actor, never on its template.**
+  `binding.get_object_template().get_components_by_class(unreal.ActorComponent)` returns `[]` for every
+  template, as it does for any actor object outside a world: `unreal.new_object(cls)` lists none either.
+  The components are still there as subobjects: `unreal.find_object(None, template.get_path_name() + "."
+  + name)` finds each one, and its `get_owner()` is the template. A template made from a **class** holds
+  only the native components, so a Blueprint whose root comes from its component tree has no root at all.
+  A template made from an **instance** (`lse.add_spawnable_from_instance`) also holds the Blueprint's own
+  components. To list them, scrub to a frame where the actor is spawned (`lib.set_global_position(
+  unreal.MovieSceneSequencePlaybackParams(frame=unreal.FrameTime(unreal.FrameNumber(f)),
+  position_type=unreal.MovieScenePositionType.FRAME), unreal.MovieSceneTimeUnit.DISPLAY_RATE)`), take it with
+  `actor, = lib.get_bound_objects(seq.get_binding_id(binding))` and list the components there. To key one:
+  `cb = seq.add_possessable(component)`, `cb.set_parent(binding)`, then add the track to `cb`. A transform
+  key on such a child of a class spawnable evaluated.
+- **While scrubbing, a spawnable exists wherever its spawn section covers the frame, playback range or not.**
+  `track, = binding.find_tracks_by_type(unreal.MovieSceneSpawnTrack)`; its one section has one bool channel.
+  With an unbounded section and `True` keyed at 0, the actor was still spawned when the editor scrubbed to
+  the exclusive playback end, and past it. To remove it, end the section at the frame where it should be
+  gone (`section.set_range(0, f)`), or key it off there (`channel.add_key(unreal.FrameNumber(f), False,
+  time_unit=unreal.MovieSceneTimeUnit.DISPLAY_RATE)`). Use the last frame inside the playback range when it
+  must be gone before the end is reached. That is what the editor shows while scrubbing, and what a player
+  with `pause_at_end` keeps on its last frame until `player.stop()`. A player that plays to the end
+  without pausing cleans up the spawnables the sequence owns when it finishes, whatever the spawn
+  section says. An externally owned actor (`SpawnOwnership.EXTERNAL`) can outlive playback, and `stop()`
+  leaves it alive too.
 - **Stand-ins gameplay replaces:** author them as spawnables, convert to a replaceable binding and tag it;
   at run time `lsa.set_binding_by_tag("Tag", [actor], False)` before `play()`. An overridden spawnable is
   never spawned; a possessable placeholder stays rendered where it stands. Never let two tags in one
