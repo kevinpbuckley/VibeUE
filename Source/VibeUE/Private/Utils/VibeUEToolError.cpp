@@ -4,6 +4,7 @@
 
 #include "Kismet/KismetSystemLibrary.h"
 #include "Misc/OutputDeviceRedirector.h"
+#include "Misc/ScopeLock.h"
 #include "UObject/Stack.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVibeUEToolError, Log, All);
@@ -53,6 +54,7 @@ namespace VibeUE
 		{
 			return;
 		}
+		FScopeLock Lock(&Mutex);
 		if (Lines.Num() >= ToolErrorPrivate::MaxLines)
 		{
 			++Dropped;
@@ -68,6 +70,7 @@ namespace VibeUE
 
 	FString FToolFailureLog::Describe() const
 	{
+		FScopeLock Lock(&Mutex);
 		FString Text = FString::Join(Lines, TEXT("; "));
 		if (Dropped > 0)
 		{
