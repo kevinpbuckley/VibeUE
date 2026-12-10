@@ -205,7 +205,7 @@ vibeue.exec_tool(BT, "CompileBlueprint", {"blueprint": bp})
 print(vibeue.exec_tool(BT, "ListInterfaces", {"blueprint": bp, "includeInherited": True}))
 
 # A void interface member becomes an overridable EVENT; a value-returning one becomes a graph.
-vibeue.exec_tool(BT, "AddEvent", {"blueprint": bp, "eventName": "Interact", "position": [0, 0]})
+vibeue.exec_tool(BT, "AddEvent", {"blueprint": bp, "eventName": "Interact", "position": {"x": 0, "y": 0}})
 vibeue.exec_tool(BT, "AddFunctionGraph", {"blueprint": bp, "graphName": "GetDisplayName"})
 vibeue.exec_tool(BT, "CompileBlueprint", {"blueprint": bp})
 vibeue.exec_tool(AS, "SaveAsset", {"assetPath": "/Game/Blueprints/BP_Player"})

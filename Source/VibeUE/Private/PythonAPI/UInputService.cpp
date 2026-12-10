@@ -1375,38 +1375,6 @@ void UInputService::ShutdownInjectionHooks()
 }
 
 
-FString UInputService::InjectAction(const FString& ActionPath, float X, float Y, float Z, int32 PieInstance)
-{
-	// The PIE world's local player (PieInstance), not the first player controller
-	FString Code, Message;
-	int32 UsedInstance = PieInstance;
-	UEnhancedInputLocalPlayerSubsystem* Subsystem = VibeUEInputInjection::ResolvePieSubsystem(PieInstance, UsedInstance, Code, Message);
-	if (!Subsystem)
-	{
-		return InjectionErrorJson(Code, Message);
-	}
-	const UInputAction* Action = VibeUEInputInjection::LoadActionForPie(ActionPath);
-	if (!Action)
-	{
-		return InjectionErrorJson(TEXT("ACTION_NOT_FOUND"), FString::Printf(TEXT("Input Action not found: %s"), *ActionPath));
-	}
-
-	Subsystem->InjectInputForAction(Action, VibeUEInputInjection::MakeValue(Action, X, Y, Z), TArray<UInputModifier*>(), TArray<UInputTrigger*>());
-
-	TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
-	R->SetBoolField(TEXT("queued"), true);
-	R->SetStringField(TEXT("action"), Action->GetName());
-	R->SetStringField(TEXT("value_type"), UEnum::GetValueAsString(Action->ValueType));
-	TArray<TSharedPtr<FJsonValue>> Injected;
-	Injected.Add(MakeShared<FJsonValueNumber>(X));
-	Injected.Add(MakeShared<FJsonValueNumber>(Y));
-	Injected.Add(MakeShared<FJsonValueNumber>(Z));
-	R->SetArrayField(TEXT("injected"), Injected);
-	R->SetNumberField(TEXT("pie_instance"), UsedInstance);
-	R->SetStringField(TEXT("note"), TEXT("Queued for the next input tick and released on the tick after; nothing runs while this call blocks the game thread. Read the result in a later call, two or more frames on. To hold an action for a known time use the engine's InputToolset ApplyInput; to hold it until you say otherwise use start_injection."));
-	return InjectionOkJson(R);
-}
-
 FString UInputService::StartInjection(const FString& ActionPath, float X, float Y, float Z, int32 PieInstance)
 {
 	// An indefinite hold: continuous injection with no release ticker. ApplyInput covers every hold of

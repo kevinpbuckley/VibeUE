@@ -3,7 +3,8 @@
 """Run one Python script in a private, headless Unreal Editor and get its result back (UE 5.9, #720).
 
 Standard library only; runs under the engine's own python.exe
-(<Engine>/Binaries/ThirdParty/Python3/Win64/python.exe) as well as any Python 3.9+.
+(<Engine>/Binaries/ThirdParty/Python3/3.13/Win64/python.exe on UE 5.9.0, Python3/Win64/python.exe
+on the 5.9 previews) as well as any Python 3.9+.
 
     python run_isolated_editor.py --project C:/Proj/Proj.uproject --script check.py
            [--map /Game/Maps/Test] [--args key=value ...] [--timeout 600] [--port auto]

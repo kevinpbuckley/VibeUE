@@ -97,7 +97,7 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
 | Assets, UVs, PIE and engine settings | `asset-management`, `uv-mapping`, `engine-settings` |
 | PIE testing, profiling, frame rate | `pie-testing`, `profiling`, `frame-rate` |
 | Editor viewport camera and look | `viewport` |
-| Customizable Objects (Mutable) | `customizable-object` |
+| Customizable Objects (Mutable) | none: Epic's skill `/Script/MutableAgentSkills.MutableGraphEditingSkill` and toolset `CustomizableObjectEditor.CustomizableObjectScriptingSubsystem` |
 
 ## Launch, readiness, health
 

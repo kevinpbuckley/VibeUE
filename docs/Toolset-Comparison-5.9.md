@@ -698,3 +698,118 @@ works inside §6's scoping rule, not against it:
 - PIE-world actor spawning and RPC routing.
 - Trace analysis.
 - `deep_research` and `terrain_data`.
+## 8. The UE 5.9.0 release check (preview 2 → release)
+
+### Why this pass
+
+§0 to §7 were measured against the 5.9 previews. Epic shipped 5.9.0 (CL 61469031) with toolsets
+renamed, re-shaped, removed and added. This pass did two things: followed the changes that broke
+VibeUE's skills, and re-ran the §6 / §7 rule (*a direct Epic tool, or at most two Epic calls that
+fully reproduce a tool, is a duplicate; partial coverage is not*) against what the release added.
+
+### Method
+
+1. **Static diff** of Epic's tool surface between the engine tags `5.9.0-preview-2` and
+   `5.9.0-release`: `AICallable` / `AIRuntimeCallable` in C++ and `tool_call` in Python, plus every
+   toolset plugin descriptor.
+2. **A clean build** of VibeUE against the installed release (`RunUAT BuildPlugin`), then a blank
+   host project with only VibeUE, `ModelContextProtocol` and `ToolsetRegistry` enabled, driven over
+   MCP. The live index of that host: **2913 tools in 151 toolsets**, 556 of them VibeUE's in 31
+   toolsets before this pass.
+3. **Every verdict below was decided by running both sides** in that host on a scratch asset: the
+   VibeUE tool and the Epic route, then reading the result back with the other side's reader. No
+   verdict rests on a tool's description.
+
+### What the release changed under VibeUE
+
+| Change in 5.9.0 | Effect on VibeUE |
+|---|---|
+| `ConsoleToolset` plugin removed; its tools are `Engine.ConsoleSubsystem` and `Engine.LogSubsystem` | plugin dependency dropped; every skill renamed |
+| `WidgetAnimationToolset` plugin removed; widget animation is part of `UMGEditor.WidgetBlueprintEditorSubsystem` | plugin dependency dropped; skills renamed |
+| `BlueprintToolset.FindNodeTypes` / `FindNodeCategories` removed; `CreateNode` and `GetNodeTypePins` take a node **reference** (`FindNodeReferences`, `FindReferencesForPaletteEntry`), not a palette type id | `blueprint-graphs` rewritten around references; positions are `{"x", "y"}` objects, an array is refused |
+| `BlueprintToolset.AddVariable` takes `variableName` (was `name`) | skills corrected |
+| `InputToolset.ApplyInput` / `IsInputApplied` take one `request` object | skills and `InputService` comments corrected |
+| The engine's Python moved to `Engine/Binaries/ThirdParty/Python3/3.13/Win64` | script comments and `pie-testing` corrected |
+| `AllToolsets` (enabled by default) gained `AnimBlueprintToolset`, `MutableAgentSkills`, `ShellToolset`, `WidgetExecutor` | two of them make VibeUE services duplicates, below |
+
+`ShellToolset` (`RunShellCommand`, `RunProcess`) is therefore **on by default** in every 5.9.0
+project whose `AllToolsets` plugin is enabled, although its own descriptor says disabled by
+default. VibeUE neither depends on it nor routes to it.
+
+### Live checks that decided verdicts
+
+- **Mutable.** `CustomizableObjectEditor.CustomizableObjectScriptingSubsystem` (78 tools, registered
+  by default) built the same minimal compilable object VibeUE's skill documents (Skeletal Mesh →
+  Section → Make V2 → Object Make → Component → Base Object) with `CreateCustomizableObject`,
+  `AddNode`, `AddLink` and `CompileCustomizableObject` (`result: Success`), then a float parameter,
+  property edits, node and link removal, a group and a child object attached, detached and
+  re-attached. VibeUE's reader saw the same graph. Epic also ships a skill for it
+  (`/Script/MutableAgentSkills.MutableGraphEditingSkill`). Nothing VibeUE's 17 tools did was
+  missing; Epic's refuse a type-mismatched link and an unknown property with the valid list.
+- **Animation Blueprint graphs.** One `AnimBlueprintDslToolset.Write` created a state machine with
+  an entry, three states with sequence players, a conduit and six transitions (comparison, bool,
+  inverted bool, automatic and always-true rules, crossfade and priority), plus a Slot, a cached
+  pose pair and a Modify Bone driven by a variable. It compiled, and VibeUE's readers agreed on
+  every state, transition and rule type. `Edit` then changed blend time and mode, the entry state
+  and a priority, removed a transition, added a state, set the automatic trigger time and cleared a
+  rule. `Schema` gave the pins of every node type VibeUE had a creator for (blend by bool / int,
+  layered blend, Two Bone IK, blend space player). A bad write changed nothing.
+- **What the DSL does not give.** `ObjectToolset.GetProperties` on an Animation Blueprint reference
+  resolves to the class default object, so `TargetSkeleton` and the preview mesh cannot be read:
+  `GetSkeleton` / `GetPreviewMesh` stay. `AssetToolset.GetAssetClass` answers `ABP_X_C`, not "is an
+  Animation Blueprint": `IsAnimBlueprint` stays. A transition written `(rule false)` compiles with
+  only a warning: `ValidateStateMachine` names it, and stays. `BlueprintToolset.GetGraph` resolves
+  the AnimGraph, a machine and a state by name and `EditorAppToolset.ShowObject` opens them, but
+  every transition rule graph is named `Transition`: `OpenTransition` stays.
+- **Blackboard key rename.** `unreal.BlackboardEditingSubsystem.rename_key` renamed a key and
+  **re-pointed** the Behavior Tree selector bound to it (checked with VibeUE's reference sweep:
+  empty on the old name, present on the new). VibeUE's `RenameBlackboardKey` renamed the key and
+  left the selector on the stale name, reporting it. The subsystem never creates a toolset
+  registration, so it is Python-only, which is how VibeUE's services are called anyway.
+- **One-tick input tap.** `ApplyInput` with `durationSeconds: 0` held an action for one tick and
+  reported `heldTicks`, `handledTicks` and `bHasHandler`; `InjectAction` queued the same tap and
+  reported nothing about whether a handler ran.
+- **Timelines: not a duplicate.** `BlueprintToolset.AddTimeline` creates an empty timeline, and the
+  graph DSL writes its length and its float and event tracks. It has no vector or colour tracks, no
+  key interpolation, no per-key edit and no rename; a `(tracks ...)` rewrite replaces every key of
+  the tracks it names; autoplay and loop set through `ObjectToolset` on the template do not reach
+  the node's mirrored flags. All 16 timeline tools stay, and the `blueprint-graphs` skill now says
+  where the engine's route ends.
+- **`SkeletonService.GetBoneTransform`: not a duplicate.** It takes a Skeleton asset; Epic's
+  `GetReferencePoseBoneTransform` takes a mesh only.
+
+### Results
+
+| Service | AI tools before → after | Cut (→ Epic replacement) | Kept, and why |
+|---|---|---|---|
+| `CustomizableObjectService` | 17 → 0 (service, skill and docs deleted) | all (→ `CustomizableObjectEditor.CustomizableObjectScriptingSubsystem`, with Epic's own skill) | — |
+| `AnimGraphService` | 40 → 6 | `AddStateMachine`, `AddState`, `AddConduit`, `AddTransition`, `RemoveState`, `RemoveTransition`, `SetEntryState`, `SetTransitionPriority`, `SetTransitionBlend`, `SetTransitionRuleFromBool`, `SetTransitionRuleComparison`, `SetTransitionRuleAutomatic`, `ClearTransitionRule`, `SetStateAnimation`, `BuildStateMachine`, `AddSequencePlayer`, `AddBlendSpacePlayer`, `AddSlotNode`, `AddModifyBoneNode`, `ConnectAnimNodes`, `ConnectToOutputPose`, `DisconnectAnimNode`, `SetSequencePlayerAsset`, `SetBlendSpaceAsset`, `GetNodeAnimationAsset`, `ListGraphs`, `ListStateMachines`, `ListStatesInMachine`, `GetStateTransitions`, `GetStateMachineInfo`, `GetStateInfo` (→ `AnimBlueprintDslToolset` `Read` / `Write` / `Edit`); `OpenAnimGraph`, `OpenAnimState`, `FocusNode` (→ `BlueprintToolset.GetGraph` / `FindNodes` + `EditorAppToolset.ShowObject`). The seven helpers §7 demoted (`AddBlendByBool`, `AddBlendByInt`, `AddLayeredBlend`, `AddSaveCachedPose`, `AddUseCachedPose`, `AddTwoBoneIKNode`, `GetOutputPoseNodeId`) are deleted: the GUID-keyed connect tools they served are gone | `ValidateStateMachine`, `GetUsedAnimSequences`, `GetSkeleton`, `GetPreviewMesh`, `IsAnimBlueprint`, `OpenTransition` (see the live checks) |
+| `BlackboardService` | 2 → 1 | `RenameBlackboardKey` (→ `unreal.BlackboardEditingSubsystem.rename_key`) | `FindBlackboardKeyReferences`: no engine tool lists the selectors bound to a key |
+| `InputService` | 21 → 20 | `InjectAction` (→ `InputToolset.ApplyInput`, `durationSeconds: 0`) | `StartInjection` / `StopInjection`: a hold whose release is decided in a later call |
+| `BlueprintService` (timelines), `SkeletonService`, and every other service | unchanged | — | re-checked against the release; partial coverage only |
+
+**Totals:** 556 → **503** VibeUE MCP tools, 31 → **30** toolsets, in the release host. About 6,900
+lines of C++ removed. `AnimBlueprintToolset` is a new optional plugin dependency, because the
+`animation-blueprint` skill routes to it.
+
+### What turned out wrong, and why it matters
+
+- **§7's "AnimBP state machines and GUID-keyed graph wiring" and "Mutable / Customizable Objects"
+  are no longer VibeUE-only.** Both were true for the previews and both ended with the release.
+  "VibeUE-only" is a statement about one engine build; it has to be re-run on each.
+- **VibeUE's blackboard rename was the worse tool all along.** It told the caller which selectors
+  it had broken; Epic's fixes them. The README described it as "renaming a blackboard key with BT
+  selector fix-ups", which it never did.
+- **A first estimate of "four or five timeline tools to trim" was wrong.** It came from reading
+  Epic's tool descriptions. Running them showed whole-set track writes and no interpolation, so
+  none was cut.
+
+### What remains VibeUE-only (as of 5.9.0)
+
+§7's list, less its Mutable and AnimBP lines, plus what this pass re-verified:
+
+- Animation Blueprints: the state-machine lint, sequence usage, skeleton and preview-mesh lookup,
+  opening a transition rule graph.
+- Blackboards: the key reference sweep.
+- Blueprint timelines beyond an empty timeline and whole-set float / event tracks.
+- Input: indefinite action holds.

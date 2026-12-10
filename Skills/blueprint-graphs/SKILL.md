@@ -108,7 +108,7 @@ def ref(p):
 bp = ref("/Game/BP/BP_Door")
 graph = vibeue.exec_tool(BT, "GetGraph", {"blueprint": bp, "graphName": "EventGraph"})
 node  = vibeue.exec_tool(BT, "CreateNode",
-                         {"graph": graph, "reference": "KismetSystemLibrary.PrintString", "pos": [400, 0]})
+                         {"graph": graph, "reference": "KismetSystemLibrary.PrintString", "pos": {"x": 400, "y": 0}})
 ```
 
 ### ⚠️ No Blueprint edits during Play-In-Editor
@@ -295,14 +295,21 @@ name, category path, keywords and reference, ignoring case and spaces — or, wh
 entry, `FindReferencesForPaletteEntry(Graph, "Development|Print String")`. Each match carries
 `reference`, `paletteName`, `category` and `owner`.
 
-`CreateNode` does not make entry points or timelines: events are `AddEvent`, timelines are
-`AddTimeline`, and add-component nodes come only from a DSL `Write`.
+`CreateNode` does not make entry points or timelines: events are `AddEvent` (a bare
+`ReceiveBeginPlay`, the `entry self.ReceiveBeginPlay` reference a search returns, or
+`Custom|MyEvent` for a new custom event), timelines are `AddTimeline`, and add-component nodes come
+only from a DSL `Write`.
+
+**Positions are objects, not arrays.** `pos` (`CreateNode`, `SetNodePosition`) and `position`
+(`AddEvent`) are `FIntPoint`: pass `{"x": 400, "y": 0}` (or `unreal.IntPoint(400, 0)` inside
+`execute_python`). `[400, 0]` is refused with "Unable to import JSON value that is neither string
+nor object into IntPoint property".
 
 > **Changed in the 5.9.0 release.** Preview builds had a second naming system, palette **type ids**
 > (`Development|PrintString`, `AddEvent|EventBeginPlay`), found with `FindNodeTypes` /
 > `FindNodeCategories` and passed to `CreateNode` as `typeId`. Those two tools are gone, `CreateNode`
 > and `GetNodeTypePins` take `reference`, and the `declaringClass` argument no longer exists. A call
-> that still sends `typeId` fails with "unrecognized parameter(s)".
+> that still sends `typeId` fails with "Missing required param(s) ['reference']", and `FindNodeTypes` with "Unknown tool".
 
 ### Pin-name rules (still true, and they apply to `ConnectPins` / `SetPinValue`)
 
@@ -493,8 +500,21 @@ on-disk asset is already current.
 
 ### Timelines (16 tools)
 
-A Timeline is a `UK2Node_Timeline` node **plus** a `UTimelineTemplate` on the Blueprint, and no
-engine tool touches a `UTimelineTemplate`. The full CRUD — `add_timeline`, `modify_timeline`,
+A Timeline is a `UK2Node_Timeline` node **plus** a `UTimelineTemplate` on the Blueprint. The
+engine reaches part of it since UE 5.9.0, and VibeUE's tools stay for the rest:
+
+| Job | Engine (5.9.0) | VibeUE |
+|---|---|---|
+| Create an empty timeline by name | `BlueprintToolset.AddTimeline(blueprint, graph, name)` | `add_timeline` (also sets length, autoplay, loop) |
+| Length; float and event tracks | graph DSL: ``(tracks :length 2.0 (float `Alpha` (0.0 0.0) (2.0 1.0)) (event `Halfway` 1.0))`` on the timeline node | the `add_timeline_*_track` / `add_timeline_*_key` tools |
+| Vector and colour tracks, key interpolation, one key at a time, rename a track, clear a track | none | yes |
+| Autoplay / loop | `ObjectToolset.SetProperties` on `<Asset>.<Asset>_C:<Name>_Template` sets the template only; the node's own flags stay as they were | `modify_timeline` sets both |
+
+**Hazard:** the DSL writes a timeline's tracks as one whole set. Rewriting `(tracks ...)` replaces
+every key of every track it names, and it cannot spell vector or colour tracks or interpolation:
+do not round-trip a timeline through the DSL when it has any of those. Use the VibeUE tools.
+
+The full VibeUE CRUD — `add_timeline`, `modify_timeline`,
 `remove_timeline`, `get_timelines`, the four `add_timeline_*_track`, the four `add_timeline_*_key`,
 `remove_timeline_key`, `remove_timeline_track`, `rename_timeline_track`,
 `clear_timeline_track_keys` — is documented with signatures, pin names and sentinels in
@@ -584,7 +604,10 @@ Load the matching file from this same folder:
   local reference. `null` clears such a pin.
 - Script-baked BP-CDO `TArray<TSubclassOf<...>>` defaults can be LOST on editor reload — read them
   back after a restart to confirm they persisted.
-- `ListGraphs` legitimately returns `[]` for Anim Blueprints — use `AnimGraphService.list_graphs`.
+- `ListGraphs` on an Animation Blueprint lists its AnimGraph, every state machine, state and
+  transition graph too. All transition rule graphs are named `Transition`, so `GetGraph` cannot pick
+  one by name; read and write those graphs with `AnimBlueprintToolset.AnimBlueprintDslToolset`
+  (the `animation-blueprint` skill).
   A Blueprint can hold several graph objects with the same `GraphName`; name-keyed code must reject
   the ambiguity rather than overwrite, and `FBlueprintGraphInfo.GraphPath` disambiguates.
 - Everything returning empty across a long session is usually a stale editor session, not a

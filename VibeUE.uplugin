@@ -154,6 +154,11 @@
 			"Name": "GASToolsets",
 			"Enabled": true,
 			"Optional": true
+		},
+		{
+			"Name": "AnimBlueprintToolset",
+			"Enabled": true,
+			"Optional": true
 		}
 	]
 }

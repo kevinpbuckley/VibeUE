@@ -16,20 +16,19 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | Class | MCP toolset | Methods | Tools | Summary |
 |---|---|---|---|---|
 | [ActorService](ActorService.md) | `VibeUE.ActorService` | 3 | 3 | Actor Service - one capability the engine's toolsets and Python do not expose. |
-| [AnimGraphService](AnimGraphService.md) | `VibeUE.AnimGraphService` | 47 | 40 | Animation Graph service exposed directly to Python. |
+| [AnimGraphService](AnimGraphService.md) | `VibeUE.AnimGraphService` | 6 | 6 | Animation Blueprint checks that the engine's own tools do not give. |
 | [AnimMontageService](AnimMontageService.md) | `VibeUE.AnimMontageService` | 55 | 54 | Animation Montage service exposed directly to Python. |
 | [AnimSequenceService](AnimSequenceService.md) | `VibeUE.AnimSequenceService` | 76 | 76 | Animation Sequence service exposed directly to Python. |
 | [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 8 | 5 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
 | [BehaviorTreeService](BehaviorTreeService.md) | `VibeUE.BehaviorTreeService` | 1 | 1 | Behavior Tree Service - one repair capability the engine does not provide. |
-| [BlackboardService](BlackboardService.md) | `VibeUE.BlackboardService` | 2 | 2 | Read and author Blackboard (UBlackboardData) assets. |
+| [BlackboardService](BlackboardService.md) | `VibeUE.BlackboardService` | 1 | 1 | One read on Blackboard (UBlackboardData) assets that the engine's tools do not give: which Behavior Tree nodes are bound to a key. |
 | [BlueprintService](BlueprintService.md) | `VibeUE.BlueprintService` | 19 | 19 | Blueprint Service - Timelines, macro graphs, a layout audit and an editor refresh. |
-| [CustomizableObjectService](CustomizableObjectService.md) | `VibeUE.CustomizableObjectService` | 17 | 17 | Read, author and compile Mutable Customizable Object graphs. |
 | [EngineSettingsService](EngineSettingsService.md) | none | 3 | 0 | Engine Settings Service - two Python-only PIE helpers. |
 | [EnvQueryService](EnvQueryService.md) | `VibeUE.EnvQueryService` | 2 | 2 | Environment Query Service - the two EQS capabilities the engine does not provide. |
 | [FabPreviewService](FabPreviewService.md) | `VibeUE.FabPreviewService` | 4 | 3 | See what Fab content looks like, as real images: the companion of the engine's FabToolset (SearchFabMyLibrary / SearchFabListings / InstallFabListing), which reports a listing's picture only as a thumbnailUrl and says nothing about what an ... |
 | [FoliageService](FoliageService.md) | `VibeUE.FoliageService` | 14 | 14 | Foliage service exposed directly to Python. |
 | [GameplayTagService](GameplayTagService.md) | `VibeUE.GameplayTagService` | 2 | 2 | Gameplay Tag Service - the Python FGameplayTag escape hatch, and nothing else. |
-| [InputService](InputService.md) | `VibeUE.InputService` | 21 | 21 | Input Service - Enhanced Input ASSET authoring, plus action injection into PIE. |
+| [InputService](InputService.md) | `VibeUE.InputService` | 20 | 20 | Input Service - Enhanced Input ASSET authoring, plus action injection into PIE. |
 | [LandscapeMaterialService](LandscapeMaterialService.md) | `VibeUE.LandscapeMaterialService` | 19 | 13 | Landscape material service exposed directly to Python. |
 | [LandscapeService](LandscapeService.md) | `VibeUE.LandscapeService` | 78 | 77 | Landscape Service |
 | [MapBlockoutService](MapBlockoutService.md) | `VibeUE.MapBlockoutService` | 19 | 19 | UMapBlockoutService — procedural FPS-map blockout from a VibeUE landscape. |

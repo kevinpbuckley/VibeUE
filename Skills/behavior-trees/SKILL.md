@@ -1,7 +1,7 @@
 ---
 name: behavior-trees
 display_name: Behavior Trees, Blackboards & EQS
-description: Author Behavior Trees, Blackboards and Environment Queries with Unreal 5.9's own AIModuleToolset (composites, tasks, decorators, services, blackboard keys, EQS options and tests), plus the five capabilities the engine lacks that VibeUE still provides (BT graph repair, blackboard key rename and reference sweep, EQS run and EQS graph repair). Use when the user asks to build a Behavior Tree, add BT nodes or decorators, bind blackboard keys, author a blackboard, rename a blackboard key, or repair a BT whose graph shows up empty.
+description: Author Behavior Trees, Blackboards and Environment Queries with Unreal 5.9's own AIModuleToolset (composites, tasks, decorators, services, blackboard keys, EQS options and tests), plus the four capabilities the engine lacks that VibeUE still provides (BT graph repair, blackboard key reference sweep, EQS run and EQS graph repair). Use when the user asks to build a Behavior Tree, add BT nodes or decorators, bind blackboard keys, author a blackboard, rename a blackboard key, or repair a BT whose graph shows up empty.
 vibeue_classes:
   - BehaviorTreeService
   - BlackboardService
@@ -29,7 +29,7 @@ keywords:
 # Behavior Trees & Blackboards
 
 **The engine owns this domain.** UE 5.9 ships `AIModuleToolset.BehaviorTreeToolset` (25 tools) for
-Behavior Tree and Blackboard authoring. Use it via `call_tool`. VibeUE keeps only three things it
+Behavior Tree and Blackboard authoring. Use it via `call_tool`. VibeUE keeps only two things it
 cannot do.
 
 Enable the **AIModuleToolset** plugin if `list_toolsets` does not show it.
@@ -54,6 +54,16 @@ Enable the **AIModuleToolset** plugin if `list_toolsets` does not show it.
 | Blackboard key CRUD | `AddBlackboardKey`, `RemoveBlackboardKey` |
 | List keys / keys a node may use | `GetBlackboardKeyNames`, `GetAllowedBlackboardKeys` |
 | Point a node's key selector at a key | `SetNodeBlackboardKey` |
+| **Rename a key** (and re-point every selector bound to it) | `unreal.BlackboardEditingSubsystem.rename_key` from `execute_python` (not an MCP tool; see below) |
+
+Argument shapes that are easy to get wrong (run on UE 5.9.0):
+
+- `CreateBehaviorTree` / `CreateBlackboardData`: `folderPath` is an object, `{"path": "/Game/AI"}`,
+  plus `assetName`. They return nothing when the asset already exists.
+- `AddBlackboardKey`: `blackboard`, `keyName`, and `keyType` as a class reference,
+  `{"refPath": "/Script/AIModule.BlackboardKeyType_Vector"}`.
+- `SetNodeBlackboardKey`: `node` is the **runtime node** from `GetNodeInstance`, not the graph node
+  `AddTask` returned; then `selectorPropertyName` (`"BlackboardKey"`) and `keyName`.
 
 | Want | Other engine toolset |
 |---|---|
@@ -69,7 +79,7 @@ Enable the **AIModuleToolset** plugin if `list_toolsets` does not show it.
 > `AssetToolset.SaveAsset` — that is what turns the editor graph into the runtime tree. VibeUE's old
 > `compile_and_save` was a convenience over exactly this and is gone.
 
-## What VibeUE still provides (three tools)
+## What VibeUE still provides (two tools)
 
 Everything else on `BehaviorTreeService` and `BlackboardService` was cut on the 5-9 branch because
 the engine covers it.
@@ -92,19 +102,12 @@ asset's graph as a side effect of an unrelated edit is the kind of unrequested w
 prevent. It refuses when there is nothing to repair (no runtime tree, or a graph that already has
 nodes under its root) and logs the before/after node counts.
 
-### `BlackboardService.rename_blackboard_key(asset_path, old, new)`
-
-Epic has eight rename tools but none for a blackboard key, and a rename has to fix up every BT node
-selector bound to the old name. Returns a plain empty array on an unreferenced success; a refusal is
-a **single entry prefixed `"ERROR: "`** — a shape a real reference can never take, since a real one
-is always `"<btPath>:<node>.<property>"`. It refuses an inherited key, a missing key, and a
-collision with an existing name.
-
 ### `BlackboardService.find_blackboard_key_references(asset_path, key_name)`
 
 Read-only: every BT node key selector bound to that key, across every Behavior Tree whose blackboard
 is this asset *or inherits from it*, formatted `"<btPath>:<node>.<property>"`. This is the question
-to ask **before** deciding to rename or remove a key. Same `"ERROR: "` convention on failure.
+to ask **before** deciding to rename or remove a key. A failure is a **single entry prefixed
+`"ERROR: "`**, a shape a real reference can never take.
 
 ```python
 import unreal
@@ -112,6 +115,29 @@ refs = unreal.BlackboardService.find_blackboard_key_references("/Game/AI/BB_Zomb
 for r in refs:
     print(r)   # /Game/AI/BT_Zombie:Chase.BlackboardKey
 ```
+
+### Renaming a key is the engine's (UE 5.9.0)
+
+VibeUE's `rename_blackboard_key` was removed. It renamed the key and returned the selectors it had
+just broken; the engine's rename re-points them:
+
+```python
+import unreal
+board = unreal.load_asset("/Game/AI/BB_Zombie")
+unreal.BlackboardEditingSubsystem.rename_key(board, "TargetLoc", "Goal")
+
+# Both the blackboard and every Behavior Tree it re-pointed are now dirty and unsaved: save them.
+left = list(unreal.BlackboardService.find_blackboard_key_references("/Game/AI/BB_Zombie", "TargetLoc"))
+moved = list(unreal.BlackboardService.find_blackboard_key_references("/Game/AI/BB_Zombie", "Goal"))
+```
+
+- It is a Python call only: `BlackboardEditingSubsystem` is not registered as an MCP toolset, so
+  `call_tool` cannot reach it.
+- A key that is not on the board or its parent chain raises
+  (`RenameKey: key 'Nope' not found in blackboard ... Its keys: ...`).
+- The re-pointing was checked with the Behavior Tree loaded in the editor. Run
+  `find_blackboard_key_references` on the old name afterwards whatever the case: an empty list means
+  nothing was left behind.
 
 ## Typical flow
 
@@ -122,8 +148,8 @@ for r in refs:
    key selectors (engine).
 5. `AssetToolset.SaveAsset` — this compiles the tree (engine).
 6. If the asset ever opens blank, `repair_graph_from_runtime_tree` (VibeUE).
-7. Before renaming or deleting a key, `find_blackboard_key_references`, then
-   `rename_blackboard_key` (VibeUE).
+7. Before renaming or deleting a key, `find_blackboard_key_references` (VibeUE), then
+   `unreal.BlackboardEditingSubsystem.rename_key` (engine, Python) and save what it dirtied.
 
 
 ## Environment Queries (EQS) — same split
@@ -172,9 +198,7 @@ for a sparse graph, lays out, commits and saves. Empty string on success, else t
 ## Gotchas
 
 - A BT edited only through tool calls is not compiled until it is **saved**. Save before testing.
-- `rename_blackboard_key` and `find_blackboard_key_references` return `["ERROR: ..."]` rather than
-  raising. Check the first entry before treating the array as references.
-- A key that lives on a **parent** blackboard cannot be renamed through the child — the rename is
-  refused. Edit the parent asset.
+- `find_blackboard_key_references` returns `["ERROR: ..."]` rather than raising. Check the first
+  entry before treating the array as references.
 - Running a Behavior Tree is gameplay: start PIE with `EditorAppToolset.StartPIE` and inspect the
   live actor from `execute_python`.

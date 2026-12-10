@@ -1,7 +1,7 @@
 ---
 name: animation-blueprint
 display_name: Animation Blueprints
-description: Navigate, inspect, and author Animation Blueprints — state machines, states, transitions, and transition rules (AnimGraphService). Use when the user asks to create or edit an Animation Blueprint/AnimBP, add a state machine or states, wire transitions between states, set a state's animation, or inspect AnimGraph structure.
+description: Read, author and check Animation Blueprints — AnimGraph nodes, state machines, states, conduits, transitions and transition rules — with the engine's Animation Blueprint graph DSL, plus VibeUE's state-machine lint and asset lookups (AnimGraphService). Use when the user asks to create or edit an Animation Blueprint/AnimBP, add a state machine or states, wire transitions between states, set a state's animation, drive a bone, or inspect AnimGraph structure.
 vibeue_classes:
   - AnimGraphService
   - AssetDiscoveryService
@@ -30,306 +30,80 @@ keywords:
 > there is no `vibeue-skills-manager` tool. Run VibeUE services with `execute_python`
 > (`unreal.AnimGraphService.<method>()`); reach engine toolsets with `call_tool`.
 
-> An AnimBP **is a Blueprint**. The state-machine/AnimGraph authoring here is VibeUE
-> `AnimGraphService` (40 AI tools). Its `get_parent_class` is gone -- use
-> `BlueprintToolsets.BlueprintToolset.GetParent`. `add_blend_by_bool`, `add_blend_by_int`,
-> `add_layered_blend`, `add_use_cached_pose`, `add_save_cached_pose`, `add_two_bone_ik_node` and `get_output_pose_node_id`
-> are still callable from Python (they return the node GUIDs `connect_anim_nodes` takes) but are no
-> longer AI tools: the engine's `BlueprintToolset.CreateNode` (palette type ids such as
-> `Animation|Blends|BlendPosesbybool`, `Animation|Blends|BlendPosesbyint`,
-> `Animation|Blends|Layeredblendperbone`, `Animation|SkeletalControls|TwoBoneIK`,
-> `Animation|CachedPoses|Usecachedpose'<CacheName>'`, `Animation|CachedPoses|NewSavecachedpose...` then `await call_tool("EditorToolset.ObjectToolset.SetProperties", instance=<node ref from CreateNode>, values='{"CacheName": "..."}')` -- `values` is a JSON STRING, and `CreateNode` returns the node as an object reference you pass straight in as `instance`) and `FindNodes` (nodeClass
-> `AnimGraphNode_Root`) cover them. Everything else about it as a Blueprint is the engine's:
-> `BlueprintToolsets.BlueprintToolset` owns variables, components, interfaces, events, function
-> graphs, node CRUD and compiling (`AddVariable`, `AddObjectVariable`, `AddStructVariable`,
-> `ListVariables`, `GetVariableTooltip`/`SetVariableTooltip` and the other flag accessors,
-> `AddFunctionGraph`, `AddEvent`, `CompileBlueprint`, ...), and
-> `BlueprintToolsets.BlueprintDslToolset` reads and writes whole graphs as DSL. Both are C++
-> toolsets, so their tool names are **PascalCase** and they are reached with `call_tool`, never as
-> `unreal.BlueprintToolset.*`.
->
-> VibeUE's `BlueprintService` is down to 19 tools: all the Timeline ones, plus `CreateMacroGraph`,
-> `AnalyzeGraphLayout` and `RefreshBlueprintEditor`. It no longer has `list_variables`,
-> `get_variable_info`, `set_variable_default_value`, `variable_exists`, components or overridable
-> functions -- those are the engine's now.
->
-> Bool fields on info structs drop the C++ `b` prefix in Python -- use `is_pure`, `is_output`,
-> `already_overridden` (NOT `b_is_pure`). `PythonizePropertyName` strips a leading `b` before an
-> uppercase letter, so a `bool bIsPure` UPROPERTY is read as `.is_pure`. Call `get_symbol` to
-> confirm field names rather than guessing.
+## Who does what (UE 5.9.0)
 
-## ⚠️ #1 GOTCHA — Transitions need a RULE or they NEVER fire
+| Job | Tool |
+|---|---|
+| Read or write the AnimGraph, a state machine, a state, a transition rule | Engine `AnimBlueprintToolset.AnimBlueprintDslToolset`: `Read`, `Write`, `Edit`, `Docs`, `Schema` |
+| Variables, event graph, functions, parent class, compile | Engine `BlueprintToolsets.BlueprintToolset` (`AddVariable`, `GetParent`, `CompileBlueprint`, ...) and `BlueprintDslToolset` for the event graph |
+| Open a graph, a state or a node in the editor | Engine `BlueprintToolset.ListGraphs` / `GetGraph` / `FindNodes`, then `EditorToolset.EditorAppToolset.ShowObject` |
+| Lint a state machine (no entry, inert transitions, states with no pose, unreachable states) | VibeUE `AnimGraphService.validate_state_machine` |
+| Every sequence the blueprint plays; its skeleton; its preview mesh; "is this an AnimBP" | VibeUE `get_used_anim_sequences`, `get_skeleton`, `get_preview_mesh`, `is_anim_blueprint` |
+| Open one transition's rule graph by its two state names | VibeUE `AnimGraphService.open_transition` |
 
-`add_transition()` only draws the arrow between two states. The transition's rule graph
-starts empty, which evaluates to **false**, so the transition is **inert** — the state
-machine will never move. You MUST set a rule on every transition:
+`AnimGraphService` is six tools. Until UE 5.9.0 it had 40: `add_state_machine`, `add_state`,
+`add_transition`, `set_transition_rule_*`, `set_state_animation`, `build_state_machine`,
+`connect_anim_nodes`, `add_sequence_player`, `add_modify_bone_node`, `list_state_machines`,
+`list_states_in_machine`, `get_state_transitions`, `open_anim_graph`, `open_anim_state`, `focus_node`
+and the rest are **gone** (`AttributeError`). The engine's DSL does all of it in one call and reads
+it back as text. The table at the end maps each removed tool.
+
+The engine's toolsets are C++: tool names are **PascalCase**, arguments camelCase, and they are
+reached with `call_tool`, never as `unreal.AnimBlueprintDslToolset.*`. Call `Docs` once per session
+for the full language reference; this skill holds what was run and confirmed.
+
+## The DSL in one page
 
 ```python
 import unreal
-abp = "/Game/ABP_Character"
-BT  = "BlueprintToolsets.BlueprintToolset"
-abp_ref = {"refPath": abp + "." + abp.rsplit("/", 1)[-1]}   # engine tools need the OBJECT path
+D   = "AnimBlueprintToolset.AnimBlueprintDslToolset."
+BT  = "BlueprintToolsets.BlueprintToolset."
+abp = "/Game/Characters/ABP_Character"                       # package path for the DSL
+abp_ref = {"refPath": abp + "." + abp.rsplit("/", 1)[-1]}    # object path for BlueprintToolset
 
-# 1) Add the bool/float variable the rule reads, then COMPILE so it resolves.
-#    Variable creation + compile are ENGINE BlueprintTools (call_tool), not VibeUE.
-#    call_tool takes ONE full "Toolset.Tool" name plus camelCase keyword arguments, and must be awaited.
-await call_tool(BT + ".AddVariable", blueprint=abp_ref, variableName="bIsDead", typeName="bool")
-await call_tool(BT + ".CompileBlueprint", blueprint=abp_ref)
-
-# 2) Draw the transition (VibeUE AnimGraphService)
-unreal.AnimGraphService.add_transition(abp, "Locomotion", "Idle", "Dead", 0.2)
-
-# 3) Give it a rule — THIS is what makes it fire
-unreal.AnimGraphService.set_transition_rule_from_bool(abp, "Locomotion", "Idle", "Dead", "bIsDead")
+r = await call_tool(D + "Read", assetPath=abp)               # {"dsl": "...", "revision": "..."}
+r["dsl"]
 ```
 
-Rule options:
-- `set_transition_rule_from_bool(abp, machine, src, dst, bool_var, invert=False)`
-- `set_transition_rule_comparison(abp, machine, src, dst, float_var, op, value)` — op ∈ `greater/less/greater_equal/less_equal/equal/not_equal`
-- `set_transition_rule_automatic(abp, machine, src, dst, trigger_time=-1.0)` — fires when the source state's animation is (almost) finished; perfect for one-shots (attack→idle)
-- `clear_transition_rule(...)` — non-destructively reset a rule
+A new Animation Blueprint reads as one form:
 
-After authoring, **always** run `validate_state_machine()` (see below) and compile.
-
-## Critical Rules
-
-### Opening Animation States
-
-Use `AnimGraphService` to navigate directly to states and graphs:
-
-```python
-import unreal
-
-# Open an AnimBP's main AnimGraph
-unreal.AnimGraphService.open_anim_graph("/Game/ABP_Character", "AnimGraph")
-
-# Open a specific state inside a state machine
-unreal.AnimGraphService.open_anim_state("/Game/ABP_Character", "Locomotion", "IdleLoop")
-
-# Open a transition rule
-unreal.AnimGraphService.open_transition("/Game/ABP_Character", "Locomotion", "Idle", "Walk")
+```
+(animgraph `AnimGraph`
+  (bind Root_0 (`Root`)))
 ```
 
-### ⚠️ State Machine Names
+- **Names are in backticks** (graph, machine, state, node type, property). Strings are in quotes.
+- `(bind Name (`NodeType` :`Property` value ...))` is one node. A pose input takes another bind's
+  name. `NodeType` is the node class without `AnimGraphNode_`: `Root`, `StateMachine`,
+  `SequencePlayer`, `BlendSpacePlayer`, `Slot`, `SaveCachedPose`, `UseCachedPose`, `ModifyBone`,
+  `TwoBoneIK`, `LocalToComponentSpace`, `ComponentToLocalSpace`, `BlendListByBool`,
+  `BlendListByInt`, `LayeredBoneBlend`, `LocalRefPose`, `StateResult`.
+- `Schema(assetPath, nodeType)` lists a node type's pose pins and properties. Use it instead of
+  guessing a pin name: `Slot` is `Source` + `SlotName`; `SequencePlayer` is `Sequence`, `PlayRate`,
+  `bLoopAnimation`; `BlendSpacePlayer` is `BlendSpace`, `X`, `Y`; `BlendListByBool` is `BlendPose_0`,
+  `BlendPose_1`, `bActiveValue`, `BlendTime`; `LayeredBoneBlend` is `BasePose`, `BlendPoses_0`,
+  `LayerSetup`, `BlendWeights`; `ModifyBone` and `TwoBoneIK` take `ComponentPose`.
+- `(`self.Speed`)` reads a variable of the Animation Blueprint. Expressions are prefix:
+  `(> (`self.Speed`) 5.0)`, `(not (`self.bIsFalling`))`, `(* (`self.Speed`) 0.1)`.
+- **`Write` upserts top-level forms** (`animgraph`, `statemachine`): a form you leave out is kept.
+  **Inside a form the text is the whole graph**: a node, state, conduit or transition you leave out
+  is deleted. To change one thing, `Read` first and send the form back changed, or use `Edit`.
+- `Edit(assetPath, edits=[{"oldString", "newString"}], revision, scope)` replaces exact text in the
+  last `Read`/`Write`/`Edit` result of that scope. Pass the latest `revision`; each call returns a
+  new one.
+- `scope` narrows a call to one entry: `"AnimGraph"`, `"Locomotion"` (a machine), `"Locomotion/Idle"`.
+- The read is canonical: a property at its default value is not printed, and asset paths lose their
+  quotes. `Read(..., bIncludePositions=True)` adds `:!pos [x y]` to each node.
+- A refused write changes nothing (it is one transaction) and names the line and the reason.
+- Nothing is saved for you: save with `EditorToolset.AssetToolset.SaveAsset` or
+  `unreal.EditorAssetLibrary.save_asset(abp, False)`.
 
-State machine names come from the node title, not the graph name. Use `list_state_machines()` to get the correct names:
+## ⚠️ #1 GOTCHA — a transition needs a rule that can be true
 
-```python
-machines = unreal.AnimGraphService.list_state_machines("/Game/ABP_Character")
-for m in machines:
-    print(f"Machine: {m.machine_name}")  # Use THIS name for open_anim_state
-```
-
-### ⚠️ Case Sensitivity
-
-All name lookups are case-insensitive, but prefer using exact names from introspection:
-
-```python
-# Both work:
-unreal.AnimGraphService.open_anim_state(path, "State Controller", "In Air Loop")
-unreal.AnimGraphService.open_anim_state(path, "state controller", "in air loop")
-```
-
----
-
-## Workflows
-
-### Create Animation Blueprint
-
-**CRITICAL**: AnimBlueprints require a skeleton reference. Always find the skeleton first.
-
-```python
-import unreal
-
-# Step 1: Find skeleton from reference blueprint
-ref_bp_path = "/Game/Blueprints/SandboxCharacter_CMC_ABP"
-if unreal.EditorAssetLibrary.does_asset_exist(ref_bp_path):
-    ref_bp = unreal.load_asset(ref_bp_path)
-    skeleton = ref_bp.get_editor_property('target_skeleton')
-    skeleton_path = skeleton.get_path_name()
-    print(f"Using skeleton: {skeleton_path}")
-else:
-    # Or load directly if you know the path
-    skeleton_path = "/Game/Characters/UEFN_Mannequin/Meshes/SK_UEFN_Mannequin"
-    skeleton = unreal.load_asset(skeleton_path)
-
-# Step 2: Delete existing if needed
-asset_path = "/Game/Tests/ABP_TestCharacter"
-if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
-    unreal.EditorAssetLibrary.delete_asset(asset_path)
-
-# Step 3: Create AnimBlueprint with skeleton
-asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
-blueprint_factory = unreal.AnimBlueprintFactory()
-blueprint_factory.set_editor_property("target_skeleton", skeleton)
-blueprint_factory.set_editor_property("parent_class", unreal.AnimInstance)
-
-animation_blueprint = asset_tools.create_asset(
-    "ABP_TestCharacter",
-    "/Game/Tests",
-    unreal.AnimBlueprint,
-    blueprint_factory
-)
-
-# Step 4: Save
-if animation_blueprint:
-    unreal.EditorAssetLibrary.save_asset(asset_path, only_if_is_dirty=False)
-    print(f"Created: {asset_path}")
-```
-
-**Opening in Editor**:
-```python
-# Use open_editor_for_assets (plural) with list
-editor_subsystem = unreal.get_editor_subsystem(unreal.AssetEditorSubsystem)
-opened = editor_subsystem.open_editor_for_assets([animation_blueprint])
-```
-
-**⚠️ DO NOT** use `AssetEditorSubsystem.open_editor_for_asset()` (singular) - it will cause AttributeError.
-
-### Discover Animation Blueprint Structure
-
-```python
-import unreal
-
-abp_path = "/Game/Blueprints/SandboxCharacter_CMC_ABP"
-
-# Get overview (parent class is the engine's BlueprintToolset.GetParent; object path form)
-parent = await call_tool("BlueprintToolsets.BlueprintToolset.GetParent",
-                         blueprint={"refPath": abp_path + ".SandboxCharacter_CMC_ABP"})
-skeleton = unreal.AnimGraphService.get_skeleton(abp_path)
-print(f"Parent: {parent}, Skeleton: {skeleton}")
-
-# List all graphs
-graphs = unreal.AnimGraphService.list_graphs(abp_path)
-for g in graphs:
-    print(f"Graph: {g.graph_name} ({g.graph_type}), Nodes: {g.node_count}")
-```
-
-### List State Machines and States
-
-```python
-import unreal
-
-abp_path = "/Game/ABP_Character"
-
-# Find all state machines
-machines = unreal.AnimGraphService.list_state_machines(abp_path)
-for machine in machines:
-    print(f"\nState Machine: {machine.machine_name} ({machine.state_count} states)")
-
-    # List states in this machine
-    states = unreal.AnimGraphService.list_states_in_machine(abp_path, machine.machine_name)
-    for state in states:
-        end_marker = " [END]" if state.is_end_state else ""
-        print(f"  - {state.state_name} ({state.state_type}){end_marker}")
-```
-
-### Navigate to Specific State
-
-```python
-import unreal
-
-abp_path = "/Game/Blueprints/SandboxCharacter_CMC_ABP"
-
-# Open the AnimBP and navigate to a specific state
-unreal.AnimGraphService.open_anim_state(
-    abp_path,
-    "State Controller",  # State machine name
-    "In Air Loop"        # State name
-)
-```
-
-### Inspect Transitions
-
-```python
-import unreal
-
-abp_path = "/Game/ABP_Character"
-machine_name = "Locomotion"
-
-# Get all transitions in a state machine
-transitions = unreal.AnimGraphService.get_state_transitions(abp_path, machine_name)
-for t in transitions:
-    auto = " [AUTO]" if t.is_automatic else ""
-    print(f"{t.source_state} -> {t.dest_state} (blend: {t.blend_duration}s){auto}")
-
-# Get transitions for a specific state
-idle_transitions = unreal.AnimGraphService.get_state_transitions(abp_path, machine_name, "Idle")
-```
-
----
-
-## Authoring State Machines (build / edit)
-
-### ⭐ Fastest path: declarative `build_state_machine`
-
-Build (or extend) a whole machine from one JSON spec in a single atomic, idempotent call.
-Re-running it never duplicates existing states/transitions. It sets animations, rules,
-the entry state, then compiles — and returns a JSON report.
-
-```python
-import unreal, json
-
-abp = "/Game/ABP_Character"
-BT  = "BlueprintToolsets.BlueprintToolset"
-abp_ref = {"refPath": abp + "." + abp.rsplit("/", 1)[-1]}   # engine tools need the OBJECT path
-
-# Add the variables the rules read FIRST, then compile so the rules can resolve them.
-# Variable creation + compile are ENGINE BlueprintTools (call_tool), not VibeUE:
-await call_tool(BT + ".AddVariable", blueprint=abp_ref, variableName="Speed",   typeName="float")
-await call_tool(BT + ".AddVariable", blueprint=abp_ref, variableName="bAttack", typeName="bool")
-await call_tool(BT + ".CompileBlueprint", blueprint=abp_ref)
-
-spec = {
-    "states": [
-        {"name": "Idle",   "animation": "/Game/Anims/Idle",   "loop": True,  "pos": [0, 0]},
-        {"name": "Walk",   "animation": "/Game/Anims/Walk",   "loop": True,  "pos": [350, 0]},
-        {"name": "Attack", "animation": "/Game/Anims/Attack", "loop": False, "pos": [350, 250]},
-    ],
-    "transitions": [
-        {"from": "Idle",   "to": "Walk",   "rule": {"type": "comparison", "variable": "Speed", "op": "greater", "value": 10}, "blend": 0.15},
-        {"from": "Walk",   "to": "Idle",   "rule": {"type": "comparison", "variable": "Speed", "op": "less_equal", "value": 10}},
-        {"from": "Idle",   "to": "Attack", "rule": {"type": "bool", "variable": "bAttack"}},
-        {"from": "Attack", "to": "Idle",   "rule": {"type": "automatic"}},  # when the attack anim ends
-    ],
-    "entry": "Idle",
-}
-
-report = json.loads(unreal.AnimGraphService.build_state_machine(abp, "Locomotion", json.dumps(spec)))
-print(report)  # {"success":true,"states_created":3,"transitions_created":4,"errors":[]}
-```
-
-`rule.type` ∈ `bool` (`variable`, optional `invert`), `comparison` (`variable`,`op`,`value`),
-`automatic` (optional `trigger_time`), `always` (always-true), or omit `rule` to leave it inert.
-
-### Manual / incremental authoring
-
-```python
-import unreal
-abp = "/Game/ABP_Character"
-
-# State machine + states
-unreal.AnimGraphService.add_state_machine(abp, "Locomotion", 0, 0)
-unreal.AnimGraphService.add_state(abp, "Locomotion", "Idle", 0, 0)
-unreal.AnimGraphService.add_state(abp, "Locomotion", "Walk", 350, 0)
-
-# One call: create+assign the sequence player inside the state AND wire it to Output Pose
-unreal.AnimGraphService.set_state_animation(abp, "Locomotion", "Idle", "/Game/Anims/Idle", True)
-unreal.AnimGraphService.set_state_animation(abp, "Locomotion", "Walk", "/Game/Anims/Walk", True)
-
-# Default/entry state
-unreal.AnimGraphService.set_entry_state(abp, "Locomotion", "Idle")
-
-# Transitions + rules (rules are mandatory — see top gotcha)
-unreal.AnimGraphService.add_transition(abp, "Locomotion", "Idle", "Walk", 0.15)
-unreal.AnimGraphService.set_transition_rule_comparison(abp, "Locomotion", "Idle", "Walk", "Speed", "greater", 10.0)
-unreal.AnimGraphService.set_transition_priority(abp, "Locomotion", "Idle", "Walk", 1)
-
-# Compile via engine BlueprintTools:
-await call_tool(BT + ".CompileBlueprint", blueprint=abp_ref)
-```
-
-### Verify before claiming success — `validate_state_machine`
+`(transition `A` `B` (rule false))` is legal and compiles, with only a warning
+(`... will never be taken, please connect something to Can Enter Transition`). The machine then
+never leaves `A`. After every state machine write, run the lint and treat its errors as a failed
+build:
 
 ```python
 result = unreal.AnimGraphService.validate_state_machine(abp, "Locomotion")
@@ -338,209 +112,155 @@ for e in result.errors:   print("ERROR:", e)    # inert transitions, no entry st
 for w in result.warnings: print("WARN :", w)    # unreachable states, states with no animation
 ```
 
-Treat any `errors` as a build failure. The most common error is an **inert transition**
-(a transition with no rule) — fix it with one of the `set_transition_rule_*` calls.
+## Workflows
 
----
+### Create an Animation Blueprint
 
-### Find Used Animation Sequences
-
-```python
-import unreal
-
-abp_path = "/Game/ABP_Character"
-
-sequences = unreal.AnimGraphService.get_used_anim_sequences(abp_path)
-for seq in sequences:
-    print(f"{seq.sequence_name}")
-    print(f"  Path: {seq.sequence_path}")
-    print(f"  Used in: {seq.used_in_graph}")
-```
-
-### Focus on Node by ID
+An Animation Blueprint needs a skeleton. Find it first (from a mesh, another AnimBP via
+`unreal.AnimGraphService.get_skeleton(path)`, or `AssetToolset.FindAssets`).
 
 ```python
 import unreal
 
-abp_path = "/Game/ABP_Character"
+skeleton = unreal.load_asset("/Game/Characters/Mannequin/SK_Mannequin_Skeleton")
+factory = unreal.AnimBlueprintFactory()
+factory.set_editor_property("target_skeleton", skeleton)
+factory.set_editor_property("parent_class", unreal.AnimInstance)
 
-# If you have a node GUID from BlueprintToolset.FindNodes / GetNodeInfos
-node_id = "ABC123-DEF456-..."
-unreal.AnimGraphService.focus_node(abp_path, node_id)
+abp_asset = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+    "ABP_Character", "/Game/Characters", unreal.AnimBlueprint, factory)
+if abp_asset:
+    unreal.EditorAssetLibrary.save_asset("/Game/Characters/ABP_Character", only_if_is_dirty=False)
 ```
 
----
+`create_asset` returns `None` when the asset already exists: check before creating.
 
-## Data Structures
+### Build a state machine (one call)
 
-> **Python Naming Convention**: C++ types like `FAnimStateMachineInfo` are exposed as `AnimStateMachineInfo` in Python (no `F` prefix).
-
-### AnimStateMachineInfo
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `machine_name` | string | Display name of the state machine |
-| `node_id` | string | Node GUID |
-| `state_count` | int | Number of states |
-| `parent_graph_name` | string | Graph containing this machine |
-
-### AnimStateInfo
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `state_name` | string | Display name of the state |
-| `node_id` | string | Node GUID |
-| `state_type` | string | "State", "Conduit", "Entry" |
-| `is_end_state` | bool | True if no outgoing transitions |
-| `pos_x` | float | X position in graph |
-| `pos_y` | float | Y position in graph |
-
-### AnimTransitionInfo
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `transition_name` | string | Display name |
-| `node_id` | string | Node GUID |
-| `source_state` | string | Source state name |
-| `dest_state` | string | Destination state name |
-| `priority` | int | Priority (lower = higher) |
-| `blend_duration` | float | Crossfade time in seconds |
-| `is_automatic` | bool | Auto-transition based on sequence |
-| `rule_type` | string | `None` (inert), `Bool`, `Comparison`, `Automatic`, `Custom` |
-| `rule_variable` | string | Bound variable name (for Bool/Comparison rules) |
-| `rule_summary` | string | Human-readable rule, e.g. `Speed > 150`, `bIsDead == true` |
-| `has_rule` | bool | **False = inert (never fires).** True = transition can fire |
-
-### AnimStateMachineValidationResult
-
-Returned by `validate_state_machine()`.
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `is_valid` | bool | True when there are no blocking errors |
-| `state_count` | int | Number of states |
-| `transition_count` | int | Number of transitions |
-| `errors` | [string] | Blocking problems (inert transitions, no entry state) |
-| `warnings` | [string] | Non-blocking issues (unreachable states, states with no animation) |
-
----
-
-## Driving bones directly — skeletal controls, no state machine
-
-Not every AnimBP is a state machine. A spinning rotor, a windmill sail, a turret yaw, a rudder that
-follows a variable — all are a **pose piped through Modify Bone nodes**, which is a different graph
-shape and has its own traps.
-
-The chain is always: a pose source → **Local To Component** → one Modify Bone per bone →
-**Component To Local** → Output. Skeletal controls only operate in component space, and neither
-`connect_anim_nodes` nor `BlueprintToolset.ConnectPins` inserts the space conversions for you.
-
-VibeUE has no creator for the space converters, the ref pose or a variable getter, and its
-connect tools address nodes by GUID, which the engine's node handles do not carry -- so build this
-chain entirely with the engine's `BlueprintToolset` (one `execute_python` call):
+Add the variables the rules read and compile first, so `self.<Name>` resolves:
 
 ```python
 import unreal
-BT = "BlueprintToolsets.BlueprintToolset."
-ABP = {"refPath": "/Game/ABP_Windmill.ABP_Windmill"}           # object path: name after the dot
-g = await call_tool(BT + "GetGraph", blueprint=ABP, graphName="AnimGraph")
+D   = "AnimBlueprintToolset.AnimBlueprintDslToolset."
+BT  = "BlueprintToolsets.BlueprintToolset."
+abp = "/Game/Characters/ABP_Character"
+abp_ref = {"refPath": abp + ".ABP_Character"}
 
-async def make(fragment, x, y):
-    """Create the one palette entry whose type id contains `fragment` (case-insensitive)."""
-    ids = await call_tool(BT + "FindNodeTypes", graph=g, typeIdFilter=fragment)
-    if len(ids) != 1:                                  # widen/narrow the fragment, don't guess
-        raise RuntimeError(f"{fragment!r} matched {list(ids)}")
-    return await call_tool(BT + "CreateNode", graph=g, typeId=ids[0], pos=[x, y])
+await call_tool(BT + "AddVariable", blueprint=abp_ref, variableName="Speed",      typeName="float")
+await call_tool(BT + "AddVariable", blueprint=abp_ref, variableName="bAttacking", typeName="bool")
+await call_tool(BT + "AddVariable", blueprint=abp_ref, variableName="bIsFalling", typeName="bool")
+await call_tool(BT + "CompileBlueprint", blueprint=abp_ref)
 
-async def pin(node, name, output):
-    info = (await call_tool(BT + "GetNodeInfos", nodes=[node]))[0]
-    pins = info["outputPins"] if output else info["inputPins"]
-    return next(p["pinId"] for p in pins if p["name"] == name)
-
-async def wire(src, src_pin, dst, dst_pin):
-    await call_tool(BT + "ConnectPins", outputPin=await pin(src, src_pin, True),
-                    inputPin=await pin(dst, dst_pin, False))
-
-ref = await make("LocalSpaceRefPose", -900, -80)                # no sequence needed
-l2c = await make("LocalToComponent", -640, -80)
-mb  = await make("SkeletalControls|Transform", -340, -80)       # Transform (Modify) Bone
-c2l = await make("ComponentToLocal", 0, -80)
-get = await make("GetSailRotation", -400, 200)                  # see the getter-name gotcha below
-
-# Bone and modes live on the node's inner `node` struct (see the Modify Bone gotcha below)
-o = unreal.find_object(None, mb["refPath"])
-n = o.get_editor_property("node")
-bone = n.get_editor_property("bone_to_modify")                  # struct copies: set, then write back
-bone.set_editor_property("bone_name", "sails")
-n.set_editor_property("bone_to_modify", bone)
-n.set_editor_property("rotation_mode", unreal.BoneModificationMode.BMM_ADDITIVE)
-n.set_editor_property("rotation_space", unreal.BoneControlSpace.BCS_COMPONENT_SPACE)
-o.set_editor_property("node", n)                                # write the struct back
-
-await wire(ref, "Pose", l2c, "LocalPose")
-await wire(l2c, "ComponentPose", mb, "ComponentPose")
-await wire(get, "SailRotation", mb, "Rotation")
-await wire(mb, "Pose", c2l, "ComponentPose")
-root = (await call_tool(BT + "FindNodes", graph=g,
-                        nodeClass="/Script/AnimGraph.AnimGraphNode_Root"))[0]
-await wire(c2l, "Pose", root, "Result")
-await call_tool(BT + "CompileBlueprint", blueprint=ABP)
+DOC = """
+(animgraph `AnimGraph`
+  (bind Loco (`StateMachine` :`Machine` `Locomotion`))
+  (bind Output (`Root` :`Result` Loco)))
+(statemachine `Locomotion`
+  (entry `Idle`)
+  (state `Idle`
+    (bind Clip (`SequencePlayer` :`Sequence` "/Game/Anims/A_Idle.A_Idle" :`bLoopAnimation` true))
+    (bind Out (`StateResult` :`Result` Clip)))
+  (state `Walk`
+    (bind Clip (`SequencePlayer` :`Sequence` "/Game/Anims/A_Walk.A_Walk" :`PlayRate` 1.2))
+    (bind Out (`StateResult` :`Result` Clip)))
+  (state `Attack`
+    (bind Clip (`SequencePlayer` :`Sequence` "/Game/Anims/A_Attack.A_Attack" :`bLoopAnimation` false))
+    (bind Out (`StateResult` :`Result` Clip)))
+  (conduit `Gate` (rule (not (`self.bIsFalling`))))
+  (transition `Idle` `Walk` :`CrossfadeDuration` 0.3 (rule (> (`self.Speed`) 5.0)))
+  (transition `Walk` `Idle` :`CrossfadeDuration` 0.25 (rule (<= (`self.Speed`) 5.0)))
+  (transition `Idle` `Attack` :`PriorityOrder` 2 (rule (`self.bAttacking`)))
+  (transition `Attack` `Idle` :`bAutomaticRuleBasedOnSequencePlayerInState` true (rule true))
+  (transition `Walk` `Gate` (rule (`self.bAttacking`)))
+  (transition `Gate` `Attack` (rule true)))
+"""
+await call_tool(D + "Write", assetPath=abp, dsl=DOC)
+warnings = await call_tool(BT + "CompileBlueprint", blueprint=abp_ref)    # [] or a list of warnings
+report = unreal.AnimGraphService.validate_state_machine(abp, "Locomotion")
+{"compile": list(warnings), "valid": report.is_valid, "errors": list(report.errors)}
 ```
 
-`FindNodeTypes` filters on a substring of the palette type id (`Category|Title`, spaces dropped),
-so a fragment that matches none or several entries raises with the candidates -- adjust it and
-rerun. Verify the result with `BlueprintDslToolset.Read` or `GetNodeInfos` rather than trusting
-the compile.
+- The `StateMachine` node in the AnimGraph and the `(statemachine ...)` form go in the same write:
+  the node creates the machine, the form describes it.
+- Sequence paths are object paths (`/Game/Anims/A_Idle.A_Idle`).
+- An **automatic** transition (fires when the source state's clip is nearly done, for one-shots such
+  as attack → idle) is `:`bAutomaticRuleBasedOnSequencePlayerInState` true (rule true)`; add
+  `:`AutomaticRuleTriggerTime` 0.2` to set the time.
+- Transition settings are properties of the transition: `:`CrossfadeDuration``, `:`BlendMode` Cubic`,
+  `:`PriorityOrder``.
 
-Pin names to remember: `LocalPose` in / `ComponentPose` out on Local To Component; `ComponentPose`
-in / `Pose` out on Modify Bone and Component To Local.
+### Change a state machine
 
-- **Reconnecting a pose input replaces the old link.** Pose inputs are 1:1, so `connect_anim_nodes`
-  (and `connect_to_output_pose`) to an already-wired single-link input now breaks the existing link
-  and wires the new source in its place — no need to `disconnect_anim_node(node, "Pose")` first — and
-  returns `False` (logging a Warning with the schema's reason) when the schema refuses. Previously it
-  stacked an illegal second link that compiled the AnimBP to `BS_ERROR` with an **empty error list**.
-
-### ⚠️ Modify Bone ignores its Rotation pin until you set the mode
-
-`add_modify_bone_node` creates the node with `rotation_mode`, `translation_mode` and `scale_mode` all
-set to **Ignore**. You can connect the Rotation pin, compile clean, and see *absolutely nothing move* —
-there is no warning. Set the mode on the node's inner `node` struct after creating it:
+Small change: `Edit` against the machine's scope.
 
 ```python
-for i in range(0, 12):
-    o = unreal.find_object(None, f"{PATH}.{name}:{G}.AnimGraphNode_ModifyBone_{i}")
-    if not o:
-        continue
-    n = o.get_editor_property("node")
-    n.set_editor_property("rotation_mode", unreal.BoneModificationMode.BMM_ADDITIVE)
-    n.set_editor_property("rotation_space", unreal.BoneControlSpace.BCS_COMPONENT_SPACE)
-    n.set_editor_property("translation_mode", unreal.BoneModificationMode.BMM_IGNORE)
-    n.set_editor_property("scale_mode", unreal.BoneModificationMode.BMM_IGNORE)
-    o.set_editor_property("node", n)      # write the struct back, or the change is lost
+r = await call_tool(D + "Read", assetPath=abp, scope="Locomotion")
+rev = r["revision"]
+
+async def edit(old, new):
+    global rev
+    res = await call_tool(D + "Edit", assetPath=abp, scope="Locomotion", revision=rev,
+                          edits=[{"oldString": old, "newString": new}])
+    rev = res["revision"]
+
+await edit(":`CrossfadeDuration` 0.3", ":`CrossfadeDuration` 0.5 :`BlendMode` Cubic")   # blend
+await edit("(entry `Idle`)", "(entry `Walk`)")                                         # entry state
+await edit(":`PriorityOrder` 2", ":`PriorityOrder` 3")                                 # priority
+await edit("  (transition `Walk` `Gate` (rule (`self.bAttacking`)))\n", "")            # remove one
 ```
 
-`BMM_ADDITIVE` and `BMM_REPLACE` behave identically when the bone is at identity in the ref pose.
+- `oldString` must match the canonical text of the last read exactly and be unique.
+- Removing a state or a conduit: remove every transition that names it **in the same edit**, or the
+  edit is refused (`transition Gate -> Attack names 'Gate', which is not a state or conduit`).
+- Adding a state is adding its `(state ...)` form and its transitions to the text.
+- Each mutation returns the new `revision`; an `Edit` with an old one is refused: `Read` again.
 
-### ⚠️ Variable getter names differ between BP variables and C++ properties
+### AnimGraph nodes: slots, cached poses, blends
 
-A variable getter is addressed by the node's **display name**, and the two kinds of variable are
-spelled differently -- which is the part that bites, whichever tool you create the node with:
+```
+(animgraph `AnimGraph`
+  (bind Loco (`StateMachine` :`Machine` `Locomotion`))
+  (bind Upper (`Slot` :`Source` Loco :`SlotName` "UpperBody"))
+  (bind Saved (`SaveCachedPose` :`Pose` Upper :`CacheName` "Base"))
+  (bind Use (`UseCachedPose` :`Cache` "Base"))
+  (bind Output (`Root` :`Result` Use)))
+```
 
-| Variable lives on | Display name |
-|---|---|
-| The AnimBP itself (`BlueprintToolset.AddVariable`) | `Get SailRotation` |
-| A C++ `UAnimInstance` subclass | `Get Sail Rotation` (spaced) |
+**A pose output feeds one pose input.** Using the same bind as two pose inputs is refused
+(`'Ref' already feeds ByBool :`BlendPose_1`, and a pose output feeds one pose input. Give ... its
+own source bind`): write a second source node, or go through a cached pose.
 
-Never hard-code either. Find it first with `BlueprintToolset.FindNodes` (or
-`BlueprintDslToolset.FindNodeReferences`, which searches palette names and categories) and match on
-what comes back -- that works for both spellings. VibeUE's `create_node_by_key` /
-`add_member_variable` / `discover_nodes` were removed with the rest of the node surface.
+### Driving bones directly — skeletal controls, no state machine
+
+A spinning rotor, a windmill sail, a turret yaw: a pose piped through Modify Bone nodes. Skeletal
+controls work in component space, so the chain is always pose → **Local To Component** → one
+Modify Bone per bone → **Component To Local** → Output, and nothing inserts the conversions for you.
+
+```
+(animgraph `AnimGraph`
+  (bind Ref (`LocalRefPose`))
+  (bind ToComp (`LocalToComponentSpace` :`LocalPose` Ref))
+  (bind Sail (`ModifyBone` :`ComponentPose` ToComp
+               :`BoneToModify` (struct :`BoneName` "sails")
+               :`RotationMode` BMM_Additive :`RotationSpace` BCS_ComponentSpace
+               :`Rotation` (`self.SailRotation`)))
+  (bind ToLocal (`ComponentToLocalSpace` :`ComponentPose` Sail))
+  (bind Output (`Root` :`Result` ToLocal)))
+```
+
+- **Set the mode.** A Modify Bone node's rotation, translation and scale modes all default to
+  Ignore: with `:`RotationMode`` left out the Rotation input is wired, the blueprint compiles, and
+  nothing moves. `BMM_Additive` and `BMM_Replace` behave the same when the bone is at identity in
+  the reference pose.
+- The compile result names a bone that is not in the skeleton
+  (`Warning: Transform (Modify) Bone - Bone: sails - Bone sails not found in Skeleton`): read it.
 
 ### Continuous motion without an animation asset
 
-Put the accumulator in the AnimBP's **EventGraph** on `Event Blueprint Update Animation` (its
-`DeltaTimeX` pin), write a float, and convert it to the Rotator the Modify Bone reads:
+Put the accumulator in the Animation Blueprint's **EventGraph** on `Event Blueprint Update
+Animation` (its `DeltaTimeX` pin), write a float, and convert it to the Rotator the Modify Bone
+reads. That graph is an ordinary Blueprint graph: build it with `BlueprintToolsets.BlueprintToolset`
+or `BlueprintDslToolset` (the `blueprint-graphs` skill).
 
 ```
 DeltaTimeX ─┐
@@ -551,13 +271,13 @@ SailAngle (get) ─────────────────────�
 SailAngle (get) ─→ MakeRotator(Roll=) ─→ SET SailRotation
 ```
 
-Float maths nodes are `FUNC KismetMathLibrary::Multiply_DoubleDouble` and `::Add_DoubleDouble`
-(display names `float * float` / `float + float`) — Blueprint "float" is a double in UE5.
-`MakeRotator` is `FUNC KismetMathLibrary::MakeRotator` with pins `Roll`, `Pitch`, `Yaw`.
+Blueprint "float" is a double in UE5: the maths nodes are `KismetMathLibrary.Multiply_DoubleDouble`
+and `KismetMathLibrary.Add_DoubleDouble`; `KismetMathLibrary.MakeRotator` has pins `Roll`, `Pitch`,
+`Yaw`. Find the exact node reference with `BlueprintToolset.FindNodeReferences` before creating one.
 
-Verify it is actually running rather than trusting the compile: in PIE read the variable off the live
-instance, twice, in **separate** `execute_python` calls (see the pie-testing skill — Python
-blocks the game thread, so a sampling loop inside one call returns the same value every time).
+Verify it is running rather than trusting the compile: in PIE read the variable off the live
+instance, twice, in **separate** `execute_python` calls (see the pie-testing skill — Python blocks
+the game thread, so a sampling loop inside one call returns the same value every time).
 
 ```python
 comp = actor.get_components_by_class(unreal.SkeletalMeshComponent)[0]
@@ -565,39 +285,75 @@ ai = comp.get_anim_instance()
 print(ai.get_editor_property("SailAngle"), comp.get_socket_rotation("sails").roll)
 ```
 
-## Common Patterns
-
-### Check if Asset is AnimBP
+### Inspect an Animation Blueprint
 
 ```python
 import unreal
-
-if unreal.AnimGraphService.is_anim_blueprint("/Game/SomeAsset"):
-    # It's an AnimBP, safe to use AnimGraphService
-    machines = unreal.AnimGraphService.list_state_machines("/Game/SomeAsset")
+abp = "/Game/Characters/ABP_Character"
+if unreal.AnimGraphService.is_anim_blueprint(abp):
+    text = (await call_tool("AnimBlueprintToolset.AnimBlueprintDslToolset.Read", assetPath=abp))["dsl"]
+    skeleton = unreal.AnimGraphService.get_skeleton(abp)            # "" when none
+    preview  = unreal.AnimGraphService.get_preview_mesh(abp)        # "" when none is set
+    clips = [(s.sequence_name, s.sequence_path, s.used_in_graph)
+             for s in unreal.AnimGraphService.get_used_anim_sequences(abp)]
 ```
 
-### Iterate All States Across All Machines
+The DSL text is the structure: every `(statemachine ...)` form is a machine, with its `(entry ...)`,
+states, conduits and transitions and each rule spelled out. Read one machine with
+`scope="Locomotion"`.
+
+`get_skeleton` and `get_preview_mesh` stay because the engine's `ObjectToolset.GetProperties` on a
+Blueprint reference reads the class default object, which has neither property.
+
+### Open something in the editor
 
 ```python
-import unreal
+BT = "BlueprintToolsets.BlueprintToolset."
+abp_ref = {"refPath": "/Game/Characters/ABP_Character.ABP_Character"}
 
-abp_path = "/Game/ABP_Character"
+graph = await call_tool(BT + "GetGraph", blueprint=abp_ref, graphName="Idle")     # AnimGraph, a machine, a state
+await call_tool("EditorToolset.EditorAppToolset.ShowObject", object=graph)        # opens the editor on it
 
-machines = unreal.AnimGraphService.list_state_machines(abp_path)
-for machine in machines:
-    states = unreal.AnimGraphService.list_states_in_machine(abp_path, machine.machine_name)
-    for state in states:
-        print(f"{machine.machine_name}/{state.state_name}")
+# A transition's rule graph: every one is named "Transition", so GetGraph cannot pick one.
+unreal.AnimGraphService.open_transition("/Game/Characters/ABP_Character", "Locomotion", "Idle", "Walk")
 ```
+
+`BlueprintToolset.ListGraphs` returns every graph of the blueprint as a reference whose path shows
+where it sits (`...:AnimGraph.AnimGraphNode_X.Locomotion.AnimStateNode_0.Idle`): use it when two
+machines each have a state of the same name. `ShowObject` also takes a node reference
+(`BlueprintToolset.FindNodes`) and selects the node.
+
+## Data structures
+
+`AnimStateMachineValidationResult` (from `validate_state_machine`): `is_valid` (bool), `state_count`,
+`transition_count`, `errors` (blocking: inert transitions, no entry state), `warnings`
+(unreachable states, states with no animation).
+
+`AnimSequenceUsageInfo` (from `get_used_anim_sequences`): `sequence_path`, `sequence_name`,
+`used_in_graph`, `used_by_node`.
+
+Bool fields drop the C++ `b` prefix in Python (`is_valid`, not `b_is_valid`).
+
+## Removed tools and their replacements
+
+| Removed `AnimGraphService` tool | Now |
+|---|---|
+| `add_state_machine`, `add_state`, `add_conduit`, `add_transition`, `remove_state`, `remove_transition`, `build_state_machine` | DSL `Write` / `Edit` of the `(statemachine ...)` form |
+| `set_entry_state` | `(entry `Name`)` |
+| `set_transition_priority`, `set_transition_blend` | `:`PriorityOrder``, `:`CrossfadeDuration``, `:`BlendMode`` on the transition |
+| `set_transition_rule_from_bool`, `set_transition_rule_comparison` | `(rule (`self.bFlag`))`, `(rule (not (`self.bFlag`)))`, `(rule (> (`self.Speed`) 10.0))` |
+| `set_transition_rule_automatic` | `:`bAutomaticRuleBasedOnSequencePlayerInState` true`, `:`AutomaticRuleTriggerTime`` |
+| `clear_transition_rule` | `(rule false)` |
+| `set_state_animation`, `set_sequence_player_asset`, `set_blend_space_asset`, `get_node_animation_asset` | the `:`Sequence`` / `:`BlendSpace`` property of the player node |
+| `add_sequence_player`, `add_blend_space_player`, `add_slot_node`, `add_modify_bone_node`, `add_blend_by_bool`, `add_blend_by_int`, `add_layered_blend`, `add_save_cached_pose`, `add_use_cached_pose`, `add_two_bone_ik_node` | a `(bind ...)` of that node type |
+| `connect_anim_nodes`, `connect_to_output_pose`, `disconnect_anim_node`, `get_output_pose_node_id` | a pose input names its source bind; the output is the `Root` node's `:`Result`` |
+| `list_graphs`, `list_state_machines`, `list_states_in_machine`, `get_state_transitions`, `get_state_machine_info`, `get_state_info` | DSL `Read` (whole asset or a `scope`); `BlueprintToolset.ListGraphs` for graph references |
+| `open_anim_graph`, `open_anim_state`, `focus_node` | `BlueprintToolset.GetGraph` / `FindNodes`, then `EditorAppToolset.ShowObject` |
 
 ## Sample scripts (run via `execute_python`)
 
-- **`scripts/build_state_machine.txt`** — add a state machine with two states, set state animations, add a transition, compile.
-
-## Additional gotchas
-
-- `connect_anim_nodes` replaces an existing pose link on the target input rather than erroring; it returns False if the schema refuses the connection, so check the return instead of hunting for a `BS_ERROR` with an empty error list.
+- **`scripts/build_state_machine.txt`** — add variables, write a two-state machine with the engine's
+  DSL, compile, lint.
 
 ## Reference pages
 
