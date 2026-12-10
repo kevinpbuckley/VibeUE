@@ -14,6 +14,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/CriticalSection.h"
 #include "Misc/OutputDevice.h"
 
 namespace VibeUE
@@ -34,10 +35,17 @@ namespace VibeUE
 
 		virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category) override;
 
+		/**
+		 * Take each line on the thread that logs it. Otherwise GLog buffers the lines for its logging thread, which
+		 * appends them while the game thread reads Lines in Describe(), and may not have delivered them yet by then.
+		 */
+		virtual bool CanBeUsedOnMultipleThreads() const override { return true; }
+
 		/** The collected lines joined with "; " (the first few only); empty when nothing was logged. */
 		FString Describe() const;
 
 	private:
+		mutable FCriticalSection Mutex;
 		TArray<FString> Lines;
 		int32 Dropped = 0;
 	};
