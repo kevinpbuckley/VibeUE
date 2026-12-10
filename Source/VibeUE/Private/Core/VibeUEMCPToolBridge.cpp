@@ -54,15 +54,12 @@ namespace
 
 
 	/**
-	 * The off-game-thread calls, running or waiting for a thread, by request id, for CancelAsync, the exit sweep and the
-	 * cap on calls in flight. A multimap: the id carries no session, so two clients' calls can share one, and neither
-	 * may drop out of the table.
+	 * The off-game-thread calls, running or waiting for a thread, by request key, for CancelAsync, the exit sweep and the
+	 * cap on calls in flight. A multimap, so that two calls which do share a key both stay in the table.
 	 *
-	 * Known limitation, cross-session cancel: JSON-RPC ids are unique only within one MCP session (clients number them
-	 * 1, 2, 3...), and CancelAsync gets the id but no session. Epic's server calls CancelAsync only when the cancelling
-	 * session has an active request with that id, but this table is shared by every session and every bridged tool, so
-	 * a notifications/cancelled from client A also cancels client B's deep_research or terrain_data call that carries
-	 * the same id. Telling them apart needs the session in CancelAsync (or in the request id) from Epic's interface.
+	 * JSON-RPC ids are unique only within one MCP session (clients number them 1, 2, 3...), and this table is shared by
+	 * every session, so the key carries the session and Epic's invocation serial too (see RequestKey): a
+	 * notifications/cancelled from client A must not cancel client B's deep_research or terrain_data call with the same id.
 	 */
 	FCriticalSection GRunningCallsLock;
 	TMultiMap<FString, TSharedRef<FVibeUEToolCancel, ESPMode::ThreadSafe>> GRunningCalls;
@@ -72,8 +69,11 @@ namespace
 		// UE 5.9 made the JSON id private; GetRequestId() is the public accessor. Its own operator== and
 		// GetTypeHash ARE exported in 5.9, so this could key on the struct, but the string form is what
 		// GRunningCalls is keyed on for cancellation, so it stays.
+		// Epic's server hands RunAsync and CancelAsync the same SessionId and InvocationSerial for one call (both
+		// empty / 0 for sessionless calls), so they keep one client's cancel away from another client's call.
 		const TSharedPtr<FJsonValue>& Id = RequestId.GetRequestId();
-		return Id.IsValid() ? Id->AsString() : FString();
+		return FString::Printf(TEXT("%s|%llu|%s"), *RequestId.SessionId, RequestId.InvocationSerial,
+			Id.IsValid() ? *Id->AsString() : TEXT(""));
 	}
 
 	/** Turn a tool's JSON string into the MCP result and hand it over (safe from any thread). */
@@ -446,14 +446,14 @@ namespace
 			}
 		}
 
-		// Epic's server calls this on notifications/cancelled; it wakes an off-game-thread call. It gets no session, so
-		// it reaches every call with that id, other clients' too (see GRunningCalls).
+		// Epic's server calls this on notifications/cancelled; it wakes the off-game-thread call of that session and
+		// invocation only (see RequestKey).
 		virtual void CancelAsync(const FModelContextProtocolToolRequestId& RequestId) override
 		{
 			TArray<TSharedRef<FVibeUEToolCancel, ESPMode::ThreadSafe>> Cancels;
 			{
 				FScopeLock Guard(&GRunningCallsLock);
-				GRunningCalls.MultiFind(RequestKey(RequestId), Cancels); // Every call with this id
+				GRunningCalls.MultiFind(RequestKey(RequestId), Cancels);
 			}
 			for (const TSharedRef<FVibeUEToolCancel, ESPMode::ThreadSafe>& Cancel : Cancels)
 			{
