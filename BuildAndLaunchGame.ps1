@@ -1263,6 +1263,60 @@ if ($KeepLogs) {
     Write-Host "Logs folder not found." -ForegroundColor Gray
 }
 
+# ZenServer (5.8.16) persists a folder per client session under %LOCALAPPDATA%\UnrealEngine\Common\Zen\Data\sessions
+# with hardcoded limits (365 days / 1000 sessions / 50 MiB). Reading ~1000 folders on a cold start can exceed UE's 20 s
+# startup threshold and pop up the modal "Wait for ZenServer?" dialog. When the count exceeds $MaxSessions and no Unreal
+# Editor is running, stop Zen cleanly and prune old session folders (client-session logs only, not DDC cache data).
+function Clear-StaleZenSessions([int]$MaxSessions = 100, [int]$KeepNewest = 30) {
+    $zenDataDir = [Environment]::GetEnvironmentVariable("UE-ZenDataPath")
+    if (-not $zenDataDir) {
+        $zenDataDir = Join-Path $env:LOCALAPPDATA "UnrealEngine\Common\Zen\Data"
+    }
+    $sessionsDir = Join-Path $zenDataDir "sessions"
+    if (-not (Test-Path -LiteralPath $sessionsDir)) { return }
+    $dirs = @(Get-ChildItem -LiteralPath $sessionsDir -Directory -ErrorAction SilentlyContinue)
+    if ($dirs.Count -le $MaxSessions) { return }
+
+    # Never stop ZenServer while any Unreal Editor (this project or another) is running.
+    if (@(Get-Process -Name "UnrealEditor*" -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-Host "Zen sessions dir has $($dirs.Count) folders, but an UnrealEditor is running; skipping Zen session cleanup." -ForegroundColor Gray
+        return
+    }
+
+    if (@(Get-Process -Name "zenserver*" -ErrorAction SilentlyContinue).Count -gt 0) {
+        $zenCli = Join-Path (Split-Path $editorExe -Parent) "zen.exe"
+        if (-not (Test-Path -LiteralPath $zenCli)) {
+            $zenCli = Join-Path $env:LOCALAPPDATA "UnrealEngine\Common\Zen\Install\zen.exe"
+        }
+        if (Test-Path -LiteralPath $zenCli) {
+            Write-Host "Stopping ZenServer to prune $($dirs.Count) persisted session folders..." -ForegroundColor Yellow
+            try { & $zenCli down 2>$null | Out-Null } catch {}
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.Elapsed.TotalSeconds -lt 15 -and @(Get-Process -Name "zenserver*" -ErrorAction SilentlyContinue).Count -gt 0) {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        if (@(Get-Process -Name "zenserver*" -ErrorAction SilentlyContinue).Count -gt 0) {
+            Write-Host "ZenServer is still running; skipping Zen session cleanup." -ForegroundColor Gray
+            return
+        }
+    }
+
+    $toDelete = @($dirs | Sort-Object LastWriteTime -Descending | Select-Object -Skip $KeepNewest)
+    $removed = 0
+    foreach ($d in $toDelete) {
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+            $removed++
+        } catch {}
+    }
+    if ($removed -gt 0) {
+        Write-Host "Pruned $removed stale Zen session folder(s) ($($dirs.Count - $removed) kept)." -ForegroundColor Green
+    }
+}
+
+Clear-StaleZenSessions
+
 # Launch Unreal Editor
 Write-Host "Launching Unreal Editor..." -ForegroundColor Yellow
 
