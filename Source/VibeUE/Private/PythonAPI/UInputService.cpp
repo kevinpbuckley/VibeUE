@@ -563,7 +563,19 @@ bool UInputService::RemoveMapping(const FString& ContextPath, int32 MappingIndex
 	}
 
 	MappingContext->Modify();
-	MappingContext->UnmapKey(Mappings[MappingIndex].Action, Mappings[MappingIndex].Key);
+	// UnmapKey removes the FIRST mapping with this action and key. When an earlier mapping has the same pair,
+	// swap the requested one into its slot first, so it is the one removed and not its duplicate.
+	const UInputAction* Action = Mappings[MappingIndex].Action;
+	const FKey Key = Mappings[MappingIndex].Key;
+	const int32 FirstMatch = Mappings.IndexOfByPredicate([Action, &Key](const FEnhancedActionKeyMapping& Other)
+	{
+		return Other.Action == Action && Other.Key == Key;
+	});
+	if (FirstMatch != MappingIndex)
+	{
+		Swap(MappingContext->GetMapping(FirstMatch), MappingContext->GetMapping(MappingIndex));
+	}
+	MappingContext->UnmapKey(Action, Key);
 
 	// Save
 	UPackage* Package = MappingContext->GetOutermost();
