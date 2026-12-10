@@ -73,7 +73,7 @@ abp_ref = {"refPath": abp + "." + abp.rsplit("/", 1)[-1]}   # engine tools need 
 # 1) Add the bool/float variable the rule reads, then COMPILE so it resolves.
 #    Variable creation + compile are ENGINE BlueprintTools (call_tool), not VibeUE.
 #    call_tool takes ONE full "Toolset.Tool" name plus camelCase keyword arguments, and must be awaited.
-await call_tool(BT + ".AddVariable", blueprint=abp_ref, name="bIsDead", typeName="bool")
+await call_tool(BT + ".AddVariable", blueprint=abp_ref, variableName="bIsDead", typeName="bool")
 await call_tool(BT + ".CompileBlueprint", blueprint=abp_ref)
 
 # 2) Draw the transition (VibeUE AnimGraphService)
@@ -276,8 +276,8 @@ abp_ref = {"refPath": abp + "." + abp.rsplit("/", 1)[-1]}   # engine tools need 
 
 # Add the variables the rules read FIRST, then compile so the rules can resolve them.
 # Variable creation + compile are ENGINE BlueprintTools (call_tool), not VibeUE:
-await call_tool(BT + ".AddVariable", blueprint=abp_ref, name="Speed",   typeName="float")
-await call_tool(BT + ".AddVariable", blueprint=abp_ref, name="bAttack", typeName="bool")
+await call_tool(BT + ".AddVariable", blueprint=abp_ref, variableName="Speed",   typeName="float")
+await call_tool(BT + ".AddVariable", blueprint=abp_ref, variableName="bAttack", typeName="bool")
 await call_tool(BT + ".CompileBlueprint", blueprint=abp_ref)
 
 spec = {

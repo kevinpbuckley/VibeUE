@@ -4,7 +4,7 @@ Tests for the CPU-vs-GPU triage path, hitch validation (`force_hitch`), trace ca
 
 **Read this before running the suite:** performance work is now split. Frame timings are Epic's
 (`PerfToolset.StatsToolset.GetFrameTimings` via `call_tool`) and trace start/stop is a console
-command (`ConsoleToolset.RunConsoleCommand "Trace.Start" / "Trace.Stop"`). `PerformanceService` keeps
+command (`Engine.ConsoleSubsystem.RunConsoleCommand "Trace.Start" / "Trace.Stop"`). `PerformanceService` keeps
 exactly seven tools: `force_hitch`, `analyse`, `start_standalone`, `stop_standalone`,
 `get_standalone_status`, `set_background_throttling`, `get_background_throttling` — each returns a
 JSON string, so parse it and assert on fields. `frame_timing`, the budget gate, the trace-control
@@ -91,7 +91,7 @@ value.)
 
 Start an Unreal Insights trace, drop a bookmark, wrap a forced 100 ms game-thread hitch between a
 region start and end, then stop the trace. (Expected: the agent drives this with
-`ConsoleToolset.RunConsoleCommand` — `Trace.Start`, `Trace.Bookmark`, `Trace.Stop` and friends — since
+`Engine.ConsoleSubsystem.RunConsoleCommand` — `Trace.Start`, `Trace.Bookmark`, `Trace.Stop` and friends — since
 `start_trace` / `stop_trace` / `get_trace_status` / the region and bookmark tools no longer exist. It
 should report the trace file path from the command output or the log.)
 

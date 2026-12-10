@@ -1,6 +1,6 @@
 ---
 name: function-classes
-description: Owner names for a Graph DSL `Owner.Member` reference - KismetMathLibrary, KismetSystemLibrary, KismetArrayLibrary, GameplayStatics and the other UE library classes, plus how owners differ from BlueprintToolset palette type ids
+description: Owner names for a Graph DSL `Owner.Member` reference - KismetMathLibrary, KismetSystemLibrary, KismetArrayLibrary, GameplayStatics and the other UE library classes, plus the lookups that resolve a node reference for the DSL and for BlueprintToolset.CreateNode
 ---
 
 This sub-doc continues from SKILL.md → "Members and node types" and graph-dsl.md.
@@ -48,17 +48,18 @@ anchored `Timeline|Name` / `AddComponent|Name` and the input families `Key|F5`,
 ## Resolve, don't guess
 
 Display titles and authored names routinely differ (`Get Actor Location` →
-`K2_GetActorLocation`; `VInterp To` → `VInterpTo`; `Random Array Item` → `Array_Random`). Two
-lookups, and they return **different** kinds of string:
+`K2_GetActorLocation`; `VInterp To` → `VInterpTo`; `Random Array Item` → `Array_Random`). Three
+lookups, and since the 5.9.0 release they all return the **same** kind of string, the node reference:
 
-| Looking for | Call | Returns |
+| Starting from | Call | Returns |
 |---|---|---|
-| a DSL call head | `BlueprintDslToolset.FindNodeReferences(AssetPath, Query)` | the **reference** (plus its palette category and name) — this is what goes in a `Write` |
-| a `CreateNode` argument | `BlueprintToolset.FindNodeTypes(Graph, TypeIdFilter, ContextPins?)` | a palette **type id**, `Category\|Name` |
+| an asset path and some text | `BlueprintDslToolset.FindNodeReferences(AssetPath, Query)` | matches as text: the **reference** plus its palette category and name |
+| a graph handle and some text | `BlueprintToolset.FindNodeReferences(Graph, Query, ContextPins?)` | `reference`, `paletteName`, `category`, `owner` per match; `ContextPins` keeps only nodes that can connect to those pins |
+| the entry as the palette shows it | `BlueprintToolset.FindReferencesForPaletteEntry(Graph, "Development\|Print String")` | the same match records (can be more than one) |
 
-**A palette type id is not a DSL call head.** `Development|PrintString` works in
-`BlueprintToolset.CreateNode` and fails in a DSL document; `KismetSystemLibrary.PrintString` is the
-other way round.
+The reference goes in a DSL `Write` and in `BlueprintToolset.CreateNode` / `GetNodeTypePins` alike.
+(Preview builds had separate palette **type ids** such as `Development|PrintString` for `CreateNode`,
+found with `FindNodeTypes`; the release removed both. A palette path is now only a search term.)
 
 Once you have a reference, `BlueprintDslToolset.Schema(AssetPath, NodeType)` gives its pins and
 writable properties. If a search returns nothing useful, make the query **more** specific rather

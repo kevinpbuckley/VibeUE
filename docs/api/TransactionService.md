@@ -17,7 +17,7 @@ Cut to the delta on the 5-9 branch. Use the engine for everything else:
    GetTransactionDetails / GetTransactionRecencyIndex / SearchTransactions), via call_tool
 
 What is left is what none of those does with a result. UndoHistoryToolset only READS the buffer,
-and Python has no undo/redo binding. `ConsoleToolset.RunConsoleCommand("TRANSACTION UNDO")` /
+and Python has no undo/redo binding. `Engine.ConsoleSubsystem.RunConsoleCommand("TRANSACTION UNDO")` /
 `("TRANSACTION REDO")` does step the buffer (GEditor->Exec -> Exec_Transaction), but it reports no
 success, cannot step N at once, and has no can-undo/can-redo query and no reset -- so this service
 keeps undo/redo with a result, the multi-step and query forms, and clearing the buffer.

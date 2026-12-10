@@ -50,18 +50,18 @@ path = "/Game/Blueprints/BP_Player"
 # 2. Variables. AddVariable's string types: bool, int, float, byte, string, name, text,
 #    Vector, Rotator, Transform, Vector2D, LinearColor, and the bare name or object path of
 #    any UEnum / UScriptStruct. Use int (not int32) and float (not double).
-vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": "Health", "typeName": "float"})
-vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": "IsAlive", "typeName": "bool"})
+vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": "Health", "typeName": "float"})
+vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": "IsAlive", "typeName": "bool"})
 
 # An array / set / map, a category, a tooltip and Blueprint-Read-Only all live in one options
 # struct. NOTE: a MAP container uses FString as its key type.
-vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": "Waypoints", "typeName": "Vector",
+vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": "Waypoints", "typeName": "Vector",
                                      "options": {"containerType": "ARRAY",
                                                  "category": "Patrol",
                                                  "tooltip": "Patrol route, in world space"}})
 
 # Anything AddVariable's string list does not cover: AddStructVariable / AddObjectVariable.
-vibeue.exec_tool(BT, "AddObjectVariable", {"blueprint": bp, "name": "DeathFX",
+vibeue.exec_tool(BT, "AddObjectVariable", {"blueprint": bp, "variableName": "DeathFX",
                                            "objectClass": {"refPath": "/Script/Niagara.NiagaraSystem"}})
 
 # 3. Compile — the variables only exist on the skeleton class afterwards.

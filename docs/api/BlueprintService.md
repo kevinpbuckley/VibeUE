@@ -16,7 +16,7 @@ Cut to the delta on the 5-9 branch. Use the engine for everything else:
    FindNodeReferences) -- a graph is canonical text, applied transactionally against the
    revision token the previous Read returned
  - per-node graph work and graph reads: `BlueprintToolsets.BlueprintToolset`
-   (ListGraphs / GetGraph / FindNodes / GetNodeInfos / GetConnectedSubgraph / FindNodeTypes /
+   (ListGraphs / GetGraph / FindNodes / GetNodeInfos / GetConnectedSubgraph / FindNodeReferences /
    CreateNode / DeleteNode / ConnectPins / DisconnectPins / SetPinValue / SetNodePosition /
    ArrangeGraphLayered / ArrangeNodes / AddCommentBox / DiffGraphs / CompileBlueprint)
  - the class itself, same toolset: Create, GetParent / SetParent, GetDefaultObject,

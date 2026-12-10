@@ -18,8 +18,8 @@ strings these calls accept; `search_symbols` / `get_symbol` give the live signat
 
 Use the engine for everything else:
  - pressing an action OR a raw key in a running session, for any duration: `InputToolset`
-   (ApplyInput takes Entries -- each entry one Action or one Key, with its value -- and
-   DurationSeconds; IsInputApplied reads back whether they are applied). This is what replaced
+   (ApplyInput takes one Request: Entries -- each entry one Action or one Key, with its value --,
+   DurationSeconds (0 = a one-tick tap) and an optional World; IsInputApplied takes the same Request and reads back whether they are applied). This is what replaced
    VibeUE's held-action and raw-key injection.
  - any property on an input asset: `EditorToolset.ObjectToolset` (GetProperties / SetProperties /
    ListProperties). An Input Action's info is GetProperties(instance=<action path>, properties=
@@ -491,7 +491,7 @@ Returns:
 ```text
 Start holding an action INDEFINITELY, until stop_injection releases it or PIE ends. No duration.
 
-This is the one input hold the engine cannot express. `InputToolset.ApplyInput` takes a
+This is the one input hold the engine cannot express. An `InputToolset.ApplyInput` request carries a
 DurationSeconds and returns an async result that completes only once the hold has ended, so the
 hold and the agent's turn are the same span: you cannot hold an input and then do anything else
 while it is held. Use ApplyInput for any hold of known length (it also presses several

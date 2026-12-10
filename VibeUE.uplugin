@@ -86,11 +86,6 @@
 			"Optional": true
 		},
 		{
-			"Name": "ConsoleToolset",
-			"Enabled": true,
-			"Optional": true
-		},
-		{
 			"Name": "ConfigSettingsToolset",
 			"Enabled": true,
 			"Optional": true
@@ -122,11 +117,6 @@
 		},
 		{
 			"Name": "WidgetStaticAnalysisToolset",
-			"Enabled": true,
-			"Optional": true
-		},
-		{
-			"Name": "WidgetAnimationToolset",
 			"Enabled": true,
 			"Optional": true
 		},

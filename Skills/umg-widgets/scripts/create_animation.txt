@@ -5,7 +5,7 @@
 # Sample script for the umg-widgets skill. Run via execute_python.
 #
 # UWidgetAnimation EXTENDS UMovieSceneSequence. That is the whole design:
-#   - WidgetAnimationToolset owns the UMG lifecycle + bindings
+#   - WidgetBlueprintEditorSubsystem owns the UMG lifecycle + bindings
 #   - SequencerScripting's MovieScene*Extensions own tracks, sections and keys, unmodified
 # Both are BlueprintCallable, so unreal.* works directly here (no exec_tool needed).
 #
@@ -22,7 +22,7 @@ TRACK_TYPE = unreal.MovieSceneFloatTrack   # float property -> float track
 LENGTH_SECONDS = 0.5
 KEYFRAMES = [(0, 0.0), (15, 1.0)]          # (display-rate FRAME, value) — frames, not seconds
 
-WAT = unreal.WidgetAnimationToolset
+WAT = unreal.get_editor_subsystem(unreal.WidgetBlueprintEditorSubsystem)
 ASSET = WIDGET_PATH.rsplit("/", 1)[-1]
 
 wbp = unreal.load_asset(WIDGET_PATH)
@@ -69,7 +69,7 @@ for a in WAT.list_widget_animations(wbp):
 print("channels:", unreal.MovieSceneSectionExtensions.get_channel_names(section))
 print("keys:", unreal.MovieSceneSectionExtensions.get_channel_keys(section, ""))
 
-# Other lifecycle tools on WidgetAnimationToolset:
+# Other lifecycle tools on WidgetBlueprintEditorSubsystem:
 #   find_widget_animation / rename_widget_animation / set_widget_animation_display_label
 #   set_widget_animation_length / remove_widget_animation
 #   get_widget_animation_bindings / remove_widget_binding(animation, guid)

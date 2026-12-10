@@ -43,11 +43,11 @@ print("created:", bp)
 #    Rotator, Transform, Vector2D, LinearColor, plus the bare name or object path of any UEnum or
 #    UScriptStruct. Use int (NOT int32) and float (NOT double).
 for name, type_name in (("Health", "float"), ("IsAlive", "bool")):
-    vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": name, "typeName": type_name})
+    vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": name, "typeName": type_name})
 
 # Container / category / tooltip / read-only all live in one options struct.
 # NOTE: a MAP container uses FString as its key type.
-vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": "Waypoints", "typeName": "Vector",
+vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": "Waypoints", "typeName": "Vector",
                                      "options": {"containerType": "ARRAY", "category": "Patrol",
                                                  "tooltip": "Patrol route, world space"}})
 

@@ -77,7 +77,7 @@ Epic's skills name tools such as `SequencerScripting.MovieSceneSequenceExtension
 `SequencerScripting.MovieSceneSectionExtensions`, `SequencerScripting.MovieSceneBindingExtensions`,
 `LevelSequenceEditor.LevelSequenceEditorSubsystem` and `AnimationAssistantToolset.SequencerDirectorToolset`.
 In Python most are methods on the object, snake_case: `MovieSceneSectionExtensions.SetRange(section, s, e)`
-is `section.set_range(s, e)`. UMG widget animation is `WidgetAnimationToolset` (see `umg-widgets`).
+is `section.set_range(s, e)`. UMG widget animation is `WidgetBlueprintEditorSubsystem` (see `umg-widgets`).
 
 ## 3. Time: four units in one API
 

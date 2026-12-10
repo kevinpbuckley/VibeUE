@@ -215,15 +215,21 @@ print(unreal.InputService.stop_injection("/Game/Input/IA_Block"))
 ```
 
 A press or hold of **known length** — and any raw key — is Epic's `InputToolset.ApplyInput`
-(`inject_action_for` and `inject_key` are gone). It takes `entries` plus `durationSeconds` (`0` = a
-one-tick tap, `> 0` = held that long, then released) and can press several actions or keys together:
+(`inject_action_for` and `inject_key` are gone). It takes one `request` object holding `entries` plus
+`durationSeconds` (`0` = a one-tick tap, `> 0` = held that long, then released) and, optionally, the
+`world` to target (from `SceneCaptureToolset.ListWorlds`; unset is the first PIE world with a local
+player). It can press several actions or keys together:
 
 ```
-call_tool InputToolset.ApplyInput {"entries": [{"action": {"refPath": "/Game/Input/IA_Block.IA_Block"},
-                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 1.5}
-call_tool InputToolset.ApplyInput {"entries": [{"key": {"keyName": "SpaceBar"}, "value": {"x": 1, "y": 0, "z": 0}}],
-                                   "durationSeconds": 0}
+call_tool InputToolset.ApplyInput {"request": {"entries": [{"action": {"refPath": "/Game/Input/IA_Block.IA_Block"},
+                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 1.5}}
+call_tool InputToolset.ApplyInput {"request": {"entries": [{"key": {"keyName": "SpaceBar"},
+                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 0}}
 ```
+
+The reply lists, per entry, `heldTicks`, `handledTicks`, `mappedTo` and `bHasHandler`: check
+`handledTicks` and `bHasHandler` before deciding the game ignored the input. (The 5.9 previews took
+`entries` and `durationSeconds` as top-level arguments; the 5.9.0 release wraps them in `request`.)
 
 The VibeUE calls return JSON with `success`/`error_code` (PIE not running, `NO_LOCAL_PLAYER` /
 `NO_PLAYER_CONTROLLER` while PIE or a client's join is still starting — retry on a later call).

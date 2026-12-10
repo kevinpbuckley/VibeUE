@@ -3,10 +3,10 @@
 > **Rewritten (issue #457).** The old `read_logs` MCP tool (with its `main`/`chat`/`llm`
 > aliases, pagination/tail/head/filter actions) was **removed**. Log reading now works two ways:
 >
-> 1. **Epic `LogsToolset`** via `call_tool` — `GetLogEntries` returns structured editor log
+> 1. **Epic `LogSubsystem`** via `call_tool` — `GetLogEntries` returns structured editor log
 >    entries. **You MUST pass `category=""` and `pattern=""`** for "all"; the defaults are a bogus
->    `"LogsToolset"` category that matches nothing. Discover the exact action/params with
->    `describe_toolset("ConsoleToolset.LogsToolset")` (or whatever `list_toolsets` shows).
+>    `"LogSubsystem"` category that matches nothing. Discover the exact action/params with
+>    `describe_toolset("Engine.LogSubsystem")` (or whatever `list_toolsets` shows).
 > 2. **Raw file I/O** from `execute_python` — the editor log lives under
 >    `<ProjectDir>/Saved/Logs/`. Read/tail/grep it with plain Python (`open().read().splitlines()`).
 >
@@ -33,7 +33,7 @@ most-recently-modified, using Python file I/O.
 
 ---
 
-What logging actions does the engine `LogsToolset` expose, and what are the parameters for
+What logging actions does the engine `LogSubsystem` expose, and what are the parameters for
 `GetLogEntries`? Read them back from `describe_toolset`.
 
 ---
@@ -55,7 +55,7 @@ Read lines 200–300 of the editor log (a middle page).
 ## Part 3 — Error / Warning Filtering
 
 Find the last 10 lines containing `Error` in the editor log (case-insensitive Python filter).
-Then do the same via `LogsToolset.GetLogEntries` with `pattern="Error"` and compare the two results.
+Then do the same via `Engine.LogSubsystem.GetLogEntries` with `pattern="Error"` and compare the two results.
 
 ---
 
@@ -96,9 +96,9 @@ get a clean Python error / empty result, not a crash.
 
 ---
 
-Call `LogsToolset.GetLogEntries` with the **default** category (do NOT pass `category=""`) and show
+Call `Engine.LogSubsystem.GetLogEntries` with the **default** category (do NOT pass `category=""`) and show
 that it returns nothing useful — confirming the documented gotcha that the default category
-(`"LogsToolset"`) matches no real log category.
+(`"LogSubsystem"`) matches no real log category.
 
 ---
 
@@ -112,4 +112,4 @@ me the surrounding context, then tell me which asset they refer to (if the path 
 ## Part 8 — Summary
 
 Summarize: which log file is active, its line count and size, how many Error vs Warning lines it
-contains, and whether both the `LogsToolset` path and the raw-file path agree.
+contains, and whether both the `LogSubsystem` path and the raw-file path agree.

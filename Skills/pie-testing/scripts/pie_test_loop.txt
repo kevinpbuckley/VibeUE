@@ -23,11 +23,11 @@ print("PIE requested; running now:", vibeue.exec_tool(APP, "IsPIERunning"),
       "-> if False, re-check in a later call before acting in-world")
 
 # Step 2 (a later call, once IsPIERunning is True): inspect runtime state.
-#   - logs:      call_tool ConsoleToolset.LogsToolset.GetLogEntries (a `pattern` is required)
+#   - logs:      call_tool Engine.LogSubsystem.GetLogEntries (a `pattern` is required)
 #   - a widget:  unreal.WidgetService.spawn_widget_in_pie(...), then
 #                SlateInspectorToolset.Snapshot -> GetUMGInfo -> ObjectToolset.GetProperties
 #                (get_live_property is gone)
-#   - input:     call_tool InputToolset.ApplyInput (entries + durationSeconds), or
+#   - input:     call_tool InputToolset.ApplyInput ({"request": {entries, durationSeconds}}), or
 #                unreal.InputService.start_injection(...) / stop_injection(...) for an open-ended hold
 #   - a picture: call_tool SceneCaptureToolset.CaptureGameViewport
 # Assert on what you read and print expected vs actual — a completed step is not a verification.

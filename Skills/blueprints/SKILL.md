@@ -82,7 +82,7 @@ unreal.BlueprintService.get_timelines("/Game/Blueprints/BP_Player")
 call_tool(tool_name="AddVariable",
           toolset_name="BlueprintToolsets.BlueprintToolset",
           arguments={"blueprint": {"refPath": "/Game/BP/BP_Player.BP_Player"},
-                     "name": "Health", "typeName": "float"})
+                     "variableName": "Health", "typeName": "float"})
 ```
 
 **3. Inside `execute_python`, `vibeue.exec_tool`** — the same dispatch in-process, so a whole task
@@ -93,7 +93,7 @@ raises `RuntimeError` on a tool error. This is what the sample scripts use:
 import vibeue
 BT = "BlueprintToolsets.BlueprintToolset"
 vibeue.exec_tool(BT, "AddVariable", {"blueprint": {"refPath": "/Game/BP/BP_Player.BP_Player"},
-                                     "name": "Health", "typeName": "float"})
+                                     "variableName": "Health", "typeName": "float"})
 ```
 
 ### ⚠️ Object arguments are `{refPath}` handles, and the path must be the FULL object path
@@ -187,9 +187,9 @@ Three tools, by what the type is:
 
 | Tool | For |
 |---|---|
-| `AddVariable(Blueprint, Name, TypeName, Options)` | primitives and the basic structs, by **string** |
-| `AddStructVariable(Blueprint, Name, StructType, Options)` | **any** `UScriptStruct` — custom structs and engine structs outside the basic list (`HitResult`, `GameplayTag`, `FStateTreeDelegateDispatcher`…) |
-| `AddObjectVariable(Blueprint, Name, ObjectClass, Options)` | an object/class reference |
+| `AddVariable(Blueprint, VariableName, TypeName, Options)` | primitives and the basic structs, by **string** |
+| `AddStructVariable(Blueprint, VariableName, StructType, Options)` | **any** `UScriptStruct` — custom structs and engine structs outside the basic list (`HitResult`, `GameplayTag`, `FStateTreeDelegateDispatcher`…) |
+| `AddObjectVariable(Blueprint, VariableName, ObjectClass, Options)` | an object/class reference |
 
 **`AddVariable`'s supported `TypeName` strings**, from its own documentation: primitives `bool`,
 `int`, `float`, `byte`, `string`, `name`, `text`; structs `Vector`, `Rotator`, `Transform`,
@@ -220,11 +220,11 @@ not cover: that is `AddObjectVariable`.
 ```python
 bp = ref("/Game/Blueprints/BP_Player")
 
-vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": "Health", "typeName": "float"})
-vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "name": "Waypoints", "typeName": "Vector",
+vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": "Health", "typeName": "float"})
+vibeue.exec_tool(BT, "AddVariable", {"blueprint": bp, "variableName": "Waypoints", "typeName": "Vector",
                                      "options": {"containerType": "ARRAY",
                                                  "category": "Patrol"}})
-vibeue.exec_tool(BT, "AddObjectVariable", {"blueprint": bp, "name": "DeathFX",
+vibeue.exec_tool(BT, "AddObjectVariable", {"blueprint": bp, "variableName": "DeathFX",
                                            "objectClass": {"refPath": "/Script/Niagara.NiagaraSystem"}})
 vibeue.exec_tool(BT, "CompileBlueprint", {"blueprint": bp})
 ```

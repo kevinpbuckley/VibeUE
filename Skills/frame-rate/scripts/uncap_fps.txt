@@ -2,8 +2,8 @@
 
 # uncap_fps.txt — remove every frame-rate cap, using UE 5.9's own toolsets.
 #
-# These are call_tool steps, NOT execute_python: Epic's ConsoleToolset and
-# ConfigSettingsToolset carry no PythonCallable, so unreal.ConsoleToolset does not exist.
+# These are call_tool steps, NOT execute_python: Epic's Engine.ConsoleSubsystem and
+# ConfigSettingsToolset carry no PythonCallable, so unreal.ConsoleSubsystem does not exist.
 #
 # 1) The cvar caps (take effect immediately, nothing to save):
 call_tool SetCVarValue {"name": "t.MaxFPS", "value": "0"}

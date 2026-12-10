@@ -26,7 +26,7 @@ newDisplayName). Use the engine for everything else:
    `EditorToolset.ObjectToolset` (GetProperties / SetProperties / ListProperties /
    GetPropertySchema). Slot layout is a write on the widget's `Slot` object. Native widget
    types: `ObjectToolset.SearchSubclasses` with BaseClass=/Script/UMG.Widget
- - animations: `WidgetAnimationToolset` (CreateWidgetAnimation / ListWidgetAnimations /
+ - animations: `WidgetBlueprintEditorSubsystem` (CreateWidgetAnimation / ListWidgetAnimations /
    RenameWidgetAnimation / SetWidgetAnimationLength / RemoveWidgetAnimation /
    AddWidgetToAnimation), then the MovieScene*Extensions chain for tracks and keys -- a
    `UWidgetAnimation` is a `UMovieSceneSequence`

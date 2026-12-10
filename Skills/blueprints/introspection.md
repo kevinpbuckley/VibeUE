@@ -158,7 +158,7 @@ replacements return **much smaller** structs — do not expect the old field set
 | `list_overridable_functions(bp)` → `OverridableFunctionInfo` | `BlueprintToolset.ListFunctions` / `ListEvents` — both list local **plus inheritable** members (parent chain and implemented interfaces), and `is_implemented` is the old `already_overridden` | same three fields; **no `owner_class`, `is_event_style`, `is_native_event`, `parameters` or `return_type`** |
 | `override_function(bp, name)` | `AddEvent` (void/latent → event in the EventGraph) or `AddFunctionGraph` (returns a value → its own graph), **named after the inherited member** | the node / graph; both idempotent |
 | `list_variables` / `get_variable_info` | `BlueprintToolset.ListVariables(Blueprint, Scope, Graph, bIncludeInherited)` | `FBlueprintVariableInfo` — **only `name` and `writable`** |
-| `get_node_pins` / `get_node_details` | `BlueprintToolset.GetNodeInfos` / `GetNodeTypePins`, or `BlueprintDslToolset.Schema` | `FBlueprintNodeInfo`: `type_id`, `node` (handle), `position`, `input_pins`, `output_pins` — **no `node_id`** |
+| `get_node_pins` / `get_node_details` | `BlueprintToolset.GetNodeInfos` / `GetNodeTypePins`, or `BlueprintDslToolset.Schema` | `FBlueprintNodeInfo`: `reference`, `anchor_name`, `description`, `node` (handle), `position`, `input_pins`, `output_pins` — **no `node_id`** |
 
 So a variable's **type, default, category, tooltip, read-only and replication** are four different
 lookups now, not one struct:

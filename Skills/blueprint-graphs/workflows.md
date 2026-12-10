@@ -65,8 +65,9 @@ There is no `list_overridable_functions`. Use:
   `is_event_style` flag any more, the list you found it in *is* the answer.
 - `BlueprintToolset.GetParent(Blueprint)` plus `search_symbols` / `get_symbol` on the parent class
   when you need a member's signature, which `FBlueprintFunctionInfo` does not carry.
-- `BlueprintToolset.FindNodeTypes(Graph, "AddEvent|")` — the palette's own list of event nodes this
-  graph will accept.
+- `BlueprintToolset.FindNodeReferences(Graph, "Add Event")` — the palette's own event entries this
+  graph will accept (each match's `reference` is the `entry …` form; place it with `AddEvent`, not
+  `CreateNode`).
 - `BlueprintToolset.ListCompatibleEventFunctions(Node)` answers a different question: the functions
   a given `CreateDelegate` node can bind to.
 

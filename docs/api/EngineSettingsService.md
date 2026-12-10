@@ -10,7 +10,7 @@ Generated from the editor's reflection (what `get_symbol` shows). Back to the [A
 Engine Settings Service - two Python-only PIE helpers. This service has NO AI tools.
 
 Engine settings are engine-native on the 5-9 branch, so nothing here is a tool any more. Cvars,
-console commands and scalability are `ConsoleToolset`; everything in Project Settings or Editor
+console commands and scalability are `Engine.ConsoleSubsystem`; everything in Project Settings or Editor
 Preferences -- ULevelEditorPlaySettings included, at Editor / LevelEditor / PlayIn -- is
 `ConfigSettingsToolset`; a raw ini key with no registered section is `FileSystemToolset`. Not
 ObjectToolset: a UDeveloperSettings object is a native CDO, which SetProperties refuses. See the

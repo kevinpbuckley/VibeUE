@@ -38,8 +38,8 @@ assert not les.is_in_play_in_editor(), "stop PIE before editing a Blueprint"
 docs = vibeue.exec_tool(DSL, "Docs", {})
 print("grammar chars:", len(docs))
 
-# 2. Resolve the reference, then its pins. A palette type id (Development|PrintString) is a
-#    CreateNode argument, NOT a DSL call head — these are two different naming systems.
+# 2. Resolve the reference, then its pins. The reference is the one name for a node: the DSL
+#    call head here, and the `reference` argument of BlueprintToolset.CreateNode / GetNodeTypePins.
 print("refs:", vibeue.exec_tool(DSL, "FindNodeReferences", {"assetPath": BPP, "query": "print string"}))
 print("schema:", vibeue.exec_tool(DSL, "Schema",
                                   {"assetPath": BPP, "nodeType": "KismetSystemLibrary.PrintString"}))

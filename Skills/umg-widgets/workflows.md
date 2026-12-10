@@ -1,6 +1,6 @@
 ---
 name: umg-widgets/workflows
-description: Step-by-step UMG widget task workflows — create a WBP, build a menu, position on canvas, inspect with DescribeWidget, style fonts/brushes with ObjectToolset, animate with WidgetAnimationToolset + SequencerScripting, bind events, edit the hierarchy, screenshot the open designer, and run PIE checks.
+description: Step-by-step UMG widget task workflows — create a WBP, build a menu, position on canvas, inspect with DescribeWidget, style fonts/brushes with ObjectToolset, animate with WidgetBlueprintEditorSubsystem + SequencerScripting, bind events, edit the hierarchy, screenshot the open designer, and run PIE checks.
 ---
 
 # UMG Widget Workflows
@@ -220,13 +220,13 @@ Runnable: `scripts/apply_brush.txt`.
 
 ## Widget Animation
 
-`UWidgetAnimation` extends `UMovieSceneSequence`, so `WidgetAnimationToolset` owns the lifecycle and
+`UWidgetAnimation` extends `UMovieSceneSequence`, so `WidgetBlueprintEditorSubsystem` owns the lifecycle and
 bindings and SequencerScripting owns tracks, sections and keys.
 
 ```python
 import unreal
 
-WAT = unreal.WidgetAnimationToolset
+WAT = unreal.get_editor_subsystem(unreal.WidgetBlueprintEditorSubsystem)
 path = "/Game/UI/WBP_MainMenu"
 wbp  = unreal.load_asset(path)
 title = unreal.load_object(None, f"{path}.WBP_MainMenu:WidgetTree.HeaderTitle")

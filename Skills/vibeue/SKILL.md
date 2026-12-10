@@ -373,8 +373,8 @@ drops it.
 | Start / stop / query PIE | `EditorToolset.EditorAppToolset` -> `StartPIE` / `StopPIE` / `IsPIERunning` |
 | Capture the game (with UMG) / the editor viewport / the editor window | `SceneCaptureToolset.SceneCaptureToolset` -> `CaptureGameViewport` / `CaptureEditorViewport`, `CaptureActiveEditorView`; `EditorToolset.EditorAppToolset` -> `CaptureEditorImage`, `CaptureAssetImage` |
 | Click, drag, type in a running UI | `SlateInspectorToolset.SlateInspectorToolset` (see `pie-testing` / `umg-widgets`) |
-| Logs | `ConsoleToolset.LogsToolset` -> `GetLogEntries` (pass a `pattern` or `logCategory`) |
-| Console command | `ConsoleToolset.ConsoleToolset` -> `RunConsoleCommand` |
+| Logs | `Engine.LogSubsystem` -> `GetLogEntries` (pass a `pattern` or `logCategory`) |
+| Console command | `Engine.ConsoleSubsystem` -> `RunConsoleCommand` |
 | Assets: find, move, references, dependencies, redirectors | `EditorToolset.AssetToolset` |
 | Materials and instances | `EditorToolset.MaterialToolset`, `EditorToolset.MaterialInstanceToolset` (VibeUE's `MaterialService` is deleted) |
 | Any object property | `EditorToolset.ObjectToolset` -> `GetProperties` / `SetProperties` |

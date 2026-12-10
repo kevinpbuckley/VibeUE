@@ -1,7 +1,7 @@
 ---
 name: engine-settings
 display_name: Engine Settings, CVars & Scalability
-description: Read and write console variables, scalability levels, engine/project INI values and UDeveloperSettings sections using Unreal 5.9's own ConsoleToolset, ConfigSettingsToolset and FileSystemToolset. Use when the user asks to set a cvar, change quality/scalability, edit DefaultEngine.ini or a Project Settings value, uncap the frame rate, or inspect an engine setting.
+description: Read and write console variables, scalability levels, engine/project INI values and UDeveloperSettings sections using Unreal 5.9's own Engine.ConsoleSubsystem, ConfigSettingsToolset and FileSystemToolset. Use when the user asks to set a cvar, change quality/scalability, edit DefaultEngine.ini or a Project Settings value, uncap the frame rate, or inspect an engine setting.
 unreal_classes:
   - UDeveloperSettings
   - UGameUserSettings
@@ -22,24 +22,29 @@ keywords:
 `ProjectSettingsService` were removed on the 5-9 branch — Epic's own toolsets cover all of it, and
 cover it better (see "Why the old service is gone" at the end).
 
-> ⚠️ **These toolsets are `call_tool` only.** Unlike VibeUE's services, Epic's `ConsoleToolset`,
-> `ConfigSettingsToolset`, `FileSystemToolset` and `ObjectToolset` UFUNCTIONs carry **no
-> `PythonCallable`** — `unreal.ConsoleToolset.get_cvar_value(...)` does **not** exist. Reach them
-> with `call_tool`, not from inside `execute_python`. (`ConsoleToolset.LogsToolset` is the one
-> exception; it is Python-callable.)
+> ⚠️ **These toolsets are `call_tool` only.** Unlike VibeUE's services, Epic's
+> `Engine.ConsoleSubsystem`, `ConfigSettingsToolset`, `FileSystemToolset` and `ObjectToolset`
+> UFUNCTIONs carry **no `PythonCallable`** — `unreal.ConsoleSubsystem.get_cvar_value(...)` does
+> **not** exist. Reach them with `call_tool`, not from inside `execute_python`.
+> (`Engine.LogSubsystem` is the one exception; its tools are Python-callable.)
 >
-> Enable **ConsoleToolset**, **ConfigSettingsToolset** and **FileSystemToolset** in the project if
-> `list_toolsets` does not show them.
+> **Names changed in the 5.9.0 release.** The previews shipped these as a `ConsoleToolset` plugin
+> (`ConsoleToolset.ConsoleToolset.*`, `ConsoleToolset.LogsToolset.*`). They are now engine
+> subsystems, `Engine.ConsoleSubsystem` and `Engine.LogSubsystem`, with the same tool and parameter
+> names, and are always there: no plugin to enable.
+>
+> Enable **ConfigSettingsToolset** and **FileSystemToolset** in the project if `list_toolsets` does
+> not show them.
 
 ## Console variables
 
 | Want | Tool |
 |---|---|
-| Read a cvar | `ConsoleToolset.GetCVarValue` |
-| Write a cvar | `ConsoleToolset.SetCVarValue` — type-checks the input and **refuses read-only cvars** with "Console variable is read-only: X" |
-| Find cvars by substring | `ConsoleToolset.SearchCVars` — returns help text plus current value |
-| Run any console command | `ConsoleToolset.RunConsoleCommand` |
-| Read command output | `ConsoleToolset.LogsToolset.GetLogEntries` (console output goes to the log, not the tool result) |
+| Read a cvar | `Engine.ConsoleSubsystem.GetCVarValue` |
+| Write a cvar | `Engine.ConsoleSubsystem.SetCVarValue` — type-checks the input and **refuses read-only cvars** with "Console variable is read-only: X" |
+| Find cvars by substring | `Engine.ConsoleSubsystem.SearchCVars` — returns help text plus current value |
+| Run any console command | `Engine.ConsoleSubsystem.RunConsoleCommand` |
+| Read command output | `Engine.LogSubsystem.GetLogEntries` (console output goes to the log, not the tool result) |
 
 ```
 call_tool SetCVarValue   {"name": "r.ReflectionMethod", "value": "1"}
@@ -61,7 +66,7 @@ which is the closest substitute.
 
 | Want | Tool |
 |---|---|
-| All group levels | `ConsoleToolset.RunConsoleCommand("Scalability")` → reads back from the log; or `SearchCVars {"name": "sg."}` |
+| All group levels | `Engine.ConsoleSubsystem.RunConsoleCommand("Scalability")` → reads back from the log; or `SearchCVars {"name": "sg."}` |
 | One group | `SetCVarValue {"name": "sg.ShadowQuality", "value": "2"}` |
 | Overall preset | `RunConsoleCommand("Scalability 3")` (or `"Scalability cine"`) |
 

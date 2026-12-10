@@ -252,8 +252,9 @@ it** — `K2_SetActorLocation`, not `SetActorLocation`.
 `parent.Function` is `Super::Function`. Function-local variables and parameters are `local.Name`
 inside their function (only variables are writable). Non-member nodes use a `|` token: `|MakeArray`,
 `|FormatText`, `|CreateDelegate`, `Timeline|Name`, `AddComponent|Name`, and entry families such as
-`Key|F5`. **`BlueprintToolset`'s palette type ids (`Category|Name`, e.g. `Development|PrintString`)
-are not DSL call heads.**
+`Key|F5`. The same references are what `BlueprintToolset.CreateNode` and `GetNodeTypePins` take
+since the 5.9.0 release; a palette path such as `Development|Print String` is only a search term
+(`BlueprintToolset.FindReferencesForPaletteEntry`), never a call head.
 
 Macros use their library asset or `self` as owner:
 `` (`/Engine/EditorBlueprintResources/StandardMacros.Gate`) ``, `` (`self.MyMacro`) ``.

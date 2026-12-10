@@ -227,12 +227,13 @@ transition_index = 0  # index within the state's Transitions array (read it with
 #
 #   call_tool ListVariables      {"blueprint": {"refPath": bp_path + ".STT_Rotate"}}
 #   call_tool AddStructVariable  {"blueprint": {"refPath": bp_path + ".STT_Rotate"},
-#                                 "name": "FinishRotatingDispatcher",
+#                                 "variableName": "FinishRotatingDispatcher",
 #                                 "structType": {"refPath": "/Script/StateTreeModule.StateTreeDelegateDispatcher"}}
 #   call_tool CompileBlueprint   {"blueprint": {"refPath": bp_path + ".STT_Rotate"}}
 #   call_tool SaveAsset          {"assetPath": bp_path}               # EditorToolset.AssetToolset
 #
-# Parameters are blueprint, name, structType, options. Check structType's exact form with
+# Parameters are blueprint, variableName, structType, options (the 5.9 previews called the second
+# one `name`). Check structType's exact form with
 # get_symbol name="BlueprintToolsets.BlueprintToolset.AddStructVariable" before writing it.
 
 # Step 2: Set that transition element's Trigger to OnDelegate — Epic ObjectToolset.
