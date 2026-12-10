@@ -2583,6 +2583,20 @@ bool ULandscapeService::SmoothAtLocation(
 	// Pre-compute Gaussian weights for the kernel
 	float Sigma = static_cast<float>(KernelRadius) / 2.0f;
 	float SigmaSq2 = 2.0f * Sigma * Sigma;
+	const int32 KernelSize = 2 * KernelRadius + 1;
+	TArray<float> KernelWeights;
+	KernelWeights.SetNumUninitialized(KernelSize * KernelSize);
+	float WeightSum = 0.0f;
+	for (int32 DY = -KernelRadius; DY <= KernelRadius; DY++)
+	{
+		for (int32 DX = -KernelRadius; DX <= KernelRadius; DX++)
+		{
+			float Dist = FMath::Sqrt(static_cast<float>(DX * DX + DY * DY));
+			float Weight = FMath::Exp(-(Dist * Dist) / SigmaSq2);
+			KernelWeights[(DY + KernelRadius) * KernelSize + (DX + KernelRadius)] = Weight;
+			WeightSum += Weight;
+		}
+	}
 
 	// Create output copy
 	TArray<uint16> SmoothedData = HeightData;
@@ -2601,15 +2615,12 @@ bool ULandscapeService::SmoothAtLocation(
 			{
 				// Gaussian-weighted average over KernelRadius neighborhood
 				float Sum = 0.0f;
-				float WeightSum = 0.0f;
+				const float* Weight = KernelWeights.GetData();
 				for (int32 DY = -KernelRadius; DY <= KernelRadius; DY++)
 				{
 					for (int32 DX = -KernelRadius; DX <= KernelRadius; DX++)
 					{
-						float Dist = FMath::Sqrt(static_cast<float>(DX * DX + DY * DY));
-						float Weight = FMath::Exp(-(Dist * Dist) / SigmaSq2);
-						Sum += static_cast<float>(HeightData[(Y + DY) * SizeX + (X + DX)]) * Weight;
-						WeightSum += Weight;
+						Sum += static_cast<float>(HeightData[(Y + DY) * SizeX + (X + DX)]) * *Weight++;
 					}
 				}
 				float Average = Sum / WeightSum;
