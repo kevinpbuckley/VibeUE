@@ -69,10 +69,14 @@ namespace
 		// UE 5.9 made the JSON id private; GetRequestId() is the public accessor. Its own operator== and
 		// GetTypeHash ARE exported in 5.9, so this could key on the struct, but the string form is what
 		// GRunningCalls is keyed on for cancellation, so it stays.
-		// Epic's server hands RunAsync and CancelAsync the same SessionId and InvocationSerial for one call (both
-		// empty / 0 for sessionless calls), so they keep one client's cancel away from another client's call.
+		// Epic's server hands RunAsync and CancelAsync the same SessionId and InvocationSerial for a sessioned
+		// call, and a unique InvocationId for a sessionless call, so including all three keeps one client's
+		// cancel away from another client's call in both modes.
 		const TSharedPtr<FJsonValue>& Id = RequestId.GetRequestId();
-		return FString::Printf(TEXT("%s|%llu|%s"), *RequestId.SessionId, RequestId.InvocationSerial,
+		return FString::Printf(TEXT("%s|%llu|%s|%s"),
+			*RequestId.SessionId,
+			RequestId.InvocationSerial,
+			*RequestId.InvocationId.ToString(EGuidFormats::Digits),
 			Id.IsValid() ? *Id->AsString() : TEXT(""));
 	}
 
