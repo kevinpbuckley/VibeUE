@@ -61,7 +61,7 @@ print("interfaces:", vibeue.exec_tool(BT, "ListInterfaces",
 #    "already_overridden" flag.
 for e in vibeue.exec_tool(BT, "ListEvents", {"blueprint": bp}):
     print("event:", e)
-vibeue.exec_tool(BT, "AddEvent", {"blueprint": bp, "eventName": "Interact", "position": [0, 0]})
+vibeue.exec_tool(BT, "AddEvent", {"blueprint": bp, "eventName": "Interact", "position": {"x": 0, "y": 0}})
 vibeue.exec_tool(BT, "AddFunctionGraph", {"blueprint": bp, "graphName": "GetDisplayName"})
 vibeue.exec_tool(BT, "CompileBlueprint", {"blueprint": bp})
 vibeue.exec_tool(AS, "SaveAsset", {"assetPath": BP_PATH})

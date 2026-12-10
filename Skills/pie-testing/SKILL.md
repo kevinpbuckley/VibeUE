@@ -13,7 +13,7 @@ unreal_classes:
 engine_toolsets:
   - EditorToolset.EditorAppToolset
   - AutomationTestToolset
-  - ConsoleToolset
+  - Engine.ConsoleSubsystem
   - InputToolset
   - SceneCaptureToolset
   - SlateInspectorToolset
@@ -186,7 +186,8 @@ block and after an exception inside it.
 
 When the shared editor is busy, belongs to someone else, or a check must start from a clean editor, run the
 script in a private headless editor instead of writing a launcher (#720). Standard library only; it runs under
-the engine's own `Engine/Binaries/ThirdParty/Python3/Win64/python.exe`:
+the engine's own Python (`Engine/Binaries/ThirdParty/Python3/3.13/Win64/python.exe` on UE 5.9.0; the
+5.9 previews and 5.8 had it at `Python3/Win64/python.exe`):
 
 ```
 python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.uproject --map /Game/Maps/Test \
@@ -351,11 +352,11 @@ are `call_tool`; VibeUE services are `unreal.<Service>.<method>()` inside `execu
 |---|---|
 | `start_pie` / `stop_pie` / `wait_for_pie` | `call_tool` → `EditorAppToolset.StartPIE` / `StopPIE` / `IsPIERunning` (`StartPIE` returns after warmup; then wait for the player controller) |
 | click / drag / type on the UI | `SlateInspectorToolset.SlateInspectorToolset.Click` / `Drag` / `Type` — see "Drive a running UI" above |
-| `inject_action_for` / `inject_key` | `call_tool` → `InputToolset.ApplyInput` (`entries` + `durationSeconds`). VibeUE keeps `unreal.InputService.start_injection(...)` / `stop_injection(...)` in `execute_python` for an **indefinite** hold released later, and `inject_action(...)` for a one-tick queued tap |
+| `inject_action` / `inject_action_for` / `inject_key` | `call_tool` → `InputToolset.ApplyInput` (a `request` with `entries` + `durationSeconds`; `0` is a one-tick tap). VibeUE keeps only `unreal.InputService.start_injection(...)` / `stop_injection(...)` in `execute_python`, for an **indefinite** hold released later |
 | `wait` | a later tool call, or a top-level `await asyncio.sleep(...)` in one `execute_python` script |
-| `assert_log` | `call_tool` → `ConsoleToolset.LogsToolset.GetLogEntries` (it requires a `pattern`). Read the log before the run and compare, since nothing scopes it to your run now |
+| `assert_log` | `call_tool` → `Engine.LogSubsystem.GetLogEntries` (it requires a `pattern`). Read the log before the run and compare, since nothing scopes it to your run now |
 | `capture_game` | `call_tool` → `SceneCaptureToolset.SceneCaptureToolset.CaptureGameViewport`, or `await vibeue.capture_game(path)` in a script |
-| `console_command` | `call_tool` → `ConsoleToolset.RunConsoleCommand`, or `unreal.PIEActorService.console_command(selector, cmd)` when it must run in one specific PIE world |
+| `console_command` | `call_tool` → `Engine.ConsoleSubsystem.RunConsoleCommand`, or `unreal.PIEActorService.console_command(selector, cmd)` when it must run in one specific PIE world |
 | `python_assert` / `python_assert_number` | your own comparison inside Epic's `execute_python`: read the live value, compare it, and print expected *and* actual as the evidence |
 | `preflight: {save_dirty_assets, compile_blueprints}` | `unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)`, and `BlueprintToolsets.BlueprintToolset.CompileBlueprint` via `call_tool`, **before** you start PIE |
 | `dependencies` freshness hashing | nothing — no tool hashes inputs or reports `stale`. Save, compile, re-run after changes |
@@ -625,25 +626,28 @@ inject input directly; no OS window focus needed:
 ```python
 import unreal
 
-# VibeUE keeps two of these for an INDEFINITE hold you release later (X/Y/Z map onto the
+# VibeUE keeps two calls, for an INDEFINITE hold you release later (X/Y/Z map onto the
 # action's value type, Boolean uses X != 0): hold an Enhanced Input action down ...
 print(unreal.InputService.start_injection("/Game/Input/IA_Fire_Secondary"))
 # ... and release it, in a LATER call, whenever the test says to:
 print(unreal.InputService.stop_injection("/Game/Input/IA_Fire_Secondary"))
-# inject_action(...) is different: a single press QUEUED for the next input tick and released on
-# the one after.
 ```
 
-**Every bounded press or hold is Epic's now** — `inject_action_for` and `inject_key` are gone. Use
-`InputToolset.ApplyInput` via `call_tool`, which takes `entries` plus a `durationSeconds`
-(`0` = a tap: down then up; `> 0` = held for that long, then released):
+**Every tap and every bounded press or hold is Epic's now** — `inject_action`, `inject_action_for`
+and `inject_key` are gone. Use
+`InputToolset.ApplyInput` via `call_tool`, which takes one `request` object holding `entries` plus a
+`durationSeconds` (`0` = a tap: down then up; `> 0` = held for that long, then released) and an
+optional `world` (from `SceneCaptureToolset.ListWorlds`) to pick the PIE world:
 
 ```
-call_tool InputToolset.ApplyInput {"entries": [{"action": {"refPath": "/Game/Input/IA_Block.IA_Block"},
-                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 1.5}
-call_tool InputToolset.ApplyInput {"entries": [{"key": {"keyName": "SpaceBar"}, "value": {"x": 1, "y": 0, "z": 0}}],
-                                   "durationSeconds": 0}
+call_tool InputToolset.ApplyInput {"request": {"entries": [{"action": {"refPath": "/Game/Input/IA_Block.IA_Block"},
+                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 1.5}}
+call_tool InputToolset.ApplyInput {"request": {"entries": [{"key": {"keyName": "SpaceBar"},
+                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 0}}
 ```
+
+(The 5.9 previews took `entries` and `durationSeconds` as top-level arguments; the 5.9.0 release
+wraps them in `request`.)
 
 A Python call blocks the game thread, so PIE does not tick while it runs: inject in one call and
 read the game state in a LATER call, two or more frames on, or in the same call after a top-level
@@ -657,12 +661,15 @@ ended session is released into the editor or reported active in the next one.
 
 All return JSON with `success` and an `error_code` naming the problem (PIE not running,
 `NO_LOCAL_PLAYER` / `NO_PLAYER_CONTROLLER` while PIE or a client's join is still starting — retry on
-a later call —, unknown key, ...). Epic `ApplyInput` additionally rejects a **Simulate In Editor** session
-with `SIMULATE_NOT_PLAY`: Simulate has no player game viewport, so the Slate key events would be
-dropped. Use `StartPIE` (Play), not Simulate, when driving keys. Its `handled_down` / `handled_up`
-fields report whether a Slate widget *consumed* the event, not whether the key reached the player — a
-key the game polls with `WasInputKeyJustPressed` lands with `handled_down: false`. Verify from game
-state, not from those flags.
+a later call —, unknown key, ...). Epic's `ApplyInput` raises an error instead (with no play session
+on UE 5.9.0: "Toolset InputToolset.InputToolset uses instance dispatch but its dispatch target could
+not be resolved. The instance does not exist yet, or has been destroyed." — start PIE first; an
+entry another `ApplyInput` call on the same player still holds; a zero `value`). It writes straight into the player's input, so
+it needs no window focus and UI input mode does not block it; CommonUI actions never see it. Its
+reply reports, per entry, `heldTicks`, `handledTicks`, `mappedTo` (what a key is mapped to) and
+`bHasHandler`: `handledTicks: 0` with `bHasHandler: false` means nothing in the player's input stack
+was bound when the press started. Code that polls key or action state is not counted, so verify from
+game state as well, not only from those fields.
 
 ## Seeing the game — `CaptureGameViewport` (engine-native in 5.9)
 
@@ -728,7 +735,7 @@ unreal.PerformanceService.set_background_throttling(True)    # after
 
 ## When to use PIE
 
-- Verifying a Blueprint event fires (combine with log inspection — see `LogsToolset`)
+- Verifying a Blueprint event fires (combine with log inspection — see `LogSubsystem`)
 - Validating gameplay logic (damage, scoring, state transitions)
 - Testing widgets in their real runtime context (combine with `umg-widgets` skill's `spawn_widget_in_pie`)
 - Reproducing user-reported runtime bugs

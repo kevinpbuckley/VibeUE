@@ -57,7 +57,7 @@ arguments={"script": {"language": "Python", "content": "<python source>"}}
 import unreal
 bp = unreal.load_asset("/Game/Blueprints/BP_Enemy")
 ref = {"refPath": bp.get_path_name()}
-await call_tool("BlueprintToolsets.BlueprintToolset.AddVariable", blueprint=ref, name="Health", typeName="float")
+await call_tool("BlueprintToolsets.BlueprintToolset.AddVariable", blueprint=ref, variableName="Health", typeName="float")
 await call_tool("BlueprintToolsets.BlueprintToolset.CompileBlueprint", blueprint=ref)   # raises on errors
 {"variables": await call_tool("BlueprintToolsets.BlueprintToolset.ListVariables", blueprint=ref)}
 ```
@@ -97,7 +97,7 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
 | Assets, UVs, PIE and engine settings | `asset-management`, `uv-mapping`, `engine-settings` |
 | PIE testing, profiling, frame rate | `pie-testing`, `profiling`, `frame-rate` |
 | Editor viewport camera and look | `viewport` |
-| Customizable Objects (Mutable) | `customizable-object` |
+| Customizable Objects (Mutable) | none: Epic's skill `/Script/MutableAgentSkills.MutableGraphEditingSkill` and toolset `CustomizableObjectEditor.CustomizableObjectScriptingSubsystem` |
 
 ## Launch, readiness, health
 

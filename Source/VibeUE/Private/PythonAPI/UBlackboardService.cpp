@@ -1,7 +1,6 @@
 // Copyright Buckley Builds LLC 2026 All Rights Reserved.
 
 #include "PythonAPI/UBlackboardService.h"
-#include "Utils/VibeUEPIEGuard.h"
 
 #include "BehaviorTree/BehaviorTree.h"
 #include "BehaviorTree/BTCompositeNode.h"
@@ -12,274 +11,16 @@
 #include "BehaviorTree/BlackboardData.h"
 #include "BehaviorTreeServiceInternal.h"
 
-#include "AssetRegistry/AssetRegistryModule.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Bool.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Class.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Enum.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Float.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Int.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Name.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_NativeEnum.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Object.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Rotator.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_String.h"
-#include "BehaviorTree/Blackboard/BlackboardKeyType_Vector.h"
-#include "Editor.h"
-#include "FileHelpers.h"
-#include "HAL/FileManager.h"
 #include "Misc/PackageName.h"
-#include "Subsystems/AssetEditorSubsystem.h"
-#include "UObject/Package.h"
-#include "UObject/SavePackage.h"
 #include "UObject/UnrealType.h"
 
 namespace
 {
-	/**
-	 * Ancestor cap on every parent-chain walk. The engine blocks cycle CREATION only in
-	 * PostEditChangeProperty — a details-panel path these services do not take, and one a corrupt
-	 * asset never took either — so a chain with a cycle in it must terminate here by bound, not
-	 * by trust. No legitimate hierarchy approaches 64 levels.
-	 */
-	constexpr int32 kMaxParentDepth = 64;
-
-	/**
-	 * Name -> key type class. Explicit rather than reflective, so an unrecognised type is a
-	 * reported error instead of a silently created broken key.
-	 */
-	UClass* ResolveKeyTypeClass(const FString& TypeName)
-	{
-		static const TMap<FString, UClass*> Table = {
-			{ TEXT("Bool"),       UBlackboardKeyType_Bool::StaticClass() },
-			{ TEXT("Int"),        UBlackboardKeyType_Int::StaticClass() },
-			{ TEXT("Float"),      UBlackboardKeyType_Float::StaticClass() },
-			{ TEXT("String"),     UBlackboardKeyType_String::StaticClass() },
-			{ TEXT("Name"),       UBlackboardKeyType_Name::StaticClass() },
-			{ TEXT("Vector"),     UBlackboardKeyType_Vector::StaticClass() },
-			{ TEXT("Rotator"),    UBlackboardKeyType_Rotator::StaticClass() },
-			{ TEXT("Object"),     UBlackboardKeyType_Object::StaticClass() },
-			{ TEXT("Class"),      UBlackboardKeyType_Class::StaticClass() },
-			{ TEXT("Enum"),       UBlackboardKeyType_Enum::StaticClass() },
-			{ TEXT("NativeEnum"), UBlackboardKeyType_NativeEnum::StaticClass() },
-		};
-		UClass* const* Found = Table.Find(TypeName);
-		return Found ? *Found : nullptr;
-	}
-
-	/** Inverse of ResolveKeyTypeClass, for reporting. */
-	FString KeyTypeToName(const UBlackboardKeyType* KeyType)
-	{
-		if (!KeyType) { return FString(); }
-		FString Name = KeyType->GetClass()->GetName();
-		Name.RemoveFromStart(TEXT("BlackboardKeyType_"));
-		return Name;
-	}
-
 	UBlackboardData* LoadBlackboard(const FString& AssetPath)
 	{
 		// LOAD_NoWarn | LOAD_Quiet: "not found" is a value returned to the caller, not an incident
 		// worth engine warnings in the log — same rationale as the BT service's loads.
 		return LoadObject<UBlackboardData>(nullptr, *AssetPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
-	}
-
-	/**
-	 * Load AssetPath for writing, refusing when the write could not be trusted to land — the same
-	 * two refusals the BT service's OpenWriteGuard applies, for the same reasons:
-	 *
-	 *  - A Play In Editor session: live UBlackboardComponents computed their key IDs and value
-	 *    offsets from Keys at init. Mutating Keys under them makes every later read through those
-	 *    IDs type-confused — silently, at runtime, in the running game.
-	 *  - An open editor on the asset (a Blackboard editor, or a Behavior Tree editor whose tab
-	 *    hosts this blackboard): it holds its own view of the keys, would not show this change,
-	 *    and overwrites it on the human's next save.
-	 *
-	 * Returns an empty string on success (OutBoard set), otherwise the error.
-	 */
-	FString BlackboardWriteGuard(const FString& AssetPath, UBlackboardData*& OutBoard)
-	{
-		OutBoard = nullptr;
-
-		if (AssetPath.IsEmpty())
-		{
-			return TEXT("AssetPath is empty");
-		}
-		const FString LengthError = VibeBT::CheckNameLength(AssetPath, TEXT("AssetPath"));
-		if (!LengthError.IsEmpty())
-		{
-			return LengthError;
-		}
-
-		UBlackboardData* Board = LoadBlackboard(AssetPath);
-		if (!Board)
-		{
-			return FString::Printf(TEXT("Blackboard not found: %s"), *AssetPath);
-		}
-
-		if (GEditor)
-		{
-			const FString PlayRefusal = VibeBT::PlaySessionRefusal(AssetPath, ToRawPtr(GEditor->PlayWorld));
-			if (!PlayRefusal.IsEmpty())
-			{
-				return FString::Printf(
-					TEXT("A Play In Editor session is running; stop it and retry writing %s. Live "
-						 "UBlackboardComponents hold key IDs and value offsets computed from this "
-						 "asset's keys at init — mutating the keys under them type-confuses every "
-						 "later read. The asset on disk is unchanged."),
-					*AssetPath);
-			}
-
-			if (UAssetEditorSubsystem* AssetEditorSubsystem =
-				GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
-			{
-				if (AssetEditorSubsystem->FindEditorsForAsset(Board).Num() > 0)
-				{
-					return FString::Printf(
-						TEXT("An editor is open on %s; close it and retry. The open editor holds its "
-							 "own view of the keys, would not show this change, and would overwrite "
-							 "it on the next save from the editor."),
-						*AssetPath);
-				}
-			}
-		}
-
-		OutBoard = Board;
-		return FString();
-	}
-
-	/**
-	 * The engine's post-edit fix-ups for a key mutation — what UBlackboardData::
-	 * PostEditChangeProperty runs when a human edits Keys in the details panel, which these
-	 * services bypass by writing the array directly:
-	 *
-	 *  - PropagateKeyChangesToDerivedBlackboardAssets(): loaded child blackboards recompute their
-	 *    FirstKeyID / ParentKeys against the new chain. Without it their key IDs collide with the
-	 *    parent's until the next reload — the IDs every BT selector resolution hands out.
-	 *  - UpdateIfHasSynchronizedKeys(): the bHasSynchronizedKeys flag instances consult.
-	 *  - OnUpdateKeys broadcast: what an open Blackboard editor listens to. None can be open on
-	 *    THIS asset (the write guard refused that), but one can be open on a derived asset whose
-	 *    inherited keys just changed.
-	 */
-	void RunKeyChangeFixups(UBlackboardData* Board)
-	{
-		Board->PropagateKeyChangesToDerivedBlackboardAssets();
-		Board->UpdateIfHasSynchronizedKeys();
-		UBlackboardData::OnUpdateKeys.Broadcast(Board);
-	}
-
-	/** Dirty the package and save it to disk. Callers Modify() BEFORE mutating, not here. */
-	FString SaveBlackboard(UBlackboardData* Board)
-	{
-		Board->MarkPackageDirty();
-		if (!UEditorLoadingAndSavingUtils::SavePackages({ Board->GetOutermost() }, /*bOnlyDirty*/ false))
-		{
-			// Same discipline as CommitGraph: a mutation that failed to reach disk must not sit
-			// dirty in memory, where the next successful save of the asset ships it silently.
-			return FString::Printf(
-				TEXT("Failed to save Blackboard %s (read-only file or a held file lock?). The edit "
-					 "did not reach disk%s"),
-				*Board->GetPathName(),
-				*VibeBT::DiscardDirtyStateFromDisk(Board->GetOutermost()));
-		}
-		return FString();
-	}
-
-	/** Find an entry this asset owns directly (not inherited) by name. */
-	FBlackboardEntry* FindOwnEntry(UBlackboardData* Board, const FName& KeyName)
-	{
-		return Board->Keys.FindByPredicate(
-			[&KeyName](const FBlackboardEntry& Entry) { return Entry.EntryName == KeyName; });
-	}
-
-	/**
-	 * Every key inherited from Board's parent chain, walked manually rather than through the
-	 * cached UBlackboardData::ParentKeys (transient, refreshed only by UpdateParentKeys /
-	 * PostLoad). Child keys shadow a same-named parent key, matching UBlackboardData::GetKey.
-	 * Depth-bounded — see kMaxParentDepth.
-	 */
-	void CollectInheritedKeys(const UBlackboardData* Board, TArray<FBlackboardEntry>& OutInherited)
-	{
-		TSet<FName> Seen;
-		for (const FBlackboardEntry& Entry : Board->Keys)
-		{
-			Seen.Add(Entry.EntryName);
-		}
-		int32 Depth = 0;
-		for (const UBlackboardData* Ancestor = Board->Parent;
-			Ancestor && Depth < kMaxParentDepth; Ancestor = Ancestor->Parent, ++Depth)
-		{
-			for (const FBlackboardEntry& Entry : Ancestor->Keys)
-			{
-				bool bAlreadySeen = false;
-				Seen.Add(Entry.EntryName, &bAlreadySeen);
-				if (!bAlreadySeen)
-				{
-					OutInherited.Add(Entry);
-				}
-			}
-		}
-	}
-
-	/** True if KeyName exists somewhere in the parent chain (i.e. is inherited, not owned). */
-	bool IsInheritedName(UBlackboardData* Board, const FName& KeyName)
-	{
-		int32 Depth = 0;
-		for (const UBlackboardData* Ancestor = Board->Parent;
-			Ancestor && Depth < kMaxParentDepth; Ancestor = Ancestor->Parent, ++Depth)
-		{
-			if (Ancestor->Keys.ContainsByPredicate(
-				[&KeyName](const FBlackboardEntry& Entry) { return Entry.EntryName == KeyName; }))
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/** Whether Candidate appears in Board's own parent chain (cycle test, depth-bounded). */
-	bool ParentChainContains(const UBlackboardData* Board, const UBlackboardData* Candidate)
-	{
-		int32 Depth = 0;
-		for (const UBlackboardData* Ancestor = Board;
-			Ancestor && Depth < kMaxParentDepth; Ancestor = Ancestor->Parent, ++Depth)
-		{
-			if (Ancestor == Candidate)
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Guard + own-entry resolution shared by every per-key mutator. Returns the entry, or null
-	 * with OutError set — distinguishing "inherited" (real key, wrong asset to edit it on) from
-	 * "not found".
-	 */
-	FBlackboardEntry* ResolveOwnKeyForWrite(const FString& AssetPath, const FString& KeyName,
-		UBlackboardData*& OutBoard, FString& OutError)
-	{
-		OutError = VibeBT::CheckNameLength(KeyName, TEXT("KeyName"));
-		if (!OutError.IsEmpty())
-		{
-			return nullptr;
-		}
-		OutError = BlackboardWriteGuard(AssetPath, OutBoard);
-		if (!OutError.IsEmpty())
-		{
-			return nullptr;
-		}
-
-		const FName Name(*KeyName);
-		FBlackboardEntry* Entry = FindOwnEntry(OutBoard, Name);
-		if (!Entry)
-		{
-			OutError = IsInheritedName(OutBoard, Name)
-				? FString::Printf(TEXT("Key is inherited from the parent Blackboard: %s. Edit it on "
-									   "the asset that owns it."), *KeyName)
-				: FString::Printf(TEXT("Key not found: %s"), *KeyName);
-			return nullptr;
-		}
-		return Entry;
 	}
 
 	/** Human-readable, unique-within-tree label for a BT node, used in the affected-reference report. */
@@ -486,7 +227,7 @@ namespace
 TArray<FString> UBlackboardService::FindBlackboardKeyReferences(const FString& AssetPath,
 	const FString& KeyName)
 {
-	// Same sentinel convention as RenameBlackboardKey: a failure is one "ERROR: " entry, which a
+	// A failure is one "ERROR: " entry, which a
 	// real reference — always "<btPath>:<node>.<property>" with btPath under a content root —
 	// can never look like.
 	if (KeyName.IsEmpty())
@@ -506,71 +247,4 @@ TArray<FString> UBlackboardService::FindBlackboardKeyReferences(const FString& A
 	}
 
 	return SweepKeyReferences(Board, FName(*KeyName));
-}
-
-TArray<FString> UBlackboardService::RenameBlackboardKey(const FString& AssetPath, const FString& OldName,
-	const FString& NewName)
-{
-	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("BlackboardService.rename_blackboard_key");
-	// A rejected rename and a successful-but-unreferenced rename both have "nothing to report",
-	// which would otherwise both come back as an empty array. To keep the two distinguishable
-	// without changing the return type, a rejection returns a single sentinel entry prefixed
-	// "ERROR: " — a shape a real "<btPath>:<node>.<property>" reference can never take, since a
-	// BT package path always starts with a content root. A genuine, unreferenced success still
-	// returns a plain empty array.
-	if (OldName.IsEmpty() || NewName.IsEmpty() || OldName == NewName)
-	{
-		return { TEXT("ERROR: OldName and NewName must both be set and different") };
-	}
-	for (const FString& Candidate : { OldName, NewName })
-	{
-		const FString LengthError = VibeBT::CheckNameLength(Candidate, TEXT("key name"));
-		if (!LengthError.IsEmpty())
-		{
-			return { FString::Printf(TEXT("ERROR: %s"), *LengthError) };
-		}
-	}
-
-	UBlackboardData* Board = nullptr;
-	const FString GuardError = BlackboardWriteGuard(AssetPath, Board);
-	if (!GuardError.IsEmpty())
-	{
-		return { FString::Printf(TEXT("ERROR: %s"), *GuardError) };
-	}
-
-	const FName OldKeyName(*OldName);
-	const FName NewKeyName(*NewName);
-
-	FBlackboardEntry* Entry = FindOwnEntry(Board, OldKeyName);
-	if (!Entry)
-	{
-		// Missing entirely, or only present on the parent chain — nothing this asset owns to rename.
-		if (IsInheritedName(Board, OldKeyName))
-		{
-			return { FString::Printf(TEXT("ERROR: Key is inherited from the parent Blackboard: %s"), *OldName) };
-		}
-		return { FString::Printf(TEXT("ERROR: Key not found: %s"), *OldName) };
-	}
-
-	if (FindOwnEntry(Board, NewKeyName) || IsInheritedName(Board, NewKeyName))
-	{
-		// New name collides with an existing key — refuse rather than silently merging two keys.
-		return { FString::Printf(TEXT("ERROR: Key already exists: %s"), *NewName) };
-	}
-
-	Board->Modify();
-	Entry->EntryName = NewKeyName;
-	RunKeyChangeFixups(Board);
-	const FString SaveError = SaveBlackboard(Board);
-	if (!SaveError.IsEmpty())
-	{
-		// SaveBlackboard has already discarded the failed in-memory state back to disk, so no
-		// manual rollback is needed — and the BT sweep must not run against a rename that never
-		// took effect.
-		return { FString::Printf(TEXT("ERROR: %s"), *SaveError) };
-	}
-
-	// Sweep every BT that reads this blackboard — directly, or via a child blackboard that
-	// still inherits the renamed key — for key selectors still pointing at the old name.
-	return SweepKeyReferences(Board, OldKeyName);
 }

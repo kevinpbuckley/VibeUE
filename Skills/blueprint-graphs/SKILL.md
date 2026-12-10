@@ -108,7 +108,7 @@ def ref(p):
 bp = ref("/Game/BP/BP_Door")
 graph = vibeue.exec_tool(BT, "GetGraph", {"blueprint": bp, "graphName": "EventGraph"})
 node  = vibeue.exec_tool(BT, "CreateNode",
-                         {"graph": graph, "typeId": "Development|PrintString", "pos": [400, 0]})
+                         {"graph": graph, "reference": "KismetSystemLibrary.PrintString", "pos": {"x": 400, "y": 0}})
 ```
 
 ### ⚠️ No Blueprint edits during Play-In-Editor
@@ -269,7 +269,8 @@ than an entry, or when it is not representable as graph text at all:
 | One pin's literal value | `SetPinValue` / `GetPinValue` |
 | One wire | `ConnectPins` / `DisconnectPins` |
 | Inspect without a full document read | `ListGraphs`, `GetGraph`, `FindNodes`, `GetNodeInfos`, `GetConnectedSubgraph`, `GetNodeTypePins` |
-| Discover what can be placed | `FindNodeTypes`, `FindNodeCategories` (palette **type ids**, `Category\|Name`) |
+| Discover what can be placed | `FindNodeReferences` (free-text query), `FindReferencesForPaletteEntry` (a menu name as the palette shows it) — both return node **references** |
+| Timeline node + its template | `AddTimeline(Blueprint, Graph, Name)`; tracks and keys through the DSL or VibeUE's timeline tools |
 | Comment boxes | `AddCommentBox`, `ListCommentBoxes`, `Get`/`SetCommentBoxText`, `GetNodesInCommentBox`, `RemoveCommentBox` |
 | Node note bubbles | `GetNodeNote`, `SetNodeNote`, `IsNodeNotePinned`, `SetNodeNotePinned` |
 | Variables, their flags, categories, tooltips | `AddVariable` / `AddObjectVariable` / `AddStructVariable`, `ListVariables`, `Set*` |
@@ -280,16 +281,35 @@ than an entry, or when it is not representable as graph text at all:
 | Compile | `CompileBlueprint` (`bWarningsAsErrors` optional) |
 | Collapsed graphs you do not want flattened | `BlueprintToolset` — a DSL `Write` that changes a collapsed graph's entry **permanently replaces the collapsed node with flat nodes** |
 
-Two different naming systems, do not swap them:
+**One naming system since the 5.9.0 release: the node reference.** `CreateNode`, `GetNodeTypePins`
+and the DSL all take the same string, and `GetNodeInfos` reports it back as `reference`:
 
-- `BlueprintToolset` **type ids** are palette paths: `Development|PrintString`,
-  `Utilities|Operators|Add`, `Utilities|FlowControl|ForLoop`, `AddEvent|EventBeginPlay`,
-  `AddEvent|Custom|MyEvent`, `Default|EventDispatcherOnDamaged`, `|CallParentFunction`. Get them
-  from `FindNodeTypes`.
-- DSL **references** are `Owner.Member` (`KismetSystemLibrary.PrintString`, `self.UpdateScore`,
-  `parent.ReceiveBeginPlay`) plus a few `|` built-ins (`|MakeArray`, `|FormatText`,
-  `|CreateDelegate`, `Timeline|Name`, `AddComponent|Name`, `Key|F5`). Get them from
-  `FindNodeReferences`. **Palette type ids are not DSL call heads.**
+- `Owner.Member` for a function, variable or macro: `KismetSystemLibrary.PrintString`,
+  `self.UpdateScore`, `parent.ReceiveBeginPlay`, `set self.Health`, `cast Pawn`,
+  `/Engine/EditorBlueprintResources/StandardMacros.ForLoop`;
+- a few `|` built-ins for nodes with no owner: `|MakeArray`, `|FormatText`, `|CreateDelegate`,
+  `Timeline|Name`, `AddComponent|Name`, `Key|F5`.
+
+Get one from `FindNodeReferences(Graph, Query, ContextPins?)` — the query is matched against menu
+name, category path, keywords and reference, ignoring case and spaces — or, when you know the palette
+entry, `FindReferencesForPaletteEntry(Graph, "Development|Print String")`. Each match carries
+`reference`, `paletteName`, `category` and `owner`.
+
+`CreateNode` does not make entry points or timelines: events are `AddEvent` (a bare
+`ReceiveBeginPlay`, the `entry self.ReceiveBeginPlay` reference a search returns, or
+`Custom|MyEvent` for a new custom event), timelines are `AddTimeline`, and add-component nodes come
+only from a DSL `Write`.
+
+**Positions are objects, not arrays.** `pos` (`CreateNode`, `SetNodePosition`) and `position`
+(`AddEvent`) are `FIntPoint`: pass `{"x": 400, "y": 0}` (or `unreal.IntPoint(400, 0)` inside
+`execute_python`). `[400, 0]` is refused with "Unable to import JSON value that is neither string
+nor object into IntPoint property".
+
+> **Changed in the 5.9.0 release.** Preview builds had a second naming system, palette **type ids**
+> (`Development|PrintString`, `AddEvent|EventBeginPlay`), found with `FindNodeTypes` /
+> `FindNodeCategories` and passed to `CreateNode` as `typeId`. Those two tools are gone, `CreateNode`
+> and `GetNodeTypePins` take `reference`, and the `declaringClass` argument no longer exists. A call
+> that still sends `typeId` fails with "Missing required param(s) ['reference']", and `FindNodeTypes` with "Unknown tool".
 
 ### Pin-name rules (still true, and they apply to `ConnectPins` / `SetPinValue`)
 
@@ -305,8 +325,10 @@ Two different naming systems, do not swap them:
 | Set Timer by Event (`KismetSystemLibrary.K2_SetTimerDelegate`) | `execute`, `Delegate`, `Time`, `bLooping`, `bMaxOncePerFrame` |
 
 **Epic's toolset identifies a node by its object handle, not by a GUID string.** `FindNodes` returns
-`UEdGraphNode` handles and `GetNodeInfos` returns `FBlueprintNodeInfo` — `TypeId` (`Category|Title`),
-`Node` (the handle), `Position`, `InputPins`, `OutputPins`. There is no `node_id` field: chain the
+`UEdGraphNode` handles and `GetNodeInfos` returns `FBlueprintNodeInfo` — `Reference` (the string
+that would create the node; empty when it has none), `AnchorName` (a timeline's or add-component
+node's instance name), `Description`, `Node` (the handle), `Position`, `InputPins`, `OutputPins`.
+There is no `node_id` field: chain the
 handle a previous call returned into the next call. A node **GUID** string only turns up in VibeUE's
 `analyze_graph_layout` report (`nodes[].id`); to act on one of those, find the node by title with
 `FindNodes(graph, title)` and use the handle. Read the real pin list (`GetNodeTypePins`, or `Schema`
@@ -353,7 +375,7 @@ imperative equivalent and is idempotent: naming an inherited member *is* taking 
 
 Blueprint display titles and internal `UFunction` names routinely differ (`Get Actor Location` is
 `K2_GetActorLocation`; `VInterp To` is `VInterpTo`). Resolve the name before you write it:
-`FindNodeReferences` for a DSL reference, `FindNodeTypes` for a palette type id. If a lookup comes
+`FindNodeReferences` gives the reference both the DSL and `CreateNode` take. If a lookup comes
 back empty, make the search term **more** specific rather than raising the result cap.
 
 ### ⚠️ UE uses doubles for Blueprint math
@@ -446,7 +468,7 @@ Standard macros (`ForEachLoop`, `ForLoop`, `WhileLoop`, `DoOnce`, `DoN`, `Gate`,
 `FlipFlop`, `MultiGate`…) need no macro authoring at all — write `(for …)` / `(while …)` /
 `(if …)` where the grammar has a statement for it, reference
 `/Engine/EditorBlueprintResources/StandardMacros.<Name>` where it does not, or place one with
-`BlueprintToolset.CreateNode` and the palette type id (`Utilities|FlowControl|ForLoop`). `IsValid`
+`BlueprintToolset.CreateNode` and the same reference. `IsValid`
 is one node with both `Is Valid` and `Is Not Valid` exec outputs; there is no separate
 `IsNotValid` macro.
 
@@ -478,8 +500,21 @@ on-disk asset is already current.
 
 ### Timelines (16 tools)
 
-A Timeline is a `UK2Node_Timeline` node **plus** a `UTimelineTemplate` on the Blueprint, and no
-engine tool touches a `UTimelineTemplate`. The full CRUD — `add_timeline`, `modify_timeline`,
+A Timeline is a `UK2Node_Timeline` node **plus** a `UTimelineTemplate` on the Blueprint. The
+engine reaches part of it since UE 5.9.0, and VibeUE's tools stay for the rest:
+
+| Job | Engine (5.9.0) | VibeUE |
+|---|---|---|
+| Create an empty timeline by name | `BlueprintToolset.AddTimeline(blueprint, graph, name)` | `add_timeline` (also sets length, autoplay, loop) |
+| Length; float and event tracks | graph DSL: ``(tracks :length 2.0 (float `Alpha` (0.0 0.0) (2.0 1.0)) (event `Halfway` 1.0))`` on the timeline node | the `add_timeline_*_track` / `add_timeline_*_key` tools |
+| Vector and colour tracks, key interpolation, one key at a time, rename a track, clear a track | none | yes |
+| Autoplay / loop | `ObjectToolset.SetProperties` on `<Asset>.<Asset>_C:<Name>_Template` sets the template only; the node's own flags stay as they were | `modify_timeline` sets both |
+
+**Hazard:** the DSL writes a timeline's tracks as one whole set. Rewriting `(tracks ...)` replaces
+every key of every track it names, and it cannot spell vector or colour tracks or interpolation:
+do not round-trip a timeline through the DSL when it has any of those. Use the VibeUE tools.
+
+The full VibeUE CRUD — `add_timeline`, `modify_timeline`,
 `remove_timeline`, `get_timelines`, the four `add_timeline_*_track`, the four `add_timeline_*_key`,
 `remove_timeline_key`, `remove_timeline_track`, `rename_timeline_track`,
 `clear_timeline_track_keys` — is documented with signatures, pin names and sentinels in
@@ -498,8 +533,8 @@ Settings on the spawned `UTimelineComponent` are ordinary properties:
 | `get_graph_definition`, `get_graph_summary` | `BlueprintDslToolset.Read` (with a graph `Scope` for a summary) |
 | `get_connections` | `BlueprintDslToolset.Read` — wires are explicit in the DSL |
 | `get_nodes_in_graph` | `BlueprintToolset.FindNodes` + `GetNodeInfos`, or `BlueprintDslToolset.Read` |
-| `discover_nodes` | `BlueprintToolset.FindNodes` / `FindNodeTypes` / `FindNodeCategories`, or `BlueprintDslToolset.FindNodeReferences` |
-| `create_node_by_key`, `add_macro_instance_node`, `add_create_event_node`, `add_call_delegate_node` | `BlueprintToolset.CreateNode` with a palette type id, or a node form in a DSL `Write` |
+| `discover_nodes` | `BlueprintToolset.FindNodes` (nodes in a graph) / `FindNodeReferences` / `FindReferencesForPaletteEntry` (nodes that can be placed), or `BlueprintDslToolset.FindNodeReferences` |
+| `create_node_by_key`, `add_macro_instance_node`, `add_create_event_node`, `add_call_delegate_node` | `BlueprintToolset.CreateNode` with a node reference, or a node form in a DSL `Write` |
 | `delete_node` | `BlueprintToolset.DeleteNode` |
 | `connect_nodes` | `BlueprintToolset.ConnectPins` |
 | `disconnect_pin` | `BlueprintToolset.DisconnectPins` |
@@ -569,7 +604,10 @@ Load the matching file from this same folder:
   local reference. `null` clears such a pin.
 - Script-baked BP-CDO `TArray<TSubclassOf<...>>` defaults can be LOST on editor reload — read them
   back after a restart to confirm they persisted.
-- `ListGraphs` legitimately returns `[]` for Anim Blueprints — use `AnimGraphService.list_graphs`.
+- `ListGraphs` on an Animation Blueprint lists its AnimGraph, every state machine, state and
+  transition graph too. All transition rule graphs are named `Transition`, so `GetGraph` cannot pick
+  one by name; read and write those graphs with `AnimBlueprintToolset.AnimBlueprintDslToolset`
+  (the `animation-blueprint` skill).
   A Blueprint can hold several graph objects with the same `GraphName`; name-keyed code must reject
   the ambiguity rather than overwrite, and `FBlueprintGraphInfo.GraphPath` disambiguates.
 - Everything returning empty across a long session is usually a stale editor session, not a

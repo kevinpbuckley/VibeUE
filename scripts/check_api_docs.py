@@ -3,7 +3,8 @@
 """Offline check that the static API reference in docs/api still matches the source (#723).
 
 No editor needed: runs on any Python 3.9+ (on a machine with no system Python, use the engine's own:
-"C:/Program Files/Epic Games/UE_5.9/Engine/Binaries/ThirdParty/Python3/Win64/python.exe").
+"C:/Program Files/Epic Games/UE_5.9/Engine/Binaries/ThirdParty/Python3/3.13/Win64/python.exe" on
+UE 5.9.0; the 5.9 previews had it one folder up, at Python3/Win64/python.exe).
 
     python scripts/check_api_docs.py
 

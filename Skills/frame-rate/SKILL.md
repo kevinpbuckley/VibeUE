@@ -1,7 +1,7 @@
 ---
 name: frame-rate
 display_name: Frame Rate / FPS Caps
-description: Diagnose and remove FPS caps so the editor and game run uncapped (or at a target FPS). Use when the user says the editor/game is "locked", "capped", or "stuck" at a frame rate (commonly 60 FPS), asks to "unlock"/"uncap"/"raise" FPS, or wants to set a max FPS. Covers t.MaxFPS, VSync, fixed/smoothed frame rate, and background CPU throttling. Cvars and project settings go through UE 5.9's own ConsoleToolset and ConfigSettingsToolset via call_tool; VibeUE supplies only the background-throttling override.
+description: Diagnose and remove FPS caps so the editor and game run uncapped (or at a target FPS). Use when the user says the editor/game is "locked", "capped", or "stuck" at a frame rate (commonly 60 FPS), asks to "unlock"/"uncap"/"raise" FPS, or wants to set a max FPS. Covers t.MaxFPS, VSync, fixed/smoothed frame rate, and background CPU throttling. Cvars and project settings go through UE 5.9's own Engine.ConsoleSubsystem and ConfigSettingsToolset via call_tool; VibeUE supplies only the background-throttling override.
 vibeue_classes:
   - PerformanceService
 unreal_classes:
@@ -37,7 +37,7 @@ range). Read every source below before changing anything.
 > `RhiThreadMs` / `GpuMs` gates the frame, and it should be close to `FrameMs`. **If no single one of
 > them comes near `FrameMs`, that is the signature of a cap** — carry on down this page. See the
 > `profiling` skill for the full verdict/budget arithmetic.
-> Cvar and settings work is Epic's `ConsoleToolset` / `ConfigSettingsToolset` via `call_tool` -- see the
+> Cvar and settings work is Epic's `Engine.ConsoleSubsystem` / `ConfigSettingsToolset` via `call_tool` -- see the
 > `engine-settings` skill. VibeUE's `EngineSettingsService` was removed on the 5-9 branch.
 
 | # | Setting | Where | "Uncapped" value |
@@ -54,8 +54,8 @@ range). Read every source below before changing anything.
 
 ## Workflow — read the current state
 
-These are `call_tool` steps, **not** `execute_python`: Epic's `ConsoleToolset` and
-`ConfigSettingsToolset` carry no `PythonCallable`, so `unreal.ConsoleToolset` does not exist.
+These are `call_tool` steps, **not** `execute_python`: Epic's `Engine.ConsoleSubsystem` and
+`ConfigSettingsToolset` carry no `PythonCallable`, so `unreal.ConsoleSubsystem` does not exist.
 
 ```
 # 1 + 2: the cvar caps

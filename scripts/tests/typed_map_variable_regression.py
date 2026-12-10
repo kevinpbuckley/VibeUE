@@ -110,7 +110,7 @@ async def run(call_tool):
                {"before": before, "after": after})
 
         # Epic's AddVariable: a MAP container is FString-keyed (what the skill says).
-        await call_tool(f"{BT}.AddVariable", blueprint={"refPath": bp.get_path_name()}, name="ByString",
+        await call_tool(f"{BT}.AddVariable", blueprint={"refPath": bp.get_path_name()}, variableName="ByString",
                         typeName="float", options={"containerType": "MAP"})
         await call_tool(f"{BT}.CompileBlueprint", blueprint={"refPath": bp.get_path_name()})
         kind = _key_kind(unreal.get_default_object(bp.generated_class()), "ByString", "a", 1.0)

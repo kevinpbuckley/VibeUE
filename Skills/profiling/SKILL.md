@@ -6,7 +6,7 @@ vibeue_classes:
   - PerformanceService
 unreal_classes:
   - PerfToolset
-  - ConsoleToolset
+  - Engine.ConsoleSubsystem
   - EditorAppToolset
   - RewindDebuggerToolset
 keywords:
@@ -51,7 +51,7 @@ Unreal 5.9 ships its own performance surface, so most of this skill is now **Epi
 not VibeUE's:
 
 - **Epic's toolsets** — `PerfToolset` (with `StatsToolset`, `CsvProfilerToolset`,
-  `GpuProfilerToolset`), `ConsoleToolset` (with `LogsToolset`), `EditorAppToolset`,
+  `GpuProfilerToolset`), `Engine.ConsoleSubsystem` and `Engine.LogSubsystem`, `EditorAppToolset`,
   `FileSystemToolset`, `RewindDebuggerToolset` — are **`call_tool` actions**. They carry no
   `PythonCallable`, so `unreal.PerfToolset` **does not exist**. Run `describe_toolsets` on one for
   its exact action names, with `include_schemas: true` for the params.
@@ -64,7 +64,7 @@ not VibeUE's:
 | Was (removed) | Use instead | Style |
 |---|---|---|
 | `frame_timing` | `PerfToolset.StatsToolset.GetFrameTimings` → `FFrameTimings` (`FrameMs`, `GameThreadMs`, `RenderThreadMs`, `RhiThreadMs`, `GpuMs`) — the same numbers `stat unit` shows. **The CPU-vs-GPU verdict and the budget check are now *your* arithmetic over those fields** (STEP 0 below). | `call_tool`; `FFrameTimings` is `BlueprintType`, so it is also readable from Python |
-| `start_trace`, `stop_trace`, `get_trace_status`, `bookmark`, `region_start`, `region_end` | `ConsoleToolset.RunConsoleCommand` with `Trace.File <name> <channels>`, `Trace.Start`, `Trace.Stop`, `Trace.Status`, `Trace.Bookmark <name>`, `Trace.RegionBegin <name>`, `Trace.RegionEnd <name>`; read the replies with `ConsoleToolset.LogsToolset.GetLogEntries` | `call_tool` |
+| `start_trace`, `stop_trace`, `get_trace_status`, `bookmark`, `region_start`, `region_end` | `Engine.ConsoleSubsystem.RunConsoleCommand` with `Trace.File <name> <channels>`, `Trace.Start`, `Trace.Stop`, `Trace.Status`, `Trace.Bookmark <name>`, `Trace.RegionBegin <name>`, `Trace.RegionEnd <name>`; read the replies with `Engine.LogSubsystem.GetLogEntries` | `call_tool` |
 | `report` | Gone, with no replacement: compose the summary yourself and write it with `FileSystemToolset.WriteTextFile` | `call_tool` |
 | `start_pie`, `stop_pie` | `EditorAppToolset.StartPIE` / `StopPIE` / `IsPIERunning` — broader than VibeUE's pair (PIE vs Simulate, play mode, spawn transform, warmup) | `call_tool` |
 
@@ -197,7 +197,7 @@ here is a category error; they will not move the number.
 
 | Bottleneck field | Meaning | Where to look next |
 |---|---|---|
-| **`GameThreadMs`** | CPU, game thread | Tick / Blueprint / AI / animation. Run `stat dumpframe -ms=0.5 -root=gamethread` then read the log (`ConsoleToolset.LogsToolset.GetLogEntries`). **Fix is code/Blueprint, not CVars** (see above): throttle ticks, enable anim URO, event-drive logic. Compare the ms to the budget table. |
+| **`GameThreadMs`** | CPU, game thread | Tick / Blueprint / AI / animation. Run `stat dumpframe -ms=0.5 -root=gamethread` then read the log (`Engine.LogSubsystem.GetLogEntries`). **Fix is code/Blueprint, not CVars** (see above): throttle ticks, enable anim URO, event-drive logic. Compare the ms to the budget table. |
 | **`RenderThreadMs`** | CPU, render thread | Draw calls & primitives, **dynamic shadow-casting lights**. Check `stat scenerendering`. Instance/merge meshes, enable Nanite, cut dynamic lights. |
 | **`RhiThreadMs`** | CPU, RHI submission | Command-list volume / driver overhead — usually a symptom of too many draws, so attack the render thread's draw count. |
 | **`GpuMs`** | GPU | *Now* run `ProfileGPU` or `PerfToolset.GpuProfilerToolset`. Shadows (VSM), Lumen, translucency, resolution. |
@@ -210,7 +210,7 @@ here is a category error; they will not move the number.
    call_tool RunConsoleCommand {"command": "stat dumpframe -ms=0.5 -root=renderthread"}
    call_tool GetLogEntries {}
    ```
-   `LogsToolset.GetLogEntries` returns the full thread hierarchy in ms (e.g. `World Tick Time`,
+   `Engine.LogSubsystem.GetLogEntries` returns the full thread hierarchy in ms (e.g. `World Tick Time`,
    `FTickFunctionTask`, individual Blueprint `ReceiveTick` costs). This is the single most useful
    CPU drill-down.
 2. **Resolution-scaling test** (decisive GPU-bound proof) — read `GetFrameTimings` at full res,
@@ -328,7 +328,7 @@ than trust one.
 
 ---
 
-## Trace Control — Epic's `ConsoleToolset` (`call_tool`, not Python)
+## Trace Control — Epic's `Engine.ConsoleSubsystem` (`call_tool`, not Python)
 
 ### Start / stop a trace
 

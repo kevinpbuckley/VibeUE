@@ -91,7 +91,7 @@ schema (`describe_tools`, or `vibeue.get_toolset_schema(name)`) when in doubt in
 |---|---|---|
 | Widget static analysis | `WidgetStaticAnalysisToolset.WidgetStaticAnalysisToolset` | ✅ `unreal.WidgetStaticAnalysisToolset.*` |
 | Widget tree edits | `UMGEditor.WidgetBlueprintEditorSubsystem` | use `vibeue.exec_tool` (`CreateAndAddWidget`, `MoveWidget`, `RemoveWidget`, `RenameWidget`, `ToggleWidgetAsVariable`) |
-| Widget animations | `WidgetAnimationToolset.WidgetAnimationToolset` | ✅ `unreal.WidgetAnimationToolset.*` |
+| Widget animations | `UMGEditor.WidgetBlueprintEditorSubsystem` | ✅ `unreal.get_editor_subsystem(unreal.WidgetBlueprintEditorSubsystem).*` |
 | MVVM | `MVVMToolset.MVVMToolset` | ✅ `unreal.MVVMToolset.*` |
 | Properties | `EditorToolset.ObjectToolset` | ❌ `call_tool` / `exec_tool` only |
 | Assets | `EditorToolset.AssetToolset` | ❌ `call_tool` / `exec_tool` only |
@@ -117,7 +117,10 @@ schema (`describe_tools`, or `vibeue.get_toolset_schema(name)`) when in doubt in
 Blueprint graph writing a slot through `SlotAsCanvasSlot`, style state that is not a UPROPERTY) does
 not appear — use `TraceWidgetPropertyOverrides` for graph writes.
 
-### `WidgetAnimationToolset`
+### `WidgetBlueprintEditorSubsystem` (animations)
+
+The 5.9 previews shipped these as `WidgetAnimationToolset.WidgetAnimationToolset`; the 5.9.0 release
+moved them, unchanged, into `UMGEditor.WidgetBlueprintEditorSubsystem` and added the last three rows.
 
 | Tool | Signature |
 |---|---|
@@ -131,6 +134,9 @@ not appear — use `TraceWidgetPropertyOverrides` for graph writes.
 | `AddWidgetToAnimation` | `(WidgetBlueprint, Animation, ObjectToBind)` → `FMovieSceneBindingProxy` |
 | `GetWidgetAnimationBindings` | `(Animation)` → `FMovieSceneBindingProxy[]` |
 | `RemoveWidgetBinding` | `(Animation, BindingGuid)` → bool |
+| `GetWidgetAnimationBindingInfos` | `(WidgetBlueprint, Animation)` → `{Binding, WidgetName, SlotWidgetName, bIsRootWidget, bWidgetExists}[]`; `bWidgetExists == false` is an orphaned binding, safe to remove |
+| `DuplicateWidgetAnimation` | `(WidgetBlueprint, Animation)` → `UWidgetAnimation` (null on failure); copies tracks and bindings |
+| `MoveWidgetAnimation` | `(WidgetBlueprint, Animation, NewIndex)` → bool; order of the Animations tab |
 
 `FWidgetAnimationInfo`: `Animation` (the `UWidgetAnimation` — pass it to `AddWidgetToAnimation` and
 to every SequencerScripting tool that accepts a `UMovieSceneSequence`), `AnimationName` (internal

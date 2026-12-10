@@ -43,7 +43,7 @@ bp = ref("/Game/StateTree/STT_Rotate")
 
 # Event-style override: lands in the EventGraph as "Event EnterState".
 vibeue.exec_tool(BT, "AddEvent",
-                 {"blueprint": bp, "eventName": "ReceiveLatentEnterState", "position": [0, 0]})
+                 {"blueprint": bp, "eventName": "ReceiveLatentEnterState", "position": {"x": 0, "y": 0}})
 
 # Function-style override: its own graph, entry + result.
 g = vibeue.exec_tool(BT, "AddFunctionGraph",
@@ -65,8 +65,10 @@ There is no `list_overridable_functions`. Use:
   `is_event_style` flag any more, the list you found it in *is* the answer.
 - `BlueprintToolset.GetParent(Blueprint)` plus `search_symbols` / `get_symbol` on the parent class
   when you need a member's signature, which `FBlueprintFunctionInfo` does not carry.
-- `BlueprintToolset.FindNodeTypes(Graph, "AddEvent|")` — the palette's own list of event nodes this
-  graph will accept.
+- `BlueprintToolset.FindNodeReferences(Graph, "BeginPlay")` — search by the event's name; an event
+  comes back with category `Add Event` and an `entry …` reference (`entry self.ReceiveBeginPlay`).
+  Place it with `AddEvent` (it takes that reference or the bare `ReceiveBeginPlay`); `CreateNode`
+  refuses entry points. A new custom event is `AddEvent(…, "Custom|MyEvent")`.
 - `BlueprintToolset.ListCompatibleEventFunctions(Node)` answers a different question: the functions
   a given `CreateDelegate` node can bind to.
 

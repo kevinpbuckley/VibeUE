@@ -170,10 +170,10 @@ tells you where a near miss belongs.
 |---|---|---|
 | **Scene & actors** | place / move / arrange / organize / tag actors in a level. NOT gameplay logic (Blueprints), NOT world-scale terrain or foliage (Environment), NOT attaching a Niagara component (VFX) | `level-actors` |
 | **Blueprints & gameplay logic** | Blueprint classes and graphs, Enhanced Input, gameplay tags, Gameplay Ability System. NOT AI behavior (AI), NOT AnimBP graphs (Animation), NOT C++ | `blueprints`, `blueprint-graphs`, `enhanced-input`, `gas` |
-| **AI** | StateTree and Behavior Tree logic. Epic's `state_tree_toolset.state_tree.StateTreeToolset` and `AIModuleToolset` own most of it; VibeUE keeps StateTree bindings, asset creation, node-type discovery and root parameters, BT/EQS graph repair, blackboard key rename and reference sweep, and running an EQS query. NOT body animation (Animation), NOT actor placement (Scene) | `state-trees`, `behavior-trees` |
-| **Animation & rigging** | AnimBP state machines, AnimSequence keyframes and notifies, montages, bones, sockets, IK retargeting. NOT Level Sequences (Cinematics), NOT AI movement (AI), NOT making sound assets (Audio) | `animation-blueprint`, `animsequence`, `animation-editing`, `animation-montage`, `skeleton` |
+| **AI** | StateTree and Behavior Tree logic. Epic's `state_tree_toolset.state_tree.StateTreeToolset` and `AIModuleToolset` own most of it; VibeUE keeps StateTree bindings, asset creation, node-type discovery and root parameters, BT/EQS graph repair, the blackboard key reference sweep, and running an EQS query (renaming a key is the engine's `unreal.BlackboardEditingSubsystem.rename_key`). NOT body animation (Animation), NOT actor placement (Scene) | `state-trees`, `behavior-trees` |
+| **Animation & rigging** | AnimBP graphs and state machines (Epic's `AnimBlueprintToolset` graph DSL, plus VibeUE's state-machine lint), AnimSequence keyframes and notifies, montages, bones, sockets, IK retargeting. NOT Level Sequences (Cinematics), NOT AI movement (AI), NOT making sound assets (Audio) | `animation-blueprint`, `animsequence`, `animation-editing`, `animation-montage`, `skeleton` |
 | **Cinematics** | Level Sequences: bindings, cameras and cuts, keys, audio sections, playing, scrubbing and capturing a sequence in the editor or PIE. Routes to Epic's nine Sequencer skills. NOT UMG widget animation (UI), NOT an AnimSequence's own keys (Animation) | `cinematics` |
-| **Character customization (Mutable)** | Customizable Object graphs: modular parts, mesh sections, skin and clothing parameters, compiling a CO. NOT plain skeletal mesh edits (Animation), NOT material graphs (Materials) | `customizable-object` |
+| **Character customization (Mutable)** | Customizable Object graphs: modular parts, mesh sections, skin and clothing parameters, compiling a CO. All Epic's since UE 5.9.0: toolset `CustomizableObjectEditor.CustomizableObjectScriptingSubsystem` (`CreateCustomizableObject`, `GetGraphInfo`, `ListNodeTypes`, `AddNode`, `AddLink`, `SetNodeProperties`, `SetParentObject`, `CompileCustomizableObject`, ...). VibeUE's `CustomizableObjectService` and its `customizable-object` pack were removed. NOT plain skeletal mesh edits (Animation), NOT material graphs (Materials) | Epic's skill: `GetSkills` with `skillPaths: ["/Script/MutableAgentSkills.MutableGraphEditingSkill"]` |
 | **Materials & shading** | materials, instances, graph nodes, Custom HLSL. NOT Niagara materials (VFX), NOT landscape auto-materials (Environment) | `materials` |
 | **VFX (Niagara)** | particle systems, emitters, scratch-pad HLSL, colour curves (systems, emitters and modules are Epic `NiagaraToolsets`). NOT surface materials (Materials) | `niagara-emitters` |
 | **UI (UMG)** | Widget Blueprints, layout, fonts and brushes, MVVM, and driving a live UI in PIE (click, drag, type, read). NOT the gameplay behind the UI (Blueprints) | `umg-widgets` |
@@ -373,8 +373,8 @@ drops it.
 | Start / stop / query PIE | `EditorToolset.EditorAppToolset` -> `StartPIE` / `StopPIE` / `IsPIERunning` |
 | Capture the game (with UMG) / the editor viewport / the editor window | `SceneCaptureToolset.SceneCaptureToolset` -> `CaptureGameViewport` / `CaptureEditorViewport`, `CaptureActiveEditorView`; `EditorToolset.EditorAppToolset` -> `CaptureEditorImage`, `CaptureAssetImage` |
 | Click, drag, type in a running UI | `SlateInspectorToolset.SlateInspectorToolset` (see `pie-testing` / `umg-widgets`) |
-| Logs | `ConsoleToolset.LogsToolset` -> `GetLogEntries` (pass a `pattern` or `logCategory`) |
-| Console command | `ConsoleToolset.ConsoleToolset` -> `RunConsoleCommand` |
+| Logs | `Engine.LogSubsystem` -> `GetLogEntries` (pass a `pattern` or `logCategory`) |
+| Console command | `Engine.ConsoleSubsystem` -> `RunConsoleCommand` |
 | Assets: find, move, references, dependencies, redirectors | `EditorToolset.AssetToolset` |
 | Materials and instances | `EditorToolset.MaterialToolset`, `EditorToolset.MaterialInstanceToolset` (VibeUE's `MaterialService` is deleted) |
 | Any object property | `EditorToolset.ObjectToolset` -> `GetProperties` / `SetProperties` |
@@ -476,9 +476,9 @@ with vibeue.gate_session(clients=3, net_mode="ListenServer"): ...               
 
 - **No asset writes during PIE.** While PIE runs, `EditorAssetLibrary.load_asset` returns None: a script took
   that for "missing", re-imported twelve textures over the real ones with default settings and left them dirty.
-  VibeUE's asset-writing service calls (create, add, set, remove, connect, compile ... on Blueprint, AnimGraph,
+  VibeUE's asset-writing service calls (create, add, set, remove, connect, compile ... on Blueprint,
   AnimMontage, AnimSequence, Input, SoundCue, StateTree, Skeleton, UV mapping, landscape-material, material-node,
-  Niagara scratch-pad, Mutable, BT / Blackboard / EQS repair and asset import / delete) refuse during PIE with one
+  Niagara scratch-pad, BT / EQS repair and asset import / delete) refuse during PIE with one
   message, "PIE_ACTIVE: <Service>.<call> refused: ... Stop PIE first"; their read-only calls keep working, and
   `AnimSequenceService.create_anim_sequence` / `create_from_pose` stay allowed (they only create new assets, #671). Call
   `vibeue.require_no_pie("what")` at the top of your own asset scripts, and read assets during PIE with

@@ -6,7 +6,7 @@ vibeue_classes:
   - WidgetService
 unreal_classes:
   - WidgetStaticAnalysisToolset
-  - WidgetAnimationToolset
+  - WidgetBlueprintEditorSubsystem
   - MVVMToolset
   - ObjectToolset
   - AssetToolset
@@ -157,7 +157,7 @@ A UFUNCTION reaches `unreal.*` only if it is `BlueprintCallable` or carries `Pyt
 
 | Toolset | `unreal.<Toolset>.<method>()` |
 |---|---|
-| `WidgetStaticAnalysisToolset`, `WidgetAnimationToolset`, `MVVMToolset`, `MovieScene*Extensions`, `BlueprintToolset` | ✅ works — these are `BlueprintCallable`/`PythonCallable` |
+| `WidgetStaticAnalysisToolset`, `WidgetBlueprintEditorSubsystem`, `MVVMToolset`, `MovieScene*Extensions`, `BlueprintToolset` | ✅ works — these are `BlueprintCallable`/`PythonCallable` |
 | `ObjectToolset`, `AssetToolset`, `EditorAppToolset`, `SlateInspectorToolset` | ❌ **fails** — `AICallable` only. `call_tool` (MCP or `await call_tool` in a script) / `vibeue.exec_tool` is the only path |
 
 So `unreal.ObjectToolset.set_properties(...)` and `unreal.AssetToolset.find_assets(...)` do not
@@ -370,9 +370,9 @@ even reads back as 34.0). Either call the dedicated setters (`set_width_override
 `{"bOverride_WidthOverride": true, "WidthOverride": 34.0}`. Applies to any widget property gated by
 a `bOverride_*` flag; after a raw property set, read the flag back before trusting the layout.
 
-### 🚨 Animations: lifecycle on `WidgetAnimationToolset`, keys on SequencerScripting
+### 🚨 Animations: lifecycle on `WidgetBlueprintEditorSubsystem`, keys on SequencerScripting
 
-`UWidgetAnimation` **extends `UMovieSceneSequence`**. That is the whole design: `WidgetAnimationToolset`
+`UWidgetAnimation` **extends `UMovieSceneSequence`**. That is the whole design: `WidgetBlueprintEditorSubsystem`
 owns the UMG-specific lifecycle and bindings, and every `MovieSceneSequenceExtensions` /
 `MovieSceneTrackExtensions` / `MovieSceneSectionExtensions` / `MovieScenePropertyTrackExtensions`
 method works on a widget animation **unmodified**.
@@ -388,11 +388,20 @@ AddWidgetToAnimation                       -> FMovieSceneBindingProxy
   MovieSceneSectionExtensions.AddFloatKey / AddDoubleKey / AddBoolKey [+ SetKeyTime]
 ```
 
-`WidgetAnimationToolset` (10 tools): `CreateWidgetAnimation(WidgetBlueprint, AnimationName,
-LengthSeconds=1.0)`, `ListWidgetAnimations`, `FindWidgetAnimation`, `RenameWidgetAnimation`,
+`UMGEditor.WidgetBlueprintEditorSubsystem` animation tools (13): `CreateWidgetAnimation(WidgetBlueprint,
+AnimationName, LengthSeconds=1.0)`, `ListWidgetAnimations`, `FindWidgetAnimation`, `RenameWidgetAnimation`,
 `SetWidgetAnimationDisplayLabel`, `SetWidgetAnimationLength`, `RemoveWidgetAnimation`,
+`DuplicateWidgetAnimation`, `MoveWidgetAnimation(WidgetBlueprint, Animation, NewIndex)`,
 `AddWidgetToAnimation(WidgetBlueprint, Animation, ObjectToBind)`, `GetWidgetAnimationBindings`,
-`RemoveWidgetBinding(Animation, BindingGuid)`.
+`GetWidgetAnimationBindingInfos(WidgetBlueprint, Animation)` (which widget each binding animates and
+whether it still exists, to find orphans), `RemoveWidgetBinding(Animation, BindingGuid)`.
+
+> **Renamed in the 5.9.0 release.** The 5.9 previews had these as a separate
+> `WidgetAnimationToolset.WidgetAnimationToolset` plugin with static functions
+> (`unreal.WidgetAnimationToolset.create_widget_animation(...)`). They are now methods of the editor
+> subsystem: `call_tool` name `UMGEditor.WidgetBlueprintEditorSubsystem`, and from Python
+> `unreal.get_editor_subsystem(unreal.WidgetBlueprintEditorSubsystem).create_widget_animation(...)`.
+> Tool names and parameters are unchanged. Rename, remove, duplicate and move refuse during PIE.
 
 `ObjectToBind` must be a `UWidget` in the tree, **or** a `UPanelSlot` with non-null `Content` — that
 second form is how you animate slot properties (padding, anchors). `CreateWidgetAnimation` signals
@@ -568,8 +577,8 @@ Every name in the left column is **removed from `UWidgetService`**. Calling one 
 | `search_types` | `ObjectToolset.SearchSubclasses(BaseClass=/Script/UMG.Widget)` for native types; `AssetToolset.FindAssets` for custom WBPs |
 | `get_property`, `set_property`, `list_properties` | `ObjectToolset.GetProperties` / `SetProperties` / `ListProperties` (+ `GetPropertySchema` for types) |
 | `set_font`, `get_font`, `set_brush`, `get_brush` | `ObjectToolset.SetProperties` / `GetProperties` — `FSlateFontInfo` and `FSlateBrush` are plain `USTRUCT(BlueprintType)` property writes |
-| `list_animations`, `create_animation`, `remove_animation` | `WidgetAnimationToolset.ListWidgetAnimations` / `CreateWidgetAnimation` / `RemoveWidgetAnimation` (also `RenameWidgetAnimation`, `SetWidgetAnimationLength`) |
-| `add_animation_track`, `add_keyframe` | `WidgetAnimationToolset.AddWidgetToAnimation` → `MovieSceneBindingExtensions.AddTrack` → `MovieScenePropertyTrackExtensions.SetPropertyNameAndPath` → `MovieSceneTrackExtensions.AddSection` → `MovieSceneSectionExtensions.AddDoubleKey`/`AddFloatKey`/`AddBoolKey` (+ `SetKeyTime`) |
+| `list_animations`, `create_animation`, `remove_animation` | `WidgetBlueprintEditorSubsystem.ListWidgetAnimations` / `CreateWidgetAnimation` / `RemoveWidgetAnimation` (also `RenameWidgetAnimation`, `SetWidgetAnimationLength`) |
+| `add_animation_track`, `add_keyframe` | `WidgetBlueprintEditorSubsystem.AddWidgetToAnimation` → `MovieSceneBindingExtensions.AddTrack` → `MovieScenePropertyTrackExtensions.SetPropertyNameAndPath` → `MovieSceneTrackExtensions.AddSection` → `MovieSceneSectionExtensions.AddDoubleKey`/`AddFloatKey`/`AddBoolKey` (+ `SetKeyTime`) |
 | `list_view_models`, `add_view_model` | `MVVMToolset.ListWidgetViewModels` / `AddViewModelToWidget` — **loses the alias name and `CreationType`**, see `mvvm.md` |
 | `list_view_model_bindings`, `add_view_model_binding`, `remove_view_model_binding` | `MVVMToolset.ListWidgetViewBindings` / `CreateViewBinding` / `RemoveWidgetViewBinding` (+ `SetBindingMode`). `RemoveWidgetViewBinding` takes a **GUID**, not an index |
 | `get_available_events` | `MVVMToolset.ListWidgetViewEvents` |

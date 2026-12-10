@@ -48,10 +48,12 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   `get_feature_masks`, `get_map_features`, `get_water_features`, `generate_vista_heightmap`,
   `get_map_image` and `list_styles`.
 - **Audio** — SoundCue graph authoring.
-- **Animation assets** — AnimSequence keyframe editing, AnimMontage authoring, AnimBP state machines,
-  Skeleton bone/socket/retarget/blend-profile editing.
+- **Animation assets** — AnimSequence keyframe editing, AnimMontage authoring, Skeleton
+  bone/socket/retarget/blend-profile editing. Animation Blueprint graphs (state machines, states,
+  transitions, rules) are Epic's `AnimBlueprintToolset` graph DSL since UE 5.9.0; VibeUE keeps a
+  state-machine lint and a few lookups Epic's tools cannot answer (`Skills/animation-blueprint/`).
 - **FX depth** — Niagara emitter colour/curve authoring and **Custom-HLSL scratch-pad** modules.
-- **UI** — the UMG work Epic's `WidgetStaticAnalysisToolset` / `WidgetAnimationToolset` / `MVVMToolset`
+- **UI** — the UMG work Epic's `WidgetStaticAnalysisToolset` / `WidgetBlueprintEditorSubsystem` / `MVVMToolset`
   don't reach. Those own widget inspection, animation and view-model binding now; VibeUE keeps the
   remainder.
 - **Higher-order Blueprint authoring** — timelines, event dispatchers, delegates, custom-event pins
@@ -59,8 +61,9 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   `BlueprintToolsets.BlueprintToolset`.
 - **AI behavior repair** -- Behavior Tree and EQS authoring is Epic's `AIModuleToolset`; VibeUE adds
   only what it lacks: rebuilding a BT or EQS graph that has gone sparse while the runtime data is
-  intact, renaming a blackboard key with BT selector fix-ups, sweeping a key's references, and
-  **running** an EQS query (Epic's EQS tools author and inspect, but never run).
+  intact, sweeping the Behavior Tree nodes bound to a blackboard key, and **running** an EQS query
+  (Epic's EQS tools author and inspect, but never run). Renaming a key is the engine's
+  `unreal.BlackboardEditingSubsystem.rename_key`, which re-points the bound selectors.
 - **StateTree** — Epic's `StateTreeToolset` owns states, tasks, conditions and node data. VibeUE keeps
   property **binding** (24 tools), asset creation, node-type discovery, theme colours and root
   parameters — see `Skills/state-trees/`.
@@ -105,7 +108,7 @@ rather than a bottleneck — see `Skills/frame-rate/`.
 - **`analyse()`** — reads a finished `.utrace` **and** the log back and returns a perf summary (frame
   stats, worst frames, hitches, notable log lines). Nothing in Epic's surface parses a trace file.
   Capture the trace with the engine's own `Trace.*` console commands via
-  `ConsoleToolset.RunConsoleCommand`.
+  `Engine.ConsoleSubsystem.RunConsoleCommand`.
 - **Trace-attached `start_standalone` / `stop_standalone` / `get_standalone_status`** — profile a
   representative out-of-process standalone build. Epic's `EditorAppToolset.StartPIE` downgrades
   standalone play modes to in-viewport PIE, which is not what you want to measure.
@@ -279,13 +282,18 @@ domain plugins its services need (`Niagara`, `EnhancedInput`, `ModelViewViewMode
 `MeshModelingToolset`, `GameplayTagsEditor`, `EnvironmentQueryEditor`), **and the engine toolsets
 VibeUE's skills route to**:
 
-`EditorToolset` · `BlueprintToolsets` · `ConsoleToolset` · `ConfigSettingsToolset` ·
+`EditorToolset` · `BlueprintToolsets` · `ConfigSettingsToolset` ·
 `FileSystemToolset` · `StateTreeToolset` · `AIModuleToolset` · `NiagaraToolsets` · `MVVMToolset` ·
-`WidgetStaticAnalysisToolset` · `WidgetAnimationToolset` · `SlateInspectorToolset` ·
+`WidgetStaticAnalysisToolset` · `SlateInspectorToolset` ·
 `SceneCaptureToolset` · `PerfToolset` · `InputToolset` · `GameplayTagsToolset` ·
-`AutomationTestToolset` · `GASToolsets`
+`AutomationTestToolset` · `GASToolsets` · `AnimBlueprintToolset`
 
-> Those eighteen matter more than they look. **None of Epic's toolset plugins is enabled by
+(The 5.9.0 release moved two toolsets into the engine itself, so they need no plugin: console and
+log tools are `Engine.ConsoleSubsystem` / `Engine.LogSubsystem`, and widget animation is part of
+`UMGEditor.WidgetBlueprintEditorSubsystem`. The `ConsoleToolset` and `WidgetAnimationToolset`
+plugins of the 5.9 previews no longer exist.)
+
+> Those sixteen matter more than they look. **None of Epic's toolset plugins is enabled by
 > default** — `FPlugin::IsEnabledByDefault` disables an engine plugin whose `EnabledByDefault` is
 > absent, not just one that sets it to `false` — and VibeUE's skills now deliberately send you to
 > them for everything the engine does better. Without them enabled, those calls just are not there.

@@ -203,10 +203,6 @@ into the running PIE session (no OS window focus needed):
 ```python
 import unreal
 
-# Enhanced Input action, QUEUED for the next input tick and released on the one after.
-# X/Y/Z map to the value type. Read the result in a later call: nothing ticks while this one runs.
-print(unreal.InputService.inject_action("/Game/Input/IA_Fire", 1.0))
-
 # Hold an action INDEFINITELY, and release it in a later call once you have seen what you need
 # (hold forward, read where the pawn got to, then let go). Calling it again restarts the hold.
 print(unreal.InputService.start_injection("/Game/Input/IA_Block"))
@@ -214,20 +210,26 @@ print(unreal.InputService.start_injection("/Game/Input/IA_Block"))
 print(unreal.InputService.stop_injection("/Game/Input/IA_Block"))
 ```
 
-A press or hold of **known length** — and any raw key — is Epic's `InputToolset.ApplyInput`
-(`inject_action_for` and `inject_key` are gone). It takes `entries` plus `durationSeconds` (`0` = a
-one-tick tap, `> 0` = held that long, then released) and can press several actions or keys together:
+A tap, a press or hold of **known length** — and any raw key — is Epic's `InputToolset.ApplyInput`
+(`inject_action`, `inject_action_for` and `inject_key` are gone; a one-tick tap is `durationSeconds: 0`). It takes one `request` object holding `entries` plus
+`durationSeconds` (`0` = a one-tick tap, `> 0` = held that long, then released) and, optionally, the
+`world` to target (from `SceneCaptureToolset.ListWorlds`; unset is the first PIE world with a local
+player). It can press several actions or keys together:
 
 ```
-call_tool InputToolset.ApplyInput {"entries": [{"action": {"refPath": "/Game/Input/IA_Block.IA_Block"},
-                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 1.5}
-call_tool InputToolset.ApplyInput {"entries": [{"key": {"keyName": "SpaceBar"}, "value": {"x": 1, "y": 0, "z": 0}}],
-                                   "durationSeconds": 0}
+call_tool InputToolset.ApplyInput {"request": {"entries": [{"action": {"refPath": "/Game/Input/IA_Block.IA_Block"},
+                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 1.5}}
+call_tool InputToolset.ApplyInput {"request": {"entries": [{"key": {"keyName": "SpaceBar"},
+                                               "value": {"x": 1, "y": 0, "z": 0}}], "durationSeconds": 0}}
 ```
+
+The reply lists, per entry, `heldTicks`, `handledTicks`, `mappedTo` and `bHasHandler`: check
+`handledTicks` and `bHasHandler` before deciding the game ignored the input. (The 5.9 previews took
+`entries` and `durationSeconds` as top-level arguments; the 5.9.0 release wraps them in `request`.)
 
 The VibeUE calls return JSON with `success`/`error_code` (PIE not running, `NO_LOCAL_PLAYER` /
 `NO_PLAYER_CONTROLLER` while PIE or a client's join is still starting — retry on a later call).
-`inject_action` reports `queued: true`: it was queued, not yet applied. They take `pie_instance` to
+They take `pie_instance` to
 pick a PIE world: -1, the default, is the first PIE world with a local player (the lowest instance
 number), and replies report the instance actually used. A `start_injection` hold is one hold per
 action and PIE world whatever the path spelling, so `stop_injection` finds it either way; ending PIE

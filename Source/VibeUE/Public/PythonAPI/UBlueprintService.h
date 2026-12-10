@@ -164,7 +164,7 @@ struct FGraphNodeDesc
  *    FindNodeReferences) -- a graph is canonical text, applied transactionally against the
  *    revision token the previous Read returned
  *  - per-node graph work and graph reads: `BlueprintToolsets.BlueprintToolset`
- *    (ListGraphs / GetGraph / FindNodes / GetNodeInfos / GetConnectedSubgraph / FindNodeTypes /
+ *    (ListGraphs / GetGraph / FindNodes / GetNodeInfos / GetConnectedSubgraph / FindNodeReferences /
  *    CreateNode / DeleteNode / ConnectPins / DisconnectPins / SetPinValue / SetNodePosition /
  *    ArrangeGraphLayered / ArrangeNodes / AddCommentBox / DiffGraphs / CompileBlueprint)
  *  - the class itself, same toolset: Create, GetParent / SetParent, GetDefaultObject,
@@ -184,9 +184,14 @@ struct FGraphNodeDesc
  *  - find, save and validate assets: `EditorToolset.AssetToolset`
  *    (FindAssets / Exists / SaveAsset / ValidateAssets)
  *
- * What is left is what none of those can do: Timelines (no engine tool touches a
- * UTimelineTemplate), macro-graph creation, a read-only measurement of a graph's layout quality,
- * and forcing an open Blueprint editor to redraw.
+ * What is left is what none of those can do in full: Timelines, macro-graph creation, a read-only
+ * measurement of a graph's layout quality, and forcing an open Blueprint editor to redraw.
+ *
+ * Timelines since UE 5.9.0: the engine has BlueprintToolset.AddTimeline (an empty timeline by name)
+ * and its graph DSL writes a timeline's length and its float and event tracks as one whole set. It
+ * has no vector or colour tracks, no key interpolation, no per-key edit, no rename, and its DSL
+ * replaces every key of a track it rewrites; autoplay and loop set through ObjectToolset on the
+ * template do not reach the node's mirrored flags. The timeline tools here do all of that, so they stay.
  *
  * Every BlueprintPath parameter below also accepts a map/world path and resolves it to that
  * level's Level Blueprint. Every entry point refuses while a Play-In-Editor session is running
