@@ -236,9 +236,11 @@ This writes the guide to the correct file for your agent — `CLAUDE.md` (Claude
 (Gemini), `AGENTS.md` (Codex / Hermes / Cursor), or `.github/copilot-instructions.md` (Copilot) — or pass
 `All` to write CLAUDE.md + GEMINI.md + AGENTS.md at once. It resolves the plugin location
 automatically, so it works whether VibeUE was installed from **FAB** or **Git**. The guide goes in a
-managed block, so re-run any time to refresh without disturbing your own notes. Pass `import` to link
-the guide with a one-line `@import` instead of copying it (Claude Code / Gemini only — other agents
-don't resolve imports, so they always get a copy).
+managed block, so re-run any time to refresh without disturbing your own notes. Memory files load into
+every agent session, so by default the block is a ~1 KB brief (`Content/samples/AGENTS.brief.md.sample`)
+that points the agent at the full guide (`Content/samples/AGENTS.md.sample`) to read when it needs it.
+Pass `full` to copy the whole guide in, or `import` to link it with a one-line `@import` (Claude Code /
+Gemini only; they still load all of it).
 
 > The MCP server is loopback-only with no authentication — same-machine use only (per Epic's docs).
 
