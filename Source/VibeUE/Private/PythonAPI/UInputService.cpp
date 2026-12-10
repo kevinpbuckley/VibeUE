@@ -984,8 +984,10 @@ bool UInputService::KeyMappingExists(const FString& ContextPath, const FString& 
 	{
 		if (Mapping.Action)
 		{
+			// Accept the object path (/Game/Input/IA_Jump.IA_Jump) and the package path (/Game/Input/IA_Jump)
 			FString MappedActionPath = Mapping.Action->GetPathName();
-			if (MappedActionPath.Equals(ActionPath, ESearchCase::IgnoreCase))
+			if (MappedActionPath.Equals(ActionPath, ESearchCase::IgnoreCase)
+				|| Mapping.Action->GetPackage()->GetName().Equals(ActionPath, ESearchCase::IgnoreCase))
 			{
 				return true;
 			}
