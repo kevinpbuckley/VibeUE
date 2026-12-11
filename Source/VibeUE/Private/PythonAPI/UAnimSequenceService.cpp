@@ -3023,6 +3023,11 @@ bool UAnimSequenceService::ApplyBoneRotation(
 	FName BoneNameFName = FName(*BoneName);
 	FQuat RotationQuat = Rotation.Quaternion();
 
+	// Raw evaluation returns IDENTITY for a bone without a track (see SampleBoneLocal), so a bone
+	// that has none starts from its reference pose instead.
+	const IAnimationDataModel* DataModel = AnimSeq->GetDataModel();
+	const bool bHasTrack = DataModel && DataModel->IsValidBoneTrackName(BoneNameFName);
+
 	// Build full key arrays for this bone
 	TArray<FVector3f> PositionalKeys;
 	TArray<FQuat4f> RotationalKeys;
@@ -3035,10 +3040,13 @@ bool UAnimSequenceService::ApplyBoneRotation(
 	{
 		float Time = (float)Frame / FrameRate;
 
-		FTransform CurrentTransform;
-		FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneIndex);
-		FAnimExtractContext RotationExtractionContext(static_cast<double>(Time));
-		AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, RotationExtractionContext, true);
+		FTransform CurrentTransform = RefSkeleton.GetRefBonePose()[BoneIndex];
+		if (bHasTrack)
+		{
+			FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneIndex);
+			FAnimExtractContext RotationExtractionContext(static_cast<double>(Time));
+			AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, RotationExtractionContext, true);
+		}
 
 		// Apply rotation only within the specified range
 		if (Frame >= ActualStartFrame && Frame <= ActualEndFrame)
