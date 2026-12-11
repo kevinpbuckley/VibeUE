@@ -1095,6 +1095,34 @@ bool USoundCueService::ConnectNodes(
 		return false;
 	}
 
+	// Refuse a link that closes a loop (the parent is already below the child), as the SoundCue graph
+	// schema does in the editor (ConnectionCausesLoop): duration and playback recurse through ChildNodes.
+	{
+		TArray<USoundNode*> Pending;
+		Pending.Add(ChildNode);
+		TSet<USoundNode*> Visited;
+		while (Pending.Num() > 0)
+		{
+			USoundNode* Node = Pending.Pop();
+			if (!Node || Visited.Contains(Node))
+			{
+				continue;
+			}
+			if (Node == ParentNode)
+			{
+				UE_LOG(LogSoundCueService, Warning,
+					TEXT("ConnectNodes: connecting [%d] under [%d] would create a loop — [%d] is already below [%d]"),
+					ChildIndex, ParentIndex, ParentIndex, ChildIndex);
+				return false;
+			}
+			Visited.Add(Node);
+			for (USoundNode* Grandchild : Node->ChildNodes)
+			{
+				Pending.Add(Grandchild);
+			}
+		}
+	}
+
 	USoundCueGraphNode* ParentGraphNode = Cast<USoundCueGraphNode>(ParentNode->GraphNode);
 	USoundCueGraphNode* ChildGraphNode  = Cast<USoundCueGraphNode>(ChildNode->GraphNode);
 	if (!ParentGraphNode || !ChildGraphNode)
