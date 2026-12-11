@@ -1215,6 +1215,21 @@ bool UAnimMontageService::RemoveNotify(const FString& MontagePath, int32 NotifyI
 	return true;
 }
 
+/**
+ * Move a notify's start to NewTime. Link() moves only the start: a notify state's EndLink keeps its
+ * old time, so its duration would change (and go negative when moved past its end). Keep the duration,
+ * as FAnimNotifyEvent::SetTime does.
+ */
+static void RelinkNotifyKeepingDuration(UAnimMontage* Montage, FAnimNotifyEvent& Notify, float NewTime)
+{
+	const float Duration = Notify.GetDuration();
+	Notify.Link(Montage, NewTime);
+	if (Notify.NotifyStateClass)
+	{
+		Notify.SetDuration(Duration);
+	}
+}
+
 bool UAnimMontageService::SetNotifyTriggerTime(
 	const FString& MontagePath,
 	int32 NotifyIndex,
@@ -1229,7 +1244,7 @@ bool UAnimMontageService::SetNotifyTriggerTime(
 	if (NewTime < 0.0f || NewTime > Montage->GetPlayLength()) return false;
 
 	Montage->Modify();
-	Montage->Notifies[NotifyIndex].Link(Montage, NewTime);
+	RelinkNotifyKeepingDuration(Montage, Montage->Notifies[NotifyIndex], NewTime);
 	MarkMontageModified(Montage);
 
 	return true;
@@ -1264,7 +1279,7 @@ bool UAnimMontageService::SetNotifyLinkToSection(
 			break;
 		}
 	}
-	Montage->Notifies[NotifyIndex].Link(Montage, SectionTime);
+	RelinkNotifyKeepingDuration(Montage, Montage->Notifies[NotifyIndex], SectionTime);
 	MarkMontageModified(Montage);
 
 	return true;
