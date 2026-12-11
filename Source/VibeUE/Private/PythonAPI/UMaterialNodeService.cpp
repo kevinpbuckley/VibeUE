@@ -702,35 +702,11 @@ FMaterialExpressionInfo UMaterialNodeService::CreateCollectionParameter(
 
 	CollParam->Collection = Collection;
 
-	// Find and set the parameter by name
+	// Find and set the parameter by name. GetParameterId searches the scalar and vector parameters
+	// of the collection and of its Base collections, so an inherited parameter is found too.
 	FName ParamFName(*ParameterName);
-	FGuid ParamGuid;
-	bool bFound = false;
-
-	// Check scalar parameters
-	for (const FCollectionScalarParameter& Param : Collection->ScalarParameters)
-	{
-		if (Param.ParameterName == ParamFName)
-		{
-			ParamGuid = Param.Id;
-			bFound = true;
-			break;
-		}
-	}
-
-	// Check vector parameters if not found
-	if (!bFound)
-	{
-		for (const FCollectionVectorParameter& Param : Collection->VectorParameters)
-		{
-			if (Param.ParameterName == ParamFName)
-			{
-				ParamGuid = Param.Id;
-				bFound = true;
-				break;
-			}
-		}
-	}
+	const FGuid ParamGuid = Collection->GetParameterId(ParamFName);
+	const bool bFound = ParamGuid.IsValid();
 
 	if (bFound)
 	{
