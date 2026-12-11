@@ -1393,7 +1393,9 @@ bool UAnimSequenceService::SetCurveKeys(
 	IAnimationDataController& Controller = AnimSeq->GetController();
 	FAnimationCurveIdentifier CurveId(FName(*CurveName), ERawCurveTrackTypes::RCT_Float);
 
-	// Build rich curve keys
+	// Build rich curve keys. The modes take the names InterpModeToString / TangentModeToString
+	// return, so keys read with get_curve_keyframes can be written back as they are; an empty
+	// mode keeps the default (Cubic, Auto).
 	TArray<FRichCurveKey> RichKeys;
 	for (const FCurveKeyframe& Key : Keys)
 	{
@@ -1404,6 +1406,31 @@ bool UAnimSequenceService::SetCurveKeys(
 		RichKey.LeaveTangent = Key.LeaveTangent;
 		RichKey.InterpMode = ERichCurveInterpMode::RCIM_Cubic;
 		RichKey.TangentMode = ERichCurveTangentMode::RCTM_Auto;
+
+		if (!Key.InterpMode.IsEmpty())
+		{
+			if (Key.InterpMode.Equals(TEXT("Linear"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_Linear; }
+			else if (Key.InterpMode.Equals(TEXT("Constant"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_Constant; }
+			else if (Key.InterpMode.Equals(TEXT("Cubic"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_Cubic; }
+			else if (Key.InterpMode.Equals(TEXT("None"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_None; }
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetCurveKeys: Unknown interp mode '%s' (use Linear, Constant, Cubic or None)"), *Key.InterpMode);
+				return false;
+			}
+		}
+		if (!Key.TangentMode.IsEmpty())
+		{
+			if (Key.TangentMode.Equals(TEXT("Auto"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_Auto; }
+			else if (Key.TangentMode.Equals(TEXT("User"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_User; }
+			else if (Key.TangentMode.Equals(TEXT("Break"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_Break; }
+			else if (Key.TangentMode.Equals(TEXT("None"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_None; }
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetCurveKeys: Unknown tangent mode '%s' (use Auto, User, Break or None)"), *Key.TangentMode);
+				return false;
+			}
+		}
 		RichKeys.Add(RichKey);
 	}
 
