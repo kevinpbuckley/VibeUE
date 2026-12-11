@@ -1085,9 +1085,11 @@ bool USoundCueService::ConnectNodes(
 	USoundNode* ParentNode = Nodes[ParentIndex]->SoundNode;
 	USoundNode* ChildNode  = Nodes[ChildIndex]->SoundNode;
 
-	// Validate InputSlot against the parent node's declared maximum
+	// Validate InputSlot against the parent node's declared maximum. MAX_ALLOWED_CHILD_NODES (32) is a
+	// real limit too: USoundNode::SetChildNodes refuses a longer child array, so a 33rd input would get
+	// a pin and a link but never reach ChildNodes.
 	int32 MaxChildren = ParentNode->GetMaxChildNodes();
-	if (MaxChildren != USoundNode::MAX_ALLOWED_CHILD_NODES && InputSlot >= MaxChildren)
+	if (InputSlot >= MaxChildren)
 	{
 		UE_LOG(LogSoundCueService, Warning,
 			TEXT("ConnectNodes: InputSlot %d exceeds max children (%d) for '%s'"),
