@@ -274,6 +274,164 @@ struct FVibeUEMeshSummary
 };
 
 /**
+ * One soft reference field of an asset (TSoftObjectPtr, TSoftClassPtr, FSoftObjectPath, FSoftClassPath), read as a
+ * path (#763). The referenced object is never resolved or loaded to fill this in: the target columns come from the
+ * asset registry and from objects that are already in memory.
+ */
+USTRUCT(BlueprintType)
+struct FVibeUESoftReferenceField
+{
+	GENERATED_BODY()
+
+	/**
+	 * Where the field is, e.g. "Levels[2].Map", "Maps[0]", "ByName[\"Boss\"].Map", "Rows[\"Level2\"].Map" (a DataTable
+	 * row). ReplaceSoftReferences takes it back as PropertyPath; on a data asset the same text is also a property path
+	 * of Epic's ObjectToolset.GetProperties / SetProperties.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString PropertyPath;
+
+	/** "SoftObject" (TSoftObjectPtr), "SoftClass" (TSoftClassPtr), "SoftObjectPath" or "SoftClassPath" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Kind;
+
+	/**
+	 * Class the property is declared to hold, as a class path (/Script/Engine.World); for a bare FSoftObjectPath /
+	 * FSoftClassPath its AllowedClasses / MetaClass metadata, empty when it has none (any object).
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString DeclaredClass;
+
+	/** True when the field holds no reference. Value is then "None" and the package / object columns are empty. */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bIsNull = false;
+
+	/**
+	 * The path the field holds, as it is in memory (/Game/Maps/L_A.L_A), "None" when null. Pass it back as
+	 * ExpectedValue. The editor applies CoreRedirects and the ObjectRedirectors it knows to a soft path when its
+	 * package loads, so this can differ from the bytes in the package file (which are not read here); RedirectsTo
+	 * covers a redirect that is still pending.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Value;
+
+	/** Package of the target (/Game/Maps/L_A) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString PackageName;
+
+	/** Top-level object name in that package (L_A) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ObjectName;
+
+	/** Sub-object part of the path (PersistentLevel.Actor), empty for an asset reference */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString SubPath;
+
+	/**
+	 * "null"; "found" (the asset registry lists the target, or it is an object in memory such as a native class);
+	 * "redirected" (an ObjectRedirector is at the path, or a CoreRedirect maps a path nothing is at: RedirectsTo
+	 * says where; rare, because the editor has usually applied the redirect to the value already);
+	 * "missing" (nothing is there).
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString TargetStatus;
+
+	/** Class path of the target as the registry has it (/Script/Engine.World); empty when null or missing */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString TargetClass;
+
+	/** Where the stored path resolves to when TargetStatus is "redirected" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString RedirectsTo;
+
+	/** False for a field ReplaceSoftReferences cannot write (a map key, a set element); ReadOnlyReason says why */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bWritable = true;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ReadOnlyReason;
+};
+
+/** Result of ListSoftReferences */
+USTRUCT(BlueprintType)
+struct FVibeUESoftReferenceList
+{
+	GENERATED_BODY()
+
+	/** Object path of the object whose properties were read (a Blueprint: its class default object) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Asset;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString AssetClass;
+
+	/** The fields that passed the filters, in property order */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUESoftReferenceField> Fields;
+
+	/** Soft reference fields in the asset before the filters */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 TotalFields = 0;
+
+	/** True when Fields was cut at 500 entries, or the walk stopped at its object limit: narrow the filters */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bTruncated = false;
+
+	/** What to know about this asset type (DataTable rows, Blueprint defaults); empty otherwise */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Note;
+};
+
+/** Result of ReplaceSoftReferences */
+USTRUCT(BlueprintType)
+struct FVibeUESoftReferenceReplaceResult
+{
+	GENERATED_BODY()
+
+	/** True when the call did what was asked: every match was written, or (bPreview) the write would be accepted */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bPreview = false;
+
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Asset;
+
+	/** Fields that matched PropertyPath and held ExpectedValue */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 MatchCount = 0;
+
+	/** Fields written by this call: 0 on a preview and on every refusal */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 ChangedCount = 0;
+
+	/** The matching fields as they were BEFORE the write (on STALE_EXPECTED_VALUE: what the named fields hold now) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUESoftReferenceField> Matches;
+
+	/** The value written, or that would be written: a full object path, or "None" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString NewValue;
+
+	/** True when the asset's package is dirty after the call. Nothing is saved for you. */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bPackageDirty = false;
+
+	/**
+	 * Empty on success, else one of: "INVALID_ARGUMENTS", "ASSET_NOT_FOUND", "ASSET_IS_MAP", "BLUEPRINT_DEFAULTS",
+	 * "PROPERTY_NOT_FOUND", "STALE_EXPECTED_VALUE", "AMBIGUOUS", "READ_ONLY_FIELD", "DESTINATION_NOT_FOUND",
+	 * "DESTINATION_IS_REDIRECTOR", "DESTINATION_WRONG_CLASS". Nothing was written when it is set.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ErrorCode;
+
+	/** What was wrong and what to pass instead; on success, a note when there is one (e.g. an unchecked sub-object) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ErrorMessage;
+};
+
+/**
  * Asset Service - reimport, texture export, any-format import, and a dialog-free delete.
  *
  * Cut to the delta on the 5-9 branch. Use the engine for everything else:
@@ -305,6 +463,12 @@ struct FVibeUEMeshSummary
  * Move and AssetTools.rename_assets return success while leaving redirectors (unloaded referencing maps) or a twin
  * copy (an asset a live object held) at the old path; MoveAssetsClean fixes up the redirectors it caused and reports
  * every pair as moved / redirector_left / twin_left / failed.
+ *
+ * ListSoftReferences and ReplaceSoftReferences (MCP tools, #763) read and retarget the soft references a data asset or
+ * DataTable holds, as paths: a Python read of a TSoftObjectPtr property loads its target, and a map loaded that way
+ * stays resident. Epic's `EditorToolset.ObjectToolset` GetProperties / SetProperties read and write ONE field whose
+ * path is known as a path too; they do not find the fields that reference a target, tell a soft reference from a
+ * hard one, check the value being replaced, preview, count matches, or refuse a destination that does not exist.
  *
  * Two are DEMOTED -- no longer MCP tools, still callable from execute_python:
  *   path, err = unreal.AssetDiscoveryService.import_asset(
@@ -539,5 +703,90 @@ public:
 
 	/** C++ form of ExportTexture: false with the reason on failure. Not reflected (#687). */
 	static bool ExportTexture(const FString& AssetPath, const FString& ExportFilePath, FString& OutWrittenPath, FString& OutError);
+
+	/**
+	 * List the soft references an asset holds, as paths, without resolving any of them (#763). Reading a
+	 * TSoftObjectPtr property from editor Python loads its target, and a map loaded that way stays resident and makes
+	 * the next level change fatal; this reads the stored path instead. Only the OWNING asset is loaded.
+	 *
+	 * Walks every reflected property of the asset: nested structs, arrays (of structs and of soft references), map
+	 * values, fixed-size arrays, instanced structs and the sub-objects the asset owns. Map keys and set elements are
+	 * listed read-only. A DataTable lists its rows as Rows["RowName"].Field. A Blueprint lists its class defaults.
+	 * A map (World asset) is refused: this call never loads one.
+	 *
+	 * @param AssetPath       - The asset that holds the references: /Game/Data/DA_Campaign or /Game/Data/DA_Campaign.DA_Campaign
+	 * @param ReferencedClass - Optional: only fields declared to hold this class or a subclass of it, or whose target
+	 *                          is one ("World", "/Script/Engine.World")
+	 * @param TargetPath      - Optional: only fields that hold this target (package or object path; "None" for null fields)
+	 * @param PropertyPath    - Optional: only fields at or under this path. Subscripts may be left out to mean every
+	 *                          element: "Levels", "Levels.Map", "Levels[2]", "Levels[2].Map"
+	 * @return FVibeUESoftReferenceList: Fields (PropertyPath, Kind, DeclaredClass, bIsNull, Value, PackageName,
+	 *         ObjectName, TargetStatus, TargetClass, RedirectsTo, bWritable), TotalFields, bTruncated, Note. Raises a
+	 *         script error when there is no asset at AssetPath, it is a map, or ReferencedClass names no class.
+	 *
+	 * Python usage:
+	 *   r = unreal.AssetDiscoveryService.list_soft_references("/Game/Data/DA_Campaign", "World")
+	 *   for f in r.fields:
+	 *       print(f.property_path, f.is_null, f.value, f.target_status)
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	static FVibeUESoftReferenceList ListSoftReferences(
+		const FString& AssetPath,
+		const FString& ReferencedClass = TEXT(""),
+		const FString& TargetPath = TEXT(""),
+		const FString& PropertyPath = TEXT(""));
+
+	/**
+	 * Point soft reference fields of an asset at another target, guarded by the value they are expected to hold (#763).
+	 * Nothing is resolved or loaded except the owning asset; the new target is checked in the asset registry. The
+	 * asset is modified through Modify / PreEditChange / PostEditChange inside one undo transaction and its package
+	 * is left dirty: nothing is saved, no asset is deleted, no level is loaded. Save it yourself
+	 * (unreal.EditorAssetLibrary.save_asset, or EditorToolset.AssetToolset.SaveAsset).
+	 *
+	 * Which fields: those at or under PropertyPath (every soft reference of the asset when it is empty) that hold
+	 * ExpectedValue. Exactly one must match, unless bReplaceAllMatches is true. Refused, with ErrorCode set and
+	 * nothing written:
+	 *   - ASSET_NOT_FOUND / ASSET_IS_MAP / BLUEPRINT_DEFAULTS: no asset there; a map is never loaded by this call;
+	 *     Blueprint class defaults are written with Epic's ObjectToolset.SetProperties (same property path, value
+	 *     {"refPath": "<path>"}), which also stores a soft reference without loading it;
+	 *   - PROPERTY_NOT_FOUND: no soft reference field at PropertyPath (the message lists the ones there are);
+	 *   - STALE_EXPECTED_VALUE: the named fields hold something else (Matches lists what they hold now);
+	 *   - AMBIGUOUS: several fields match and bReplaceAllMatches is false (Matches lists them);
+	 *   - READ_ONLY_FIELD: a match is a map key or a set element;
+	 *   - DESTINATION_NOT_FOUND / DESTINATION_IS_REDIRECTOR / DESTINATION_WRONG_CLASS: NewValue is not in the asset
+	 *     registry, is an ObjectRedirector, or is not of the class the property is declared to hold;
+	 *   - INVALID_ARGUMENTS: an empty ExpectedValue or NewValue ("None" is the explicit null), both the same, or a
+	 *     null ExpectedValue with no PropertyPath.
+	 * During PIE a write raises the PIE_ACTIVE script error every VibeUE asset writer raises; a preview still runs.
+	 *
+	 * @param AssetPath          - The asset that holds the references
+	 * @param ExpectedValue      - What the field holds now: the Value ListSoftReferences returned (/Game/Maps/L_A or
+	 *                             /Game/Maps/L_A.L_A; "None" for a null field)
+	 * @param NewValue           - The new target (/Game/Maps/L_B or /Game/Maps/L_B.L_B), or "None" to clear the field
+	 * @param PropertyPath       - Optional: the field ("Levels[2].Map"), or a scope with subscripts left out ("Levels",
+	 *                             "Levels.Map"). Empty searches the whole asset.
+	 * @param bPreview           - True: validate and report the matches, write nothing
+	 * @param bReplaceAllMatches - True: write every match instead of refusing when there are several
+	 * @return FVibeUESoftReferenceReplaceResult: bSuccess, MatchCount, ChangedCount, Matches (as they were before),
+	 *         NewValue, bPackageDirty, ErrorCode, ErrorMessage
+	 *
+	 * Python usage:
+	 *   svc = unreal.AssetDiscoveryService
+	 *   r = svc.replace_soft_references("/Game/Data/DA_Campaign", "/Game/Maps/L_Old", "/Game/Maps/L_New",
+	 *                                   "Levels[2].Map", preview=True)
+	 *   if r.success and r.match_count == 1:
+	 *       r = svc.replace_soft_references("/Game/Data/DA_Campaign", "/Game/Maps/L_Old", "/Game/Maps/L_New", "Levels[2].Map")
+	 *       unreal.EditorAssetLibrary.save_asset("/Game/Data/DA_Campaign", only_if_is_dirty=False)
+	 *   else:
+	 *       print(r.error_code, r.error_message, [m.property_path for m in r.matches])
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
+	static FVibeUESoftReferenceReplaceResult ReplaceSoftReferences(
+		const FString& AssetPath,
+		const FString& ExpectedValue,
+		const FString& NewValue,
+		const FString& PropertyPath = TEXT(""),
+		bool bPreview = false,
+		bool bReplaceAllMatches = false);
 
 };
