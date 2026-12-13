@@ -463,6 +463,14 @@ bool UAnimMontageService::RemoveSection(const FString& MontagePath, const FStrin
 		if (Montage->CompositeSections[i].SectionName == SectionFName)
 		{
 			Montage->CompositeSections.RemoveAt(i);
+			// Unlink the sections that led to it, as the montage editor does (SAnimMontagePanel::RemoveSection)
+			for (FCompositeSection& Other : Montage->CompositeSections)
+			{
+				if (Other.NextSectionName == SectionFName)
+				{
+					Other.NextSectionName = NAME_None;
+				}
+			}
 			MarkMontageModified(Montage);
 			return true;
 		}
@@ -498,6 +506,14 @@ bool UAnimMontageService::RenameSection(
 		if (Section.SectionName == OldFName)
 		{
 			Section.SectionName = NewFName;
+			// Links are by name: point the sections that led to it (itself too, when it loops) at the new name
+			for (FCompositeSection& Other : Montage->CompositeSections)
+			{
+				if (Other.NextSectionName == OldFName)
+				{
+					Other.NextSectionName = NewFName;
+				}
+			}
 			MarkMontageModified(Montage);
 			return true;
 		}
