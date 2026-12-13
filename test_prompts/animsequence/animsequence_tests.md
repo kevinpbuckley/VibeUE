@@ -300,6 +300,26 @@ Change the playback rate scale of an animation to 1.5 (50% faster).
 Set up an animation for combat: (1) add hit notifies at impact frames, (2) add trail notify state for
 weapon swing, (3) configure root motion if it has movement, (4) set appropriate rate scale.
 
+## 6.13 - Scrub the Editor Preview (verify the pose, not the return value)
+Close any Animation Editor showing a walk or run animation (the engine's
+/Engine/Tutorial/SubEditors/TutorialAssets/Character/Tutorial_Walk_Fwd works). Call set_preview_time on it at
+0.5s. Do not trust the True it returns: find the editor's AnimPreviewInstance for that asset and read a foot
+bone's location (socket location of foot_l on its owning component). Then set the preview instance to 0.0 and to
+0.5 yourself and read the foot each time.
+**Expected:** the call opens the Animation Editor itself; the foot after set_preview_time matches your own 0.5s
+pose (0 cm apart) and differs from the 0.0s pose; the preview stays paused there. set_preview_time at 99s
+(past the end) returns False.
+
+## 6.14 - Play and Stop the Editor Preview
+On the same animation: play_preview with loop on, wait half a second, and confirm the foot moved. Then
+stop_preview, wait half a second, and confirm the foot did NOT move. Then play_preview with loop off, wait past
+the animation's length, and confirm it stopped at the end; play_preview (loop off) again must start it over.
+**Expected:** each call's effect is visible in the bone positions, not only in its return value.
+
+## 6.15 - Stop With No Editor Open
+Close every editor for the animation and call stop_preview on it.
+**Expected:** True (nothing is playing), and no Animation Editor opens.
+
 ---
 
 # Section 7 — Animation Creation

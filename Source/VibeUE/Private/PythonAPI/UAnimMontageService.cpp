@@ -3,6 +3,8 @@
 #include "PythonAPI/UAnimMontageService.h"
 #include "Utils/VibeUEPIEGuard.h"
 #include "Utils/VibeUEToolError.h"
+#include "Utils/VibeUEAnimPreview.h"
+#include "AnimPreviewInstance.h"
 
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
@@ -1712,9 +1714,6 @@ bool UAnimMontageService::JumpToSection(const FString& MontagePath, const FStrin
 
 bool UAnimMontageService::SetPreviewTime(const FString& MontagePath, float Time)
 {
-	// Note: This requires the animation editor to be open
-	// The actual preview time setting depends on editor state
-	// For now, we just validate the time is in range
 	UAnimMontage* Montage = LoadMontage(MontagePath);
 	if (!Montage) return false;
 
@@ -1724,22 +1723,46 @@ bool UAnimMontageService::SetPreviewTime(const FString& MontagePath, float Time)
 		return false;
 	}
 
-	// The actual preview time would need to be set via the animation editor
-	// This is a placeholder that validates and opens the editor
-	OpenMontageEditor(MontagePath);
+	FString Error;
+	UAnimPreviewInstance* Preview = VibeUE::AnimPreview::FindPreviewInstance(Montage, /*bOpenEditor=*/true, Error);
+	if (!Preview)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UAnimMontageService::SetPreviewTime: %s"), *Error);
+		return false;
+	}
+
+	// Pause first so the pose stays at Time: a scrub, like dragging the montage editor's timeline.
+	Preview->MontagePreview_SetPlaying(false);
+	Preview->MontagePreview_JumpToPosition(Time);
 	return true;
 }
 
 bool UAnimMontageService::PlayPreview(const FString& MontagePath, const FString& StartSection)
 {
-	// Note: Controlling animation playback requires editor-specific APIs
-	// This opens the editor at the section start
-	if (!StartSection.IsEmpty())
+	UAnimMontage* Montage = LoadMontage(MontagePath);
+	if (!Montage) return false;
+
+	// Empty StartSection plays from the beginning: the section at time 0 (INDEX_NONE when the montage has none).
+	const int32 SectionIndex = StartSection.IsEmpty()
+		? Montage->GetSectionIndexFromPosition(0.0f)
+		: Montage->GetSectionIndex(FName(*StartSection));
+	if (!StartSection.IsEmpty() && SectionIndex == INDEX_NONE)
 	{
-		return JumpToSection(MontagePath, StartSection);
+		UE_LOG(LogTemp, Warning, TEXT("UAnimMontageService::PlayPreview: Section '%s' not found"), *StartSection);
+		return false;
 	}
 
-	return OpenMontageEditor(MontagePath);
+	FString Error;
+	UAnimPreviewInstance* Preview = VibeUE::AnimPreview::FindPreviewInstance(Montage, /*bOpenEditor=*/true, Error);
+	if (!Preview)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UAnimMontageService::PlayPreview: %s"), *Error);
+		return false;
+	}
+
+	// The montage editor's own Play: restarts the montage from the section and plays the sections in order.
+	Preview->MontagePreview_PreviewNormal(SectionIndex, /*bPlay=*/true);
+	return true;
 }
 
 // =================================================================================================
