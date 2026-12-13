@@ -170,8 +170,9 @@ if command -v pgrep >/dev/null 2>&1; then
     check "other project's commandlet: not waited for" 0 "$(grep -c 'Waiting for .*commandlet' "$OUT/t12.log")"
 
     # 13. "-run=" inside another argument ('-ExecCmds=echo -run=Cook', one argument) is not a commandlet: the process is
-    #     an editor (here one that cannot be asked: its health file names an unused port), refused with exit 5, not
-    #     waited for. Only Linux keeps argument boundaries (/proc/<pid>/cmdline); elsewhere ps joins them.
+    #     an editor (here one that cannot be asked: its health file names an unused port; with no terminal it gets
+    #     --quit-timeout to exit by itself, issue #761), refused with exit 5, not waited for as a commandlet. Only Linux
+    #     keeps argument boundaries (/proc/<pid>/cmdline); elsewhere ps joins them.
     if [[ -r /proc/self/cmdline ]]; then
         cp "$(command -v bash)" "$F/UnrealEditor"
         "$F/UnrealEditor" -c "sleep 20; :" UnrealEditor "$F/proj/FakeProj.uproject" '-ExecCmds=echo -run=Cook' & fake_ed=$!
@@ -179,7 +180,7 @@ if command -v pgrep >/dev/null 2>&1; then
         printf '{"pid": %s, "slowTask": false, "modal": false, "mcpPort": 1, "mcpListening": false}\n' "$fake_ed" \
             > "$F/proj/Saved/VibeUE/Signals/editor-$fake_ed-health.json"
         sleep 1
-        FAKE_BUILD_SECONDS=0 bash "$S" --no-launch --commandlet-timeout 3 < /dev/null > "$OUT/t13.log" 2>&1; ec=$?
+        FAKE_BUILD_SECONDS=0 bash "$S" --no-launch --commandlet-timeout 3 --quit-timeout 3 < /dev/null > "$OUT/t13.log" 2>&1; ec=$?
         kill "$fake_ed" 2>/dev/null; wait "$fake_ed" 2>/dev/null
         check "-run= inside another argument: an editor (exit 5)" 5 "$ec"
         check "-run= inside another argument: not waited for" 0 "$(grep -c 'Waiting for .*commandlet' "$OUT/t13.log")"
