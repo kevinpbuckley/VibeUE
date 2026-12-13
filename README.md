@@ -46,7 +46,9 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   Foliage, procedural FPS **Map Blockout**, and **real-world terrain** from GPS coordinates.
   The `terrain_data` actions are `preview_elevation`, `generate_heightmap`, `get_ortho_image`,
   `get_feature_masks`, `get_map_features`, `get_water_features`, `generate_vista_heightmap`,
-  `get_map_image` and `list_styles`.
+  `get_map_image`, `list_styles` and `join_paths` (road and river fragments joined into ordered
+  paths, offline, from a saved features file; `join_paths=true` on the two feature actions does it
+  at fetch time).
 - **Audio** — SoundCue graph authoring.
 - **Animation assets** — AnimSequence keyframe editing, AnimMontage authoring, Skeleton
   bone/socket/retarget/blend-profile editing. Animation Blueprint graphs (state machines, states,
@@ -84,6 +86,12 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   twin copy (an asset a live object held). It fixes up the redirectors the move caused, unloads the maps it loaded,
   never saves an old package, and reports each pair as moved / redirector_left / twin_left / failed;
   `CheckMovedAsset` re-checks a move later. See `Skills/asset-management/` "Moving assets".
+- **Soft references without loading the target** -- `AssetDiscoveryService.ListSoftReferences` lists the soft
+  references a data asset or DataTable holds as paths (nested structs, arrays of rows, a distinct null), with
+  each target's registry status; `ReplaceSoftReferences` retargets them behind an expected old value, with a
+  preview, a match count and a registry check of the new target. A Python read of a `TSoftObjectPtr<UWorld>`
+  loads the map and leaves it resident; these never resolve a reference. Epic's `ObjectToolset` reads and writes
+  one known field as a path; it does not find, guard or preview. See `Skills/asset-management/` "Soft references".
 
 It deliberately **does not duplicate** the engine's general tools (basic asset/actor/blueprint/material
 CRUD, screenshots, logs, PIE) — agents use Unreal's native toolsets for those.
@@ -203,8 +211,9 @@ Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5 --no-launch     # bui
 ```
 If an editor of this project is running, the shell script asks it over MCP (`curl`) to quit when nothing is
 unsaved and stops with the list when something is (`--force` closes it anyway). Only an editor that cannot be asked
-gets the old treatment: the script asks on a terminal and refuses when there is none (an agent, CI);
-`--stop-editor` gives that consent up front. A Blueprint-only project (no
+gets the old treatment: the script asks on a terminal; when there is none (an agent, CI) it waits up to
+`--quit-timeout` for the editor to exit by itself (one that is shutting down has no MCP endpoint either), goes on if
+it did and refuses if not, without signalling it; `--stop-editor` gives the consent to close it up front. A Blueprint-only project (no
 `Source/*Editor.Target.cs`) is built through the engine's `UnrealEditor` target with `-Project=`, which
 compiles the project's plugins, so it works with the Epic binary install as well as a source build.
 Then **Edit → Plugins** → enable **VibeUE** and restart. Its services, tools, and skills now register
@@ -236,9 +245,11 @@ This writes the guide to the correct file for your agent — `CLAUDE.md` (Claude
 (Gemini), `AGENTS.md` (Codex / Hermes / Cursor), or `.github/copilot-instructions.md` (Copilot) — or pass
 `All` to write CLAUDE.md + GEMINI.md + AGENTS.md at once. It resolves the plugin location
 automatically, so it works whether VibeUE was installed from **FAB** or **Git**. The guide goes in a
-managed block, so re-run any time to refresh without disturbing your own notes. Pass `import` to link
-the guide with a one-line `@import` instead of copying it (Claude Code / Gemini only — other agents
-don't resolve imports, so they always get a copy).
+managed block, so re-run any time to refresh without disturbing your own notes. Memory files load into
+every agent session, so by default the block is a ~1 KB brief (`Content/samples/AGENTS.brief.md.sample`)
+that points the agent at the full guide (`Content/samples/AGENTS.md.sample`) to read when it needs it.
+Pass `full` to copy the whole guide in, or `import` to link it with a one-line `@import` (Claude Code /
+Gemini only; they still load all of it).
 
 > The MCP server is loopback-only with no authentication — same-machine use only (per Epic's docs).
 
@@ -327,8 +338,17 @@ log is complete. With unsaved packages the script stops (exit 5) and lists them;
 `-Force` to close it anyway and lose them. The script waits (`-QuitTimeoutSec`, default 120) while the editor runs a
 slow task or shows a modal dialog. The Python checks its own process id first, so a wrong port never closes another
 editor. An editor that cannot be asked (no MCP, wedged) gets the old main-window close, which lets the editor ask
-about unsaved work itself; if it is still running after 15 s the script refuses (exit 5) unless `-Force`, which
+about unsaved work itself; if the window is still open after 15 s the script refuses (exit 5) unless `-Force`, which
 kills it.
+
+An editor that is already shutting down looks different (issue #761): Unreal removes its MCP endpoint and its main
+window before the process ends and releases its module DLLs. So a process with no MCP answer and no main window (also
+one whose window just took the close request) is waited for, up to `-QuitTimeoutSec`, and the script goes on when it
+has exited, as it does when the process ends while the MCP request is in flight. A missing window is never taken as
+"nothing unsaved" and such a process is never killed without `-Force`: if it outlives the wait, the script refuses (exit
+5) and says to wait for the PID and run it again (`-Force` kills it after the same wait). Do not answer that refusal with `-Force` or a kill unless the
+process really never exits. Test: `scripts/tests/close_editor_launcher_test.ps1` (and `.sh`) runs the script offline
+against stand-in processes and a stub MCP endpoint.
 
 **Logs.** The files in `Saved/Logs` (and `Saved/Logs/AgentConversations`) move to
 `Saved/Logs/Previous/<yyyyMMdd-HHmmss>/` instead of being deleted, so the log of a session that just crashed

@@ -180,7 +180,7 @@ tells you where a near miss belongs.
 | **Environment (world-scale)** | landscape sculpt and paint, landscape materials, foliage, PCG, map blockout, real-world terrain. NOT single-actor placement (Scene), NOT audio (Audio) | `landscape`, `landscape-materials`, `landscape-auto-material`, `foliage`, `pcg`, `map-blockout`, `terrain-data` |
 | **Audio** | SoundCue authoring: ambient, footstep and foley, UI sounds (MetaSound is Epic `MetaSoundToolset`). NOT triggering sounds from gameplay (Blueprints), NOT notify wiring (Animation) | `sound-cues` |
 | **Fab content** | what the user owns on Fab or can get free, SEEING listings and installed packs as images (`FabPreviewService` contact sheets), installing them (Epic's `FabToolset`). NOT importing files from disk (Assets) | `fab-content` |
-| **Assets, data & project** | import and export, UV mapping, the surviving PIE and engine settings helpers, bulk asset maintenance you drive yourself. NOT actors in a level (Scene) | `asset-management`, `uv-mapping`, `engine-settings` |
+| **Assets, data & project** | import and export, UV mapping, moving assets, the soft references a data asset or DataTable holds (which row references a map, retargeting it without loading the map), the surviving PIE and engine settings helpers, bulk asset maintenance you drive yourself. NOT actors in a level (Scene) | `asset-management`, `uv-mapping`, `engine-settings` |
 | **Diagnostics, testing & run** | start, drive and capture PIE, automation tests, profiling (CPU vs GPU, Insights), frame-rate caps. NOT fixing the logic a bug points to (its authoring area) | `pie-testing`, `profiling`, `frame-rate` |
 | **Camera & viewport** | editor viewport camera, view mode, FOV, exposure, layout. NOT material look (Materials), NOT light actors (Scene), NOT sequence cameras (Cinematics) | `viewport` |
 | **Physics** | Physics assets (ragdolls) are Epic-native: `PhysicsToolsets.PhysicsAssetToolset`. VibeUE adds no pack. NOT simulate-physics on one actor (Scene) | *(none - Epic's toolset)* |
@@ -192,7 +192,10 @@ pass to `get_symbol` before you write code.
 
 `BuildAndLaunchGame.ps1` / `.sh` (README "Build & launch script") ask a running editor of the project to quit over
 MCP and refuse with exit 5, listing the packages, when it has unsaved work (`-Force` / `--force` closes it anyway):
-save or discard first, never kill it yourself. Old logs move to `Saved/Logs/Previous/<timestamp>`, so the log of a
+save or discard first, never kill it yourself. An editor that is already shutting down (no MCP answer, no main
+window; on the `.sh`, no MCP answer and no terminal to ask on) is waited for, up to `-QuitTimeoutSec` /
+`--quit-timeout`; if the script still refuses with exit 5, wait for that PID to exit and run it again, do not
+`-Force` it. Old logs move to `Saved/Logs/Previous/<timestamp>`, so the log of a
 crashed session is still there after a relaunch. `-Port <n>` gives the new editor its own MCP port, `-Muted` mutes
 its Windows audio session (in-engine recording still works), `-WaitForReady` waits for the signal below while the
 editor shows signs of life, and `-WaitForIdle` also waits until the health file reports no slow task, no shader jobs
@@ -321,6 +324,12 @@ does not release it; `unreal.EditorLoadingAndSavingUtils.unload_packages([unreal
 once no Python variable holds it (`vibeue.python_globals_holding(path)`, `vibeue.release_globals(names)`);
 failing that, restart the editor. Read map metadata through the asset registry instead
 (`unreal.AssetRegistryHelpers.get_asset_registry().get_assets_by_path("/Game/Maps", recursive=True)`).
+
+A **soft reference to a map read from Python loads the map** just the same: `get_editor_property` hands a
+`TSoftObjectPtr<UWorld>` back as the loaded World, and an array of them loads every one. Read and retarget such
+fields as paths with `unreal.AssetDiscoveryService.list_soft_references(asset, "World")` and
+`replace_soft_references(asset, expected_value, new_value, property_path, preview=True)` (the `asset-management`
+pack, "Soft references"); for one field whose path you know, Epic's `ObjectToolset.GetProperties` is path-only too.
 
 A host editor that releases such maps itself before every map load says so with the console variable
 `VibeUE.HostReleasesResidentMaps` (off by default; `unreal.PythonTools.host_releases_resident_maps()` reads

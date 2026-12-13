@@ -206,15 +206,17 @@ try {
     Check "similar project path: exit 0" 0 $code
     Check "similar project path: no wait" 0 (Count "prefix" 'Waiting for .*commandlet')
     # 11. "-run=" inside another argument ("-ExecCmds=echo -run=Cook") is not a commandlet: the process is an editor
-    #     (here one that cannot be asked over MCP and has no window, so it is refused with exit 5, not waited for)
+    #     (here one that cannot be asked over MCP and has no window: it gets -QuitTimeoutSec to exit by itself, issue
+    #     #761, and is then refused with exit 5; it is not waited for as a commandlet)
     $ed = Start-FakeEditor "ping -n 30 127.0.0.1 >nul & rem `"$proj\FakeProj.uproject`" `"-ExecCmds=echo -run=Cook`"" $false
     Start-Sleep -Seconds 1
-    $code = Wait-Invocation (Start-Invocation "t11" "-NoLaunch -CommandletTimeoutSec 3" 0)
+    $code = Wait-Invocation (Start-Invocation "t11" "-NoLaunch -CommandletTimeoutSec 3 -QuitTimeoutSec 3" 0)
     Stop-FakeCommandlet $ed
     Check "-run= inside another argument: an editor (exit 5)" 5 $code
     Check "-run= inside another argument: not waited for" 0 (Count "t11" 'Waiting for .*commandlet')
 
-    # 12. -Force kills an editor that cannot be asked, but not the commandlet it started (its child) while it was busy;
+    # 12. -Force kills an editor that cannot be asked (after the -QuitTimeoutSec it gets to exit by itself, issue #761),
+    #     but not the commandlet it started (its child) while it was busy;
     #     the build then waits for that commandlet (phase waiting-for-commandlets) and gives up with exit 8, editor closed
     Reset-Runs
     $go = Join-Path $root "go.txt"
@@ -227,7 +229,7 @@ start "" /b "$fakeBin\UnrealEditor-Cmd.exe" /c call "$root\linger.cmd" 40 "$proj
 ping -n 60 127.0.0.1 >nul
 "@
     $ed = Start-FakeEditor "call `"$root\spawn.cmd`" & rem `"$proj\FakeProj.uproject`"" $true
-    $a = Start-Invocation "t12" "-NoLaunch -Force -CommandletTimeoutSec 4" 0
+    $a = Start-Invocation "t12" "-NoLaunch -Force -CommandletTimeoutSec 4 -QuitTimeoutSec 10" 0
     $closing = Wait-Until { (Test-Path $lease) -and (Lease).phase -eq "closing-editors" } 30
     Set-Content $go "go"
     $child = $null

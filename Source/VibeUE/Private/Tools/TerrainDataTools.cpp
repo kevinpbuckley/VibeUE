@@ -465,6 +465,14 @@ static FString ActionGetWaterFeatures(const TMap<FString, FString>& Params)
 
 	const double MapSize = Terrain::Number(Params, TEXT("map_size"), 17.28);
 
+	// join_paths=true: refuse unusable join options before a request is spent on them.
+	const bool bJoinPaths = Terrain::Boolean(Params, TEXT("join_paths"), false);
+	if (bJoinPaths)
+	{
+		const FString JoinFailure = Terrain::JoinParamsError(Params);
+		if (!JoinFailure.IsEmpty()) return JoinFailure;
+	}
+
 	const FString BodyStr = Terrain::Serialize(Terrain::WaterBody(Params));
 
 	// Use a longer timeout — PBF tiles may be fetched across multiple HTTP round-trips
@@ -645,6 +653,11 @@ static FString ActionGetWaterFeatures(const TMap<FString, FString>& Params)
 		: TEXT("COORDINATE SYSTEM: +X=East +Y=North, map center at world origin (0,0,0). "
 			   "All ue5_points and ue5_rings are in this origin-centered space. "
 			   "On a landscape imported from the heightmap north is NEGATIVE Y: pass landscape_space=true for coordinates on the landscape's axes (+Y=South)."));
+
+	// Opt-in (#762): the features file above is written exactly as without the option; the joined waterways go in
+	// a second file beside it, made from that file's text.
+	if (bJoinPaths)
+		Result->SetObjectField(TEXT("joined_paths"), Terrain::JoinFeatures(FullJson, FilePath, Terrain::JoinedPathsFile(FilePath), Params));
 
 	FString Out;
 	TSharedRef<TJsonWriter<>> OutWriter = TJsonWriterFactory<>::Create(&Out);
@@ -838,13 +851,14 @@ static FString DispatchTerrainAction(const TMap<FString, FString>& Params)
 
 	if (Action.IsEmpty())
 		return Terrain::Error(TEXT("MISSING_ACTION"),
-			TEXT("'action' is required. Options: generate_heightmap, preview_elevation, get_map_image, list_styles, get_water_features, get_map_features, get_feature_masks, get_ortho_image, generate_vista_heightmap"));
+			TEXT("'action' is required. Options: generate_heightmap, preview_elevation, get_map_image, list_styles, get_water_features, get_map_features, get_feature_masks, get_ortho_image, generate_vista_heightmap, join_paths"));
 
 	if (Action == TEXT("generate_heightmap"))  return ActionGenerateHeightmap(Params);
 	if (Action == TEXT("preview_elevation"))   return ActionPreviewElevation(Params);
 	if (Action == TEXT("get_map_image"))       return ActionGetMapImage(Params);
 	if (Action == TEXT("list_styles"))         return ActionListStyles();
 	if (Action == TEXT("get_water_features"))  return ActionGetWaterFeatures(Params);
+	if (Action == TEXT("join_paths"))          return Terrain::JoinPathsAction(Params); // a saved file, no network
 
 	if (Action == TEXT("get_map_features") || Action == TEXT("get_feature_masks") ||
 		Action == TEXT("get_ortho_image") || Action == TEXT("generate_vista_heightmap"))
@@ -858,7 +872,7 @@ static FString DispatchTerrainAction(const TMap<FString, FString>& Params)
 	}
 
 	return Terrain::Error(TEXT("UNKNOWN_ACTION"),
-		FString::Printf(TEXT("Unknown action: '%s'. Valid: generate_heightmap, preview_elevation, get_map_image, list_styles, get_water_features, get_map_features, get_feature_masks, get_ortho_image, generate_vista_heightmap"), *Action));
+		FString::Printf(TEXT("Unknown action: '%s'. Valid: generate_heightmap, preview_elevation, get_map_image, list_styles, get_water_features, get_map_features, get_feature_masks, get_ortho_image, generate_vista_heightmap, join_paths"), *Action));
 }
 
 REGISTER_VIBEUE_TOOL(terrain_data,
@@ -869,10 +883,12 @@ REGISTER_VIBEUE_TOOL(terrain_data,
 	"Files default to Saved/Terrain/. Vector summaries link to full geometry in origin-centred cm: get_map_features uses the landscape's axes (+X east, +Y south); "
 	"get_water_features does with landscape_space=true (its default keeps the older +Y north output). "
 	"exact_center=false gives the off-centre heightmap crop older builds returned. "
+	"Roads and rivers arrive as fragments (tile cuts, overlaps, reversed pieces): join_paths=true on either vector action, or action join_paths on a saved file (no network), "
+	"writes ordered paths with their source features, branch nodes and gaps to <file>_joined.json. "
 	"Keep returned attribution and license with derived assets.",
 	"Terrain",
 	TOOL_PARAMS(
-		TOOL_PARAM("action",          "Action: generate_heightmap | preview_elevation | get_map_image | list_styles | get_water_features | get_map_features | get_feature_masks | get_ortho_image | generate_vista_heightmap", "string", true),
+		TOOL_PARAM("action",          "Action: generate_heightmap | preview_elevation | get_map_image | list_styles | get_water_features | get_map_features | get_feature_masks | get_ortho_image | generate_vista_heightmap | join_paths", "string", true),
 		TOOL_PARAM("lng",             "Longitude of center point (e.g. -122.4194 for San Francisco)", "number", false),
 		TOOL_PARAM("lat",             "Latitude of center point (e.g. 37.7749 for San Francisco)", "number", false),
 		TOOL_PARAM("map_size",        "Map size in km (default 17.28). Use the same value for every action of one landscape (for a vista it is the inner, playable side).", "number", false),
@@ -893,6 +909,11 @@ REGISTER_VIBEUE_TOOL(terrain_data,
 		TOOL_PARAM("plains_height",   "Height threshold for plains smoothing in meters (default 140)", "number", false),
 		TOOL_PARAM("exact_center", "Exact geographic centre for preview and heightmap (default true; the reply says alignment exact). False selects the off-centre legacy crop older builds returned. Vista, masks, map features and orthophotos are always exact.", "boolean", false),
 		TOOL_PARAM("landscape_space", "get_water_features only. Default false: ue5_points / ue5_rings exactly as older builds wrote them (+X east, +Y NORTH: mirrored north-south on a landscape imported from the heightmap). True: the landscape's own axes (+X east, +Y south, north is negative Y), the convention get_map_features, the masks and the orthophoto use. Pass true whenever the water has to line up with the landscape.", "boolean", false),
+		TOOL_PARAM("join_paths", "get_water_features / get_map_features. Default false: the reply and the features file are exactly what they were. True: also joins the line fragments (waterways; roads, tracks_paths, railways, barriers, water lines) into ordered paths and writes them to <features file>_joined.json; the reply gains joined_paths (that file, counts, the longest paths). The features file itself is unchanged.", "boolean", false),
+		TOOL_PARAM("join_tolerance_cm", "Joining (join_paths=true or action join_paths): how far apart, in centimetres, two fragment ends may be and still be the same place; also how far a fragment may lie from another and count as overlapping it. Default 100. Keep it below the spacing of parallel roads. Ends that miss by more are listed in gaps, never bridged.", "number", false),
+		TOOL_PARAM("anchor_a", "Joining: with anchor_b, also return the route along the joined paths between two points, each \"x,y\" or [x, y] in the centimetres of ue5_points (the same origin and axes as the features file). Each anchor snaps to the nearest path.", "string_or_array", false),
+		TOOL_PARAM("anchor_b", "Joining: the other end of the route, see anchor_a.", "string_or_array", false),
+		TOOL_PARAM("file", "Action join_paths: the JSON file get_water_features or get_map_features saved. Joins it again without any request (another join_tolerance_cm, other anchors); save_path overrides the default <file>_joined.json.", "string", false),
 		TOOL_PARAM("min_spacing_m", "Minimum vertex spacing in metres for water and map features. Zero keeps full detail.", "number", false),
 		TOOL_PARAM("detail", "Water feature detail: standard (default) or high.", "string", false),
 		TOOL_PARAM("categories", "Comma list or string array: roads, tracks_paths, railways, buildings, parking, landcover, barriers, pois, water. Omit for server defaults.", "string_or_array", false),

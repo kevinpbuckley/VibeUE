@@ -4,7 +4,10 @@
 #
 # Closing the running editor (issue #697): each editor of this project is asked over MCP whether it has unsaved
 # packages; a clean editor is told to quit and exits on its own (no kill), an editor with unsaved work stops the
-# script with the list (exit 5) unless -Force. Old logs are moved to Saved/Logs/Previous, not deleted.
+# script with the list (exit 5) unless -Force. An editor that does not answer (issue #761) is waited for, never
+# killed without -Force: 15 s after its main window was asked to close, -QuitTimeoutSec while it has no window (it is
+# finishing its own shutdown); the script goes on only once the process has ended. Old logs are moved to
+# Saved/Logs/Previous, not deleted.
 #
 # Build only (issue #721): -NoLaunch (alias -BuildOnly) closes this project's editor only if one runs, builds, prints
 # the result and exits without launching anything. Every build holds a lease, Saved/VibeUE/Signals/build.json (state)
@@ -75,7 +78,9 @@ param(
     # MCP port for the launched editor: passed as -ModelContextProtocolPort=<Port>, and checked against the port the
     # editor reports. A second editor on the machine needs its own port (both default to 8000).
     [int]$Port = 0,
-    # Seconds to wait for a running editor to finish a slow task before asking it to quit, and then to exit.
+    # Seconds to wait for a running editor to finish a slow task before asking it to quit, and then to exit. An editor
+    # that gives no answer over MCP and has no main window (one that is finishing its own shutdown, issue #761) gets the
+    # same time to exit before the script refuses.
     [int]$QuitTimeoutSec = 120,
     # Mute the launched editor's Windows audio session(s). The engine still renders audio (in-engine recording and
     # au.DumpActiveSounds keep working); only the speakers stay silent. A hidden watcher keeps it muted for the
@@ -742,8 +747,50 @@ function Stop-LauncherProcess($Process) {
     }
     Wait-ProcessExit $Process 5 | Out-Null
 }
+# Waits for an editor that gave no answer over MCP to go away by itself (issue #761). Nothing is killed here, and a
+# missing window is never read as "nothing unsaved": only the end of the process counts.
+#   - While it has a main window: the window is asked to close, once (the editor then asks about unsaved work itself),
+#     and has to be gone $WindowSeconds later, or the result is "window" (a save prompt, a modal dialog, busy, wedged).
+#   - While it has none: Unreal removes its MCP endpoint and its main window before the process ends and releases its
+#     module DLLs, so this is what an editor finishing its own shutdown looks like (also one that just took the close
+#     request above). It gets $ExitSeconds, counted from the start of this wait, then the result is "windowless".
+# The window is looked up again on every pass: Process.MainWindowHandle keeps its first non-zero value until Refresh(),
+# and after Refresh() a getter that throws for an ended process reaches PowerShell as $null, hence the $null test. A
+# lookup or a close request that fails because the process ended meanwhile is seen as the exit on the next pass.
+# Returns "exited", "window" or "windowless".
+function Wait-EditorExitWithoutMcp($Process, [int]$WindowSeconds, [int]$ExitSeconds) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $askedAt = -1.0
+    $nextNote = 0
+    while ($true) {
+        if ($Process.HasExited) { return "exited" }
+        $hasWindow = $false
+        try {
+            $Process.Refresh()
+            $handle = $Process.MainWindowHandle
+            $hasWindow = ($null -ne $handle -and $handle -ne [IntPtr]::Zero)
+        } catch { }
+        if ($hasWindow) {
+            if ($askedAt -lt 0) {
+                Write-Host "  Closing its main window instead (the editor asks about unsaved changes itself)..." -ForegroundColor Gray
+                try { $Process.CloseMainWindow() | Out-Null } catch { }
+                $askedAt = $sw.Elapsed.TotalSeconds
+            } elseif ($sw.Elapsed.TotalSeconds - $askedAt -ge $WindowSeconds) {
+                return "window"
+            }
+        } elseif (-not $Process.HasExited) {
+            if ($sw.Elapsed.TotalSeconds -ge $ExitSeconds) { return "windowless" }
+            if ($sw.Elapsed.TotalSeconds -ge $nextNote) {
+                Write-Host "  PID $($Process.Id) has no main window (an editor that is shutting down removes it before the process ends); waiting for it to exit ($([int]$sw.Elapsed.TotalSeconds)/$ExitSeconds s)..." -ForegroundColor Gray
+                $nextNote = [int]$sw.Elapsed.TotalSeconds + 10
+            }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
 # Closes one editor process. Returns $true when it is gone, $false when the script must refuse (the reason printed).
 function Close-Editor($Process) {
+    $processName = $Process.ProcessName
     $cmd = Get-ProcessCommandLine $Process.Id
     $editorProject = Get-CommandLineProject $cmd
     if (-not $editorProject -and (Test-OwnEditor $Process)) { $editorProject = $projectPath }
@@ -772,6 +819,11 @@ function Close-Editor($Process) {
         catch { $mcpError = $_.Exception.Message }
     } else {
         $mcpError = "its health file says MCP is not listening on port $($endpoint.Port)"
+    }
+    # The editor can finish exiting while the request is in flight (issue #761): whatever came back, it is gone.
+    if ($Process.HasExited) {
+        Write-Host "  PID $($Process.Id) exited while it was being asked over MCP." -ForegroundColor Green
+        return $true
     }
 
     if ($answer -and [int]$answer.pid -ne $Process.Id) {
@@ -804,22 +856,29 @@ function Close-Editor($Process) {
         return $Process.HasExited
     }
 
-    # No MCP answer: fall back to closing the main window, which lets the editor ask about unsaved work itself.
+    # No MCP answer: fall back to closing the main window, which lets the editor ask about unsaved work itself, and
+    # give an editor that has no window (left) the time to finish its own shutdown. The script goes on only when the
+    # process has ended.
     Write-Host "  No answer over MCP ($mcpError)." -ForegroundColor Yellow
-    if ($Process.MainWindowHandle -ne 0) {
-        Write-Host "  Closing its main window instead (the editor asks about unsaved changes itself)..." -ForegroundColor Gray
-        $Process.CloseMainWindow() | Out-Null
-        if (Wait-ProcessExit $Process 15) {
-            Write-Host "  PID $($Process.Id) closed gracefully." -ForegroundColor Green
-            return $true
-        }
+    $outcome = Wait-EditorExitWithoutMcp $Process 15 $QuitTimeoutSec
+    if ($outcome -eq "exited") {
+        Write-Host "  PID $($Process.Id) exited by itself: no force kill." -ForegroundColor Green
+        return $true
     }
     if ($Force) {
         Write-Host "  -Force: it did not exit, killing it." -ForegroundColor Yellow
         Stop-LauncherProcess $Process
         return $Process.HasExited
     }
-    Write-Host "REFUSED: $($Process.ProcessName) (PID: $($Process.Id)) is still running and could not be asked whether it has unsaved work." -ForegroundColor Red
+    if ($outcome -eq "windowless") {
+        # Probably an editor that is still shutting down: say so, and do not offer the kill as the way on.
+        Write-Host "REFUSED: $processName (PID: $($Process.Id)) is still running after $QuitTimeoutSec s, with no answer over MCP and no main window." -ForegroundColor Red
+        Write-Host "  An editor looks like this while it finishes shutting down. It was not killed: wait for PID $($Process.Id) to exit, then run this script again (-QuitTimeoutSec waits longer)." -ForegroundColor Red
+        Write-Host "  Whether it has unsaved work is not known. Only if it never exits: end it yourself, or pass -Force, which kills it." -ForegroundColor Red
+        Write-Host "  Command line: $cmd" -ForegroundColor Gray
+        return $false
+    }
+    Write-Host "REFUSED: $processName (PID: $($Process.Id)) is still running and could not be asked whether it has unsaved work." -ForegroundColor Red
     Write-Host "  It may be showing a save prompt, be busy, or be wedged. Close it yourself, or pass -Force to kill it." -ForegroundColor Red
     Write-Host "  Command line: $cmd" -ForegroundColor Gray
     return $false
@@ -1057,7 +1116,7 @@ if ($ownEditors.Count -gt 0) {
         if ($editor.HasExited) { continue }
         if (-not (Close-Editor $editor)) {
             if ($script:BuildLock) {
-                Write-BuildLease "refused" "done" @{ exitCode = 5; diagnostic = "An editor of the project (PID $($editor.Id)) has unsaved packages or could not be asked to quit; nothing was built." }
+                Write-BuildLease "refused" "done" @{ exitCode = 5; diagnostic = "An editor of the project (PID $($editor.Id)) has unsaved packages, could not be asked to quit or was still exiting; nothing was built." }
             }
             exit 5
         }
@@ -1262,6 +1321,60 @@ if ($KeepLogs) {
 } else {
     Write-Host "Logs folder not found." -ForegroundColor Gray
 }
+
+# ZenServer (5.8.16) persists a folder per client session under %LOCALAPPDATA%\UnrealEngine\Common\Zen\Data\sessions
+# with hardcoded limits (365 days / 1000 sessions / 50 MiB). Reading ~1000 folders on a cold start can exceed UE's 20 s
+# startup threshold and pop up the modal "Wait for ZenServer?" dialog. When the count exceeds $MaxSessions and no Unreal
+# Editor is running, stop Zen cleanly and prune old session folders (client-session logs only, not DDC cache data).
+function Clear-StaleZenSessions([int]$MaxSessions = 100, [int]$KeepNewest = 30) {
+    $zenDataDir = [Environment]::GetEnvironmentVariable("UE-ZenDataPath")
+    if (-not $zenDataDir) {
+        $zenDataDir = Join-Path $env:LOCALAPPDATA "UnrealEngine\Common\Zen\Data"
+    }
+    $sessionsDir = Join-Path $zenDataDir "sessions"
+    if (-not (Test-Path -LiteralPath $sessionsDir)) { return }
+    $dirs = @(Get-ChildItem -LiteralPath $sessionsDir -Directory -ErrorAction SilentlyContinue)
+    if ($dirs.Count -le $MaxSessions) { return }
+
+    # Never stop ZenServer while any Unreal Editor (this project or another) is running.
+    if (@(Get-Process -Name "UnrealEditor*" -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-Host "Zen sessions dir has $($dirs.Count) folders, but an UnrealEditor is running; skipping Zen session cleanup." -ForegroundColor Gray
+        return
+    }
+
+    if (@(Get-Process -Name "zenserver*" -ErrorAction SilentlyContinue).Count -gt 0) {
+        $zenCli = Join-Path (Split-Path $editorExe -Parent) "zen.exe"
+        if (-not (Test-Path -LiteralPath $zenCli)) {
+            $zenCli = Join-Path $env:LOCALAPPDATA "UnrealEngine\Common\Zen\Install\zen.exe"
+        }
+        if (Test-Path -LiteralPath $zenCli) {
+            Write-Host "Stopping ZenServer to prune $($dirs.Count) persisted session folders..." -ForegroundColor Yellow
+            try { & $zenCli down 2>$null | Out-Null } catch {}
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($sw.Elapsed.TotalSeconds -lt 15 -and @(Get-Process -Name "zenserver*" -ErrorAction SilentlyContinue).Count -gt 0) {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        if (@(Get-Process -Name "zenserver*" -ErrorAction SilentlyContinue).Count -gt 0) {
+            Write-Host "ZenServer is still running; skipping Zen session cleanup." -ForegroundColor Gray
+            return
+        }
+    }
+
+    $toDelete = @($dirs | Sort-Object LastWriteTime -Descending | Select-Object -Skip $KeepNewest)
+    $removed = 0
+    foreach ($d in $toDelete) {
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+            $removed++
+        } catch {}
+    }
+    if ($removed -gt 0) {
+        Write-Host "Pruned $removed stale Zen session folder(s) ($($dirs.Count - $removed) kept)." -ForegroundColor Green
+    }
+}
+
+Clear-StaleZenSessions
 
 # Launch Unreal Editor
 Write-Host "Launching Unreal Editor..." -ForegroundColor Yellow

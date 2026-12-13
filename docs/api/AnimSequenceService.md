@@ -1991,7 +1991,7 @@ A single keyframe in a curve
 | `arrive_tangent` | `float` | [Read-Write] | Arrive tangent |
 | `interp_mode` | `str` | [Read-Write] | Interpolation mode (Constant, Linear, Cubic) |
 | `leave_tangent` | `float` | [Read-Write] | Leave tangent |
-| `tangent_mode` | `str` | [Read-Write] | Tangent mode (Auto, User, Break) |
+| `tangent_mode` | `str` | [Read-Write] | Tangent mode (Auto, SmartAuto, User, Break) |
 | `time` | `float` | [Read-Write] | Time in seconds |
 | `value` | `float` | [Read-Write] | Value at this key |
 

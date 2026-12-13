@@ -1,7 +1,7 @@
 ---
 name: asset-management
 display_name: Asset Discovery & Management
-description: Import files from disk (images, meshes, any format the editor imports), export textures, query the Content Browser selection, and check if an asset is open, and move or rename assets with the result read back (AssetDiscoveryService.move_assets_clean: redirector fix-up, twin detection). Search, load, save, duplicate, and delete assets are handled by Unreal's native AssetTools toolset or EditorAssetLibrary. Use when the user asks to import an image, mesh or other file from disk, export a texture, query the Content Browser selection, check whether an asset is open in an editor, or move / rename assets (and on "redirector left behind", "duplicate at the old path", "rename_assets returned True but").
+description: Import files from disk (images, meshes, any format the editor imports), export textures, query the Content Browser selection, and check if an asset is open, and move or rename assets with the result read back (AssetDiscoveryService.move_assets_clean: redirector fix-up, twin detection). Search, load, save, duplicate, and delete assets are handled by Unreal's native AssetTools toolset or EditorAssetLibrary. Use when the user asks to import an image, mesh or other file from disk, export a texture, query the Content Browser selection, check whether an asset is open in an editor, or move / rename assets (and on "redirector left behind", "duplicate at the old path", "rename_assets returned True but"), or read or retarget the soft references a data asset or DataTable holds (a campaign's level list, TSoftObjectPtr<UWorld> rows) without loading the maps (AssetDiscoveryService.list_soft_references / replace_soft_references; also on "which row references this map", "replace the map in the campaign asset", "a map became resident after reading a data asset").
   Also use for static-mesh LOD reimport, section material mapping, or gray/default surfaces after reimport.
 vibeue_classes:
   - AssetDiscoveryService
@@ -37,6 +37,7 @@ and remapping through the existing engine Python API; no native service rebuild.
 > | `mesh_summary(mesh_path)` | One small answer (about 0.5-1 KB) to "is it Nanite, how many triangles per LOD, which screen sizes, which slots, what collision": Epic's `StaticMeshToolset` needs one call per number and has nothing for Nanite settings or simple shapes. See "Static mesh summary" below |
 > | `reimport_asset(asset_path, new_source_path)` | Nothing in Epic's toolset surface reimports an asset |
 > | `export_texture(asset_path, file_path)` -> written path | Epic's `TextureToolset.ExportPng` is **PNG-only and `UTexture2D`-only**; this writes exactly `file_path` in the format of its extension (png, tga, bmp, exr, hdr, dds, jpg) through a registered exporter that accepts the texture, and refuses with the formats it CAN be written as. See "Export a texture" below |
+> | `list_soft_references(asset_path, referenced_class, target_path, property_path)` -> list struct; `replace_soft_references(asset_path, expected_value, new_value, property_path, preview, replace_all_matches)` -> result struct | **Soft references of a data asset or DataTable as paths, and a guarded retarget.** A Python read of a `TSoftObjectPtr` property loads its target (a map then stays resident). Epic's `ObjectToolset.GetProperties` / `SetProperties` read and write ONE known field as a path, but do not find the fields that reference a target, check the old value, preview, count matches or refuse a destination that does not exist. See "Soft references" below |
 > | `move_assets_clean(source_paths, destination_paths)` -> result struct; `check_moved_asset(source, destination)` -> entry | **Move or rename assets and read the result back.** `rename_assets` and `AssetToolset.Move` return success while leaving a move half done: a map that references the asset is not loaded, so an `ObjectRedirector` stays at the old path; an asset a live object holds can be copied, leaving a twin at the old path that a save-all writes back. This fixes up the redirectors the move caused and reports each pair as `moved` / `redirector_left` / `twin_left` / `failed`. See "Moving assets" below |
 >
 > **Python-only helpers** (still callable as `unreal.AssetDiscoveryService.*` from `execute_python`,
@@ -103,6 +104,69 @@ print(r.success, r.engine_rename_returned, r.redirectors_fixed_up, r.redirectors
 
 Regression test: `scripts/tests/move_assets_clean_regression.py` (`await t.run(call_tool)` in a disposable editor).
 
+## Soft references in data assets: read and retarget as paths (#763)
+
+**Never read a soft reference to a map with `get_editor_property`.** Python hands a `TSoftObjectPtr` property
+back as the loaded object, so `campaign.get_editor_property("Maps")` loads every map in the array; a map loaded
+as an asset stays resident and the next level change is fatal (the `vibeue` skill, "Levels: resident maps").
+Read the stored paths instead:
+
+```python
+svc = unreal.AssetDiscoveryService
+r = svc.list_soft_references("/Game/Data/DA_Campaign", "World")     # only fields that hold, or may hold, a World
+for f in r.fields:
+    print(f.property_path, f.is_null, f.value, f.target_status)     # Levels[2].Map  False  /Game/Maps/L_Old.L_Old  found
+```
+
+- Loads only the OWNING asset. A map as `asset_path` is refused (`ASSET_IS_MAP`) before anything loads.
+- Walks every reflected property: nested structs (user structs by their authored names), arrays of structs and of
+  soft references, map values, fixed-size arrays, instanced structs, and sub-objects the asset owns. Map keys and
+  set elements are listed with `writable` False. A **DataTable** lists its rows as `Rows["RowName"].Field`. A
+  **Blueprint** lists its class defaults (read only here).
+- Each field: `property_path`, `kind` (`SoftObject`, `SoftClass`, `SoftObjectPath`, `SoftClassPath`),
+  `declared_class`, `is_null` (then `value` is `"None"` and the package / object columns are empty), `value`,
+  `package_name`, `object_name`, `sub_path`, `target_status` (`null` / `found` / `redirected` / `missing`, from the
+  asset registry), `target_class`, `redirects_to`.
+- Filters, all optional: `referenced_class` ("World"), `target_path` (which rows reference this map; `"None"` for
+  the empty ones), `property_path` (a scope; subscripts left out mean every element: `Levels.Map`).
+- At most 500 fields come back (`truncated`); narrow with a filter.
+
+Retarget with the old value as a guard, preview first, then save on purpose:
+
+```python
+old, new, row = "/Game/Maps/L_Old", "/Game/Maps/L_New", "Levels[2].Map"
+r = svc.replace_soft_references("/Game/Data/DA_Campaign", old, new, row, preview=True)
+if r.success and r.match_count == 1:
+    r = svc.replace_soft_references("/Game/Data/DA_Campaign", old, new, row)
+    unreal.EditorAssetLibrary.save_asset("/Game/Data/DA_Campaign", only_if_is_dirty=False)   # nothing is saved for you
+print(r.success, r.match_count, r.changed_count, r.error_code, r.error_message, [m.property_path for m in r.matches])
+```
+
+- The fields written are those at or under `property_path` (the whole asset when it is empty) that hold
+  `expected_value`. Exactly one must match unless `replace_all_matches=True`. `"None"` is the explicit null, as
+  the expected value (fill an empty row: name the field or a scope) and as the new value (clear the field).
+- Refusals write nothing and set `error_code`: `ASSET_NOT_FOUND`, `ASSET_IS_MAP`, `BLUEPRINT_DEFAULTS`,
+  `PROPERTY_NOT_FOUND` (lists the fields there are), `STALE_EXPECTED_VALUE` (`matches` shows what the fields hold
+  now), `AMBIGUOUS` (`matches` lists the candidates), `READ_ONLY_FIELD` (a map key or set element),
+  `DESTINATION_NOT_FOUND`, `DESTINATION_IS_REDIRECTOR`, `DESTINATION_WRONG_CLASS` (the registry class of the new
+  target against the property's declared class, e.g. a StaticMesh into a `TSoftObjectPtr<UWorld>`),
+  `INVALID_ARGUMENTS`. During PIE a write raises `PIE_ACTIVE`; a preview and the list still run.
+- The write goes through Modify / PreEditChange / PostEditChange in one undo transaction and leaves the package
+  dirty. No save, no level load, no delete.
+- `value` is the path as it is in memory. The editor applies CoreRedirects and the ObjectRedirectors it knows to
+  a soft path when its package loads, so it can differ from the bytes in the file (the file is not read); a
+  redirect that is still pending shows as `target_status` `redirected` with `redirects_to`. A new target that is
+  itself a redirector is refused with the path it leads to.
+- **One known field** is also covered by the engine: `EditorToolset.ObjectToolset.GetProperties(instance,
+  ["Levels[2].Map"])` returns `{"refPath": ...}` (or `null`) without loading the target, and `SetProperties` writes
+  one (it checks the class in the registry, accepts a path that does not exist, and has no old-value check or
+  preview). The `property_path` listed here is accepted by both. Use `SetProperties` for **Blueprint class
+  defaults**, which `replace_soft_references` refuses.
+- Not covered: soft references inside a map's actors (open the level and use the actor tools), component
+  templates a Blueprint's construction script owns, and paths kept as plain strings or names.
+
+Regression test: `scripts/tests/soft_reference_retarget_regression.py` (`await t.run(call_tool)` in a disposable editor).
+
 ## Data Assets & Data Tables — no dedicated VibeUE service (issues #451, #452)
 
 There is **no `DataAssetService` / `DataTableService`**. Drive them natively:
@@ -113,7 +177,7 @@ import unreal
 # --- Data Assets (UPrimaryDataAsset / UDataAsset subclasses) ---
 # Create: engine DataAssetTools toolset via call_tool (describe_toolsets for the action), OR a factory.
 da = unreal.load_asset("/Game/Data/DA_Thing")
-val = da.get_editor_property("MyField")          # read
+val = da.get_editor_property("MyField")          # read (NOT a soft reference to a map: that loads it, see above)
 da.set_editor_property("MyField", 42)            # write — works for any UPROPERTY
 unreal.EditorAssetLibrary.save_loaded_asset(da)
 

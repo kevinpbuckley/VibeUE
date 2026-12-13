@@ -1085,14 +1085,44 @@ bool USoundCueService::ConnectNodes(
 	USoundNode* ParentNode = Nodes[ParentIndex]->SoundNode;
 	USoundNode* ChildNode  = Nodes[ChildIndex]->SoundNode;
 
-	// Validate InputSlot against the parent node's declared maximum
+	// Validate InputSlot against the parent node's declared maximum. MAX_ALLOWED_CHILD_NODES (32) is a
+	// real limit too: USoundNode::SetChildNodes refuses a longer child array, so a 33rd input would get
+	// a pin and a link but never reach ChildNodes.
 	int32 MaxChildren = ParentNode->GetMaxChildNodes();
-	if (MaxChildren != USoundNode::MAX_ALLOWED_CHILD_NODES && InputSlot >= MaxChildren)
+	if (InputSlot >= MaxChildren)
 	{
 		UE_LOG(LogSoundCueService, Warning,
 			TEXT("ConnectNodes: InputSlot %d exceeds max children (%d) for '%s'"),
 			InputSlot, MaxChildren, *ParentNode->GetClass()->GetName());
 		return false;
+	}
+
+	// Refuse a link that closes a loop (the parent is already below the child), as the SoundCue graph
+	// schema does in the editor (ConnectionCausesLoop): duration and playback recurse through ChildNodes.
+	{
+		TArray<USoundNode*> Pending;
+		Pending.Add(ChildNode);
+		TSet<USoundNode*> Visited;
+		while (Pending.Num() > 0)
+		{
+			USoundNode* Node = Pending.Pop();
+			if (!Node || Visited.Contains(Node))
+			{
+				continue;
+			}
+			if (Node == ParentNode)
+			{
+				UE_LOG(LogSoundCueService, Warning,
+					TEXT("ConnectNodes: connecting [%d] under [%d] would create a loop — [%d] is already below [%d]"),
+					ChildIndex, ParentIndex, ParentIndex, ChildIndex);
+				return false;
+			}
+			Visited.Add(Node);
+			for (USoundNode* Grandchild : Node->ChildNodes)
+			{
+				Pending.Add(Grandchild);
+			}
+		}
 	}
 
 	USoundCueGraphNode* ParentGraphNode = Cast<USoundCueGraphNode>(ParentNode->GraphNode);

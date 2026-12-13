@@ -106,7 +106,9 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   editor opens the project default map. `-SkipBuild` relaunches only, `-StrictRebuild` recompiles the
   plugin under warnings-as-errors, `-Clean` wipes build artifacts (`--skip-build` etc. on the `.sh`). A running
   editor of this project is asked over MCP to quit; **with unsaved packages the script stops (exit 5) and lists
-  them** - save or discard them, or pass `-Force` (they are lost). Old logs move to `Saved/Logs/Previous`.
+  them** - save or discard them, or pass `-Force` (they are lost). An editor that is already shutting down (no MCP
+  answer, no window) is waited for (`-QuitTimeoutSec`); if the script still refuses, wait for that PID to exit and
+  run it again - do not kill it or pass `-Force`. Old logs move to `Saved/Logs/Previous`.
   `-Port <n>` for a second editor, `-Muted` for a silent run, `-WaitForReady` / `-WaitForIdle` to block until the
   editor is ready / has compiled its shaders and assets.
 - **Compile check without an editor: `-NoLaunch`** (`-BuildOnly`, `--no-launch`), never `Build.bat` / UBT directly. It
@@ -146,8 +148,11 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
 - **Levels:** change level with `vibeue.safe_load_level(path)`. A map loaded as an asset stays resident
   and the next level load is fatal; `safe_load_level` refuses instead, and discards a dirty never-saved
   `/Temp/` level (`unreal.LevelEditorUnsavedChangesPolicy.DISCARD`) but never a dirty real map. Never
-  `load_asset` a map to look at it. Create a level with `vibeue.safe_new_level(path)` (`template=` for a
-  lit one), not a bare `new_level`: that can return True with the new map left resident.
+  `load_asset` a map to look at it, and never read a soft reference to a map with `get_editor_property`
+  (Python returns the loaded World): list and retarget those as paths with
+  `unreal.AssetDiscoveryService.list_soft_references` / `replace_soft_references` (`asset-management`).
+  Create a level with `vibeue.safe_new_level(path)` (`template=` for a lit one), not a bare `new_level`:
+  that can return True with the new map left resident.
 - **PIE:** `async with vibeue.pie_session(1280, 720) as s:` sets up and restores everything;
   `await vibeue.capture_game(path)` saves a screenshot (UMG included) and returns the path. Drive a live UI
   with `SlateInspectorToolset.SlateInspectorToolset` (`Click`, `Drag`, `Type`); see `pie-testing`.
@@ -170,7 +175,9 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   `reverse_geocode` for a place's lat/lng.
 - `terrain_data` (needs the free VibeUE API key): real-world heightmaps and water. Chain: geocode ->
   `preview_elevation` -> `generate_heightmap` (resolution must match the landscape) -> import with
-  `unreal.LandscapeService` -> `get_water_features`. Load `terrain-data` and `landscape`.
+  `unreal.LandscapeService` -> `get_water_features`. Roads and rivers arrive in pieces (one per tile
+  or OSM way): pass `join_paths=true` for ordered paths in a second file. Load `terrain-data` and
+  `landscape`.
 
 ## Working style
 

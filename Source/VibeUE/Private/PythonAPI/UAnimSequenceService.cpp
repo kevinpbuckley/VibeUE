@@ -123,6 +123,28 @@ UAnimSequence* UAnimSequenceService::LoadAnimSequence(const FString& AnimPath)
 	return nullptr;
 }
 
+/**
+ * AnimSeq->GetBoneTransform for a bone that may have no track. Raw evaluation returns IDENTITY for
+ * an untracked bone, which reads (and, in the edit paths, writes back) the bone on its parent's
+ * origin; the pose the engine plays for such a bone is its reference pose, so return that instead.
+ */
+static void VibeAnimSeqBoneTransformOrRefPose(UAnimSequence* AnimSeq, FTransform& OutTransform,
+	FSkeletonPoseBoneIndex BoneIndex, const FAnimExtractContext& Context)
+{
+	if (const USkeleton* Skeleton = AnimSeq->GetSkeleton())
+	{
+		const FReferenceSkeleton& Ref = Skeleton->GetReferenceSkeleton();
+		const IAnimationDataModel* Model = AnimSeq->GetDataModel();
+		const int32 Index = BoneIndex.GetInt();
+		if (Ref.IsValidIndex(Index) && (!Model || !Model->IsValidBoneTrackName(Ref.GetBoneName(Index))))
+		{
+			OutTransform = Ref.GetRefBonePose()[Index];
+			return;
+		}
+	}
+	AnimSeq->GetBoneTransform(OutTransform, BoneIndex, Context, true);
+}
+
 FString UAnimSequenceService::AdditiveTypeToString(int32 Type)
 {
 	switch (static_cast<EAdditiveAnimationType>(Type))
@@ -167,6 +189,8 @@ FString UAnimSequenceService::TangentModeToString(int32 Mode)
 			return TEXT("Break");
 		case ERichCurveTangentMode::RCTM_None:
 			return TEXT("None");
+		case ERichCurveTangentMode::RCTM_SmartAuto:
+			return TEXT("SmartAuto");
 		default:
 			return TEXT("Auto");
 	}
@@ -1011,7 +1035,7 @@ bool UAnimSequenceService::GetBoneTransformAtTime(
 	// Get bone transform at time using FSkeletonPoseBoneIndex
 	FSkeletonPoseBoneIndex SkeletonBoneIndex(BoneIndex);
 	FAnimExtractContext ExtractionContext(static_cast<double>(Time));
-	AnimSeq->GetBoneTransform(OutTransform, SkeletonBoneIndex, ExtractionContext, true);
+	VibeAnimSeqBoneTransformOrRefPose(AnimSeq, OutTransform, SkeletonBoneIndex, ExtractionContext);
 
 	if (bGlobalSpace)
 	{
@@ -1025,7 +1049,7 @@ bool UAnimSequenceService::GetBoneTransformAtTime(
 			FTransform BoneTransform;
 			FSkeletonPoseBoneIndex CurrentSkeletonIndex(CurrentIndex);
 			FAnimExtractContext ChainExtractionContext(static_cast<double>(Time));
-			AnimSeq->GetBoneTransform(BoneTransform, CurrentSkeletonIndex, ChainExtractionContext, true);
+			VibeAnimSeqBoneTransformOrRefPose(AnimSeq, BoneTransform, CurrentSkeletonIndex, ChainExtractionContext);
 			ChainTransforms.Insert(BoneTransform, 0);
 			CurrentIndex = RefSkeleton.GetParentIndex(CurrentIndex);
 		}
@@ -1393,7 +1417,9 @@ bool UAnimSequenceService::SetCurveKeys(
 	IAnimationDataController& Controller = AnimSeq->GetController();
 	FAnimationCurveIdentifier CurveId(FName(*CurveName), ERawCurveTrackTypes::RCT_Float);
 
-	// Build rich curve keys
+	// Build rich curve keys. The modes take the names InterpModeToString / TangentModeToString
+	// return, so keys read with get_curve_keyframes can be written back as they are; an empty
+	// mode keeps the default (Cubic, Auto).
 	TArray<FRichCurveKey> RichKeys;
 	for (const FCurveKeyframe& Key : Keys)
 	{
@@ -1404,6 +1430,32 @@ bool UAnimSequenceService::SetCurveKeys(
 		RichKey.LeaveTangent = Key.LeaveTangent;
 		RichKey.InterpMode = ERichCurveInterpMode::RCIM_Cubic;
 		RichKey.TangentMode = ERichCurveTangentMode::RCTM_Auto;
+
+		if (!Key.InterpMode.IsEmpty())
+		{
+			if (Key.InterpMode.Equals(TEXT("Linear"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_Linear; }
+			else if (Key.InterpMode.Equals(TEXT("Constant"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_Constant; }
+			else if (Key.InterpMode.Equals(TEXT("Cubic"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_Cubic; }
+			else if (Key.InterpMode.Equals(TEXT("None"), ESearchCase::IgnoreCase)) { RichKey.InterpMode = ERichCurveInterpMode::RCIM_None; }
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetCurveKeys: Unknown interp mode '%s' (use Linear, Constant, Cubic or None)"), *Key.InterpMode);
+				return false;
+			}
+		}
+		if (!Key.TangentMode.IsEmpty())
+		{
+			if (Key.TangentMode.Equals(TEXT("Auto"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_Auto; }
+			else if (Key.TangentMode.Equals(TEXT("User"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_User; }
+			else if (Key.TangentMode.Equals(TEXT("Break"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_Break; }
+			else if (Key.TangentMode.Equals(TEXT("None"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_None; }
+			else if (Key.TangentMode.Equals(TEXT("SmartAuto"), ESearchCase::IgnoreCase)) { RichKey.TangentMode = ERichCurveTangentMode::RCTM_SmartAuto; }
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetCurveKeys: Unknown tangent mode '%s' (use Auto, SmartAuto, User, Break or None)"), *Key.TangentMode);
+				return false;
+			}
+		}
 		RichKeys.Add(RichKey);
 	}
 
@@ -2599,7 +2651,7 @@ static void ValidateAnimPreviewDelta(UAnimSequence* AnimSeq, const FString& Bone
 		const double Time = static_cast<double>(Frame) / AnimSeq->GetSamplingFrameRate().AsDecimal();
 		FTransform CurrentTransform;
 		FAnimExtractContext Context(Time);
-		AnimSeq->GetBoneTransform(CurrentTransform, FSkeletonPoseBoneIndex(BoneIndex), Context, true);
+		VibeAnimSeqBoneTransformOrRefPose(AnimSeq, CurrentTransform, FSkeletonPoseBoneIndex(BoneIndex), Context);
 		CurrentRotation = CurrentTransform.GetRotation();
 	}
 	const FRotator Target = bLocal ? (CurrentRotation * Delta.Quaternion()).Rotator() : Delta;
@@ -2938,7 +2990,7 @@ bool UAnimSequenceService::BakePreviewToKeyframes(
 			FTransform CurrentTransform;
 			FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneIndex);
 			FAnimExtractContext FrameExtractionContext(static_cast<double>(Time));
-			AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, FrameExtractionContext, true);
+			VibeAnimSeqBoneTransformOrRefPose(AnimSeq, CurrentTransform, SkeletonBoneIdx, FrameExtractionContext);
 
 			// Apply delta only within the specified range
 			if (Frame >= ActualStartFrame && Frame <= ActualEndFrame)
@@ -3023,6 +3075,11 @@ bool UAnimSequenceService::ApplyBoneRotation(
 	FName BoneNameFName = FName(*BoneName);
 	FQuat RotationQuat = Rotation.Quaternion();
 
+	// Raw evaluation returns IDENTITY for a bone without a track (see SampleBoneLocal), so a bone
+	// that has none starts from its reference pose instead.
+	const IAnimationDataModel* DataModel = AnimSeq->GetDataModel();
+	const bool bHasTrack = DataModel && DataModel->IsValidBoneTrackName(BoneNameFName);
+
 	// Build full key arrays for this bone
 	TArray<FVector3f> PositionalKeys;
 	TArray<FQuat4f> RotationalKeys;
@@ -3035,10 +3092,13 @@ bool UAnimSequenceService::ApplyBoneRotation(
 	{
 		float Time = (float)Frame / FrameRate;
 
-		FTransform CurrentTransform;
-		FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneIndex);
-		FAnimExtractContext RotationExtractionContext(static_cast<double>(Time));
-		AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, RotationExtractionContext, true);
+		FTransform CurrentTransform = RefSkeleton.GetRefBonePose()[BoneIndex];
+		if (bHasTrack)
+		{
+			FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneIndex);
+			FAnimExtractContext RotationExtractionContext(static_cast<double>(Time));
+			AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, RotationExtractionContext, true);
+		}
 
 		// Apply rotation only within the specified range
 		if (Frame >= ActualStartFrame && Frame <= ActualEndFrame)
@@ -3142,7 +3202,7 @@ bool UAnimSequenceService::CopyPose(
 		FTransform SrcTransform;
 		FSkeletonPoseBoneIndex SrcSkeletonBoneIdx(i);
 		FAnimExtractContext SrcExtractionContext(static_cast<double>(SrcTime));
-		SrcAnim->GetBoneTransform(SrcTransform, SrcSkeletonBoneIdx, SrcExtractionContext, true);
+		VibeAnimSeqBoneTransformOrRefPose(SrcAnim, SrcTransform, SrcSkeletonBoneIdx, SrcExtractionContext);
 
 		// Build full key arrays for destination
 		TArray<FVector3f> PositionalKeys;
@@ -3159,7 +3219,7 @@ bool UAnimSequenceService::CopyPose(
 			FTransform CurrentTransform;
 			FSkeletonPoseBoneIndex DstSkeletonBoneIdx(DstBoneIndex);
 			FAnimExtractContext DstExtractionContext(static_cast<double>(Time));
-			DstAnim->GetBoneTransform(CurrentTransform, DstSkeletonBoneIdx, DstExtractionContext, true);
+			VibeAnimSeqBoneTransformOrRefPose(DstAnim, CurrentTransform, DstSkeletonBoneIdx, DstExtractionContext);
 
 			// Override only the target frame with source pose
 			if (Frame == DstFrame)
@@ -3267,7 +3327,7 @@ bool UAnimSequenceService::MirrorPose(
 		FString BoneName = RefSkeleton.GetBoneName(i).ToString();
 		FTransform BoneTransform;
 		FSkeletonPoseBoneIndex SkeletonBoneIdx(i);
-		AnimSeq->GetBoneTransform(BoneTransform, SkeletonBoneIdx, MirrorExtractionContext, true);
+		VibeAnimSeqBoneTransformOrRefPose(AnimSeq, BoneTransform, SkeletonBoneIdx, MirrorExtractionContext);
 		OriginalTransforms.Add(BoneName, BoneTransform);
 	}
 
@@ -3325,7 +3385,7 @@ bool UAnimSequenceService::MirrorPose(
 				FTransform CurrentTransform;
 				FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneAIndex);
 				FAnimExtractContext BoneAExtractionContext(static_cast<double>(FrameTime));
-				AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, BoneAExtractionContext, true);
+				VibeAnimSeqBoneTransformOrRefPose(AnimSeq, CurrentTransform, SkeletonBoneIdx, BoneAExtractionContext);
 
 				if (F == Frame)
 				{
@@ -3361,7 +3421,7 @@ bool UAnimSequenceService::MirrorPose(
 				FTransform CurrentTransform;
 				FSkeletonPoseBoneIndex SkeletonBoneIdx(BoneBIndex);
 				FAnimExtractContext BoneBExtractionContext(static_cast<double>(FrameTime));
-				AnimSeq->GetBoneTransform(CurrentTransform, SkeletonBoneIdx, BoneBExtractionContext, true);
+				VibeAnimSeqBoneTransformOrRefPose(AnimSeq, CurrentTransform, SkeletonBoneIdx, BoneBExtractionContext);
 
 				if (F == Frame)
 				{

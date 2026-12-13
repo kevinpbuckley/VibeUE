@@ -813,3 +813,39 @@ lines of C++ removed. `AnimBlueprintToolset` is a new optional plugin dependency
 - Blackboards: the key reference sweep.
 - Blueprint timelines beyond an empty timeline and whole-set float / event tracks.
 - Input: indefinite action holds.
+
+---
+
+## 9. Soft references in data assets (#763): what Epic covers, what was added
+
+Checked on the 5.9.0 release host before writing anything, with the §8 method (both sides run on a scratch asset:
+a Blueprint `PrimaryDataAsset` class with an array of user-struct rows, each holding an `FSoftWorldReference`, plus
+arrays, a map and a set of soft references, and three saved, unloaded maps).
+
+**The hazard.** `asset.get_editor_property("Maps")` on an array of soft references returned loaded `World`
+objects and left both maps in `PythonTools.GetResidentMaps`. Python hands a soft object property back as the
+loaded object; there is no path-only read in the Python property API.
+
+**What Epic already does (kept as the route, not duplicated):**
+
+- `EditorToolset.ObjectToolset.GetProperties(instance, ["Levels[1].Map.WorldAsset"])` returns
+  `{"refPath": "/Game/.../L_B.L_B"}` for a `TSoftObjectPtr` (`null` when empty) and loads nothing; a whole array
+  (`["Levels"]`) comes back the same way. A bare `FSoftObjectPath` that is empty reads `{"refPath": ""}`.
+- `ObjectToolset.SetProperties(instance, {"Levels[3].Map.WorldAsset": {"refPath": ...}})` stores the path and
+  loads nothing. It checks the target's class in the asset registry (a StaticMesh into a World field is refused)
+  and follows an ObjectRedirector. It is the route for **Blueprint class defaults**.
+
+**What it does not do (measured):** it wrote `/Game/.../L_Nope.L_Nope`, a path nothing is at, and returned
+true; there is no check of the value being replaced, no preview and no count of matches; nothing finds the fields
+that reference a given target, or tells a soft reference from a hard one (both read as `refPath`); a DataTable's
+rows go through another toolset in another JSON format.
+
+**Added:** `AssetDiscoveryService.ListSoftReferences` (the soft reference fields of an asset as paths, with the
+registry status of each target, filtered by class, target or property path) and `ReplaceSoftReferences` (expected
+old value, preview, match count, an explicit all-matches switch, destination checked in the registry, refused
+during PIE, no save). The property paths they return are also accepted by Epic's two tools above.
+`ListSoftReferences` overlaps `GetProperties` for ONE field whose path is already known; it stays because the
+search across rows and the target status are what the retarget workflow starts from.
+
+**Totals:** 533 → **535** tools in the `VibeUE.*` toolsets, counted in the live host (the count has grown since
+§8), still 30 toolsets.

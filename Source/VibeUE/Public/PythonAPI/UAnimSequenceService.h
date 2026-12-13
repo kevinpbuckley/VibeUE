@@ -174,7 +174,7 @@ struct FCurveKeyframe
 	UPROPERTY(BlueprintReadWrite, Category = "Animation")
 	FString InterpMode;
 
-	/** Tangent mode (Auto, User, Break) */
+	/** Tangent mode (Auto, SmartAuto, User, Break) */
 	UPROPERTY(BlueprintReadWrite, Category = "Animation")
 	FString TangentMode;
 
