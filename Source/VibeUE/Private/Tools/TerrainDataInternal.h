@@ -62,4 +62,14 @@ namespace VibeUE::Terrain
 	FString GetFeatureMasks(const FParams& Params);
 	FString GetOrthoImage(const FParams& Params);
 	FString GenerateVista(const FParams& Params);
+
+	// Joined road and river paths (TerrainPathJoiner.cpp). No network: they work on a features document's ue5_points.
+	// JoinParamsError: an INVALID_PARAMS reply when join_tolerance_cm / anchor_a / anchor_b are unusable, else empty.
+	FString JoinParamsError(const FParams& Params);
+	// Where the joined paths of a features file go by default: <file without extension>_joined.json.
+	FString JoinedPathsFile(const FString& FeaturesFile);
+	// Joins the line features of FeaturesJson (the text saved at FeaturesFile), writes JoinedFile and returns the reply.
+	FBody JoinFeatures(const FString& FeaturesJson, const FString& FeaturesFile, const FString& JoinedFile, const FParams& Params);
+	// Action join_paths: the same for a saved file (file=..., optional save_path).
+	FString JoinPathsAction(const FParams& Params);
 }

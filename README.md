@@ -46,7 +46,9 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   Foliage, procedural FPS **Map Blockout**, and **real-world terrain** from GPS coordinates.
   The `terrain_data` actions are `preview_elevation`, `generate_heightmap`, `get_ortho_image`,
   `get_feature_masks`, `get_map_features`, `get_water_features`, `generate_vista_heightmap`,
-  `get_map_image` and `list_styles`.
+  `get_map_image`, `list_styles` and `join_paths` (road and river fragments joined into ordered
+  paths, offline, from a saved features file; `join_paths=true` on the two feature actions does it
+  at fetch time).
 - **Audio** — SoundCue graph authoring.
 - **Animation assets** — AnimSequence keyframe editing, AnimMontage authoring, Skeleton
   bone/socket/retarget/blend-profile editing. Animation Blueprint graphs (state machines, states,
