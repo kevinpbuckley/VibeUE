@@ -824,7 +824,7 @@ TArray<FAnimSegmentInfo> UAnimMontageService::ListAnimSegments(const FString& Mo
 		Info.AnimStartPos = Seg.AnimStartTime;
 		Info.AnimEndPos = Seg.AnimEndTime;
 		Info.LoopCount = Seg.LoopingCount;
-		Info.bLoops = Seg.LoopingCount > 0;
+		Info.bLoops = Seg.LoopingCount > 1;
 
 		Results.Add(Info);
 	}
@@ -859,7 +859,7 @@ bool UAnimMontageService::GetAnimSegmentInfo(
 	OutInfo.AnimStartPos = Seg.AnimStartTime;
 	OutInfo.AnimEndPos = Seg.AnimEndTime;
 	OutInfo.LoopCount = Seg.LoopingCount;
-	OutInfo.bLoops = Seg.LoopingCount > 0;
+	OutInfo.bLoops = Seg.LoopingCount > 1;
 
 	return true;
 }
@@ -1040,7 +1040,9 @@ bool UAnimMontageService::SetSegmentLoopCount(
 	if (!ValidateSegmentIndex(Montage, TrackIndex, SegmentIndex)) return false;
 
 	Montage->Modify();
-	Montage->SlotAnimTracks[TrackIndex].AnimTrack.AnimSegments[SegmentIndex].LoopingCount = FMath::Max(0, LoopCount);
+	// LoopingCount is how many times the segment plays: its length is LoopingCount x the clip, so 0
+	// would collapse the segment (and the montage) to zero length. 0 and 1 both mean play once.
+	Montage->SlotAnimTracks[TrackIndex].AnimTrack.AnimSegments[SegmentIndex].LoopingCount = FMath::Max(1, LoopCount);
 	MarkMontageModified(Montage);
 
 	return true;
