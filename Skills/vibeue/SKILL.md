@@ -192,7 +192,10 @@ pass to `get_symbol` before you write code.
 
 `BuildAndLaunchGame.ps1` / `.sh` (README "Build & launch script") ask a running editor of the project to quit over
 MCP and refuse with exit 5, listing the packages, when it has unsaved work (`-Force` / `--force` closes it anyway):
-save or discard first, never kill it yourself. Old logs move to `Saved/Logs/Previous/<timestamp>`, so the log of a
+save or discard first, never kill it yourself. An editor that is already shutting down (no MCP answer, no main
+window; on the `.sh`, no MCP answer and no terminal to ask on) is waited for, up to `-QuitTimeoutSec` /
+`--quit-timeout`; if the script still refuses with exit 5, wait for that PID to exit and run it again, do not
+`-Force` it. Old logs move to `Saved/Logs/Previous/<timestamp>`, so the log of a
 crashed session is still there after a relaunch. `-Port <n>` gives the new editor its own MCP port, `-Muted` mutes
 its Windows audio session (in-engine recording still works), `-WaitForReady` waits for the signal below while the
 editor shows signs of life, and `-WaitForIdle` also waits until the health file reports no slow task, no shader jobs

@@ -203,8 +203,9 @@ Plugins/VibeUE/BuildAndLaunchGame.sh --engine /path/to/UE5 --no-launch     # bui
 ```
 If an editor of this project is running, the shell script asks it over MCP (`curl`) to quit when nothing is
 unsaved and stops with the list when something is (`--force` closes it anyway). Only an editor that cannot be asked
-gets the old treatment: the script asks on a terminal and refuses when there is none (an agent, CI);
-`--stop-editor` gives that consent up front. A Blueprint-only project (no
+gets the old treatment: the script asks on a terminal; when there is none (an agent, CI) it waits up to
+`--quit-timeout` for the editor to exit by itself (one that is shutting down has no MCP endpoint either), goes on if
+it did and refuses if not, without signalling it; `--stop-editor` gives the consent to close it up front. A Blueprint-only project (no
 `Source/*Editor.Target.cs`) is built through the engine's `UnrealEditor` target with `-Project=`, which
 compiles the project's plugins, so it works with the Epic binary install as well as a source build.
 Then **Edit → Plugins** → enable **VibeUE** and restart. Its services, tools, and skills now register
@@ -329,8 +330,17 @@ log is complete. With unsaved packages the script stops (exit 5) and lists them;
 `-Force` to close it anyway and lose them. The script waits (`-QuitTimeoutSec`, default 120) while the editor runs a
 slow task or shows a modal dialog. The Python checks its own process id first, so a wrong port never closes another
 editor. An editor that cannot be asked (no MCP, wedged) gets the old main-window close, which lets the editor ask
-about unsaved work itself; if it is still running after 15 s the script refuses (exit 5) unless `-Force`, which
+about unsaved work itself; if the window is still open after 15 s the script refuses (exit 5) unless `-Force`, which
 kills it.
+
+An editor that is already shutting down looks different (issue #761): Unreal removes its MCP endpoint and its main
+window before the process ends and releases its module DLLs. So a process with no MCP answer and no main window (also
+one whose window just took the close request) is waited for, up to `-QuitTimeoutSec`, and the script goes on when it
+has exited, as it does when the process ends while the MCP request is in flight. A missing window is never taken as
+"nothing unsaved" and such a process is never killed without `-Force`: if it outlives the wait, the script refuses (exit
+5) and says to wait for the PID and run it again (`-Force` kills it after the same wait). Do not answer that refusal with `-Force` or a kill unless the
+process really never exits. Test: `scripts/tests/close_editor_launcher_test.ps1` (and `.sh`) runs the script offline
+against stand-in processes and a stub MCP endpoint.
 
 **Logs.** The files in `Saved/Logs` (and `Saved/Logs/AgentConversations`) move to
 `Saved/Logs/Previous/<yyyyMMdd-HHmmss>/` instead of being deleted, so the log of a session that just crashed

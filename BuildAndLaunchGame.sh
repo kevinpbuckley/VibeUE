@@ -3,7 +3,10 @@
 #
 # Closing the running editor (issue #697): each editor of this project is asked over MCP (curl) whether it has
 # unsaved packages; a clean editor is told to quit and exits on its own, an editor with unsaved work stops the
-# script with the list (exit 5) unless --force. Old logs are moved to Saved/Logs/Previous, not deleted.
+# script with the list (exit 5) unless --force. An editor that cannot be asked (issue #761) is closed only with
+# consent (--stop-editor, --force, or "y" on a terminal); with nobody to ask it gets --quit-timeout to exit by itself
+# (it may be finishing its own shutdown) before the script refuses. Old logs are moved to Saved/Logs/Previous, not
+# deleted.
 #
 # Build only (issue #721): --no-launch (alias --build-only) closes this project's editor only if one runs, builds, prints
 # the result and exits without launching. Every build holds a lease, Saved/VibeUE/Signals/build.json (state) with the
@@ -67,9 +70,11 @@ Options:
   --force                Close the running editor even with unsaved packages (they are lost), and
                          kill it when it does not exit.
   --stop-editor          Close this project's running editor without asking when it cannot be
-                         reached over MCP (otherwise the script asks on a terminal and refuses
-                         without one). Unsaved packages still stop the script unless --force.
-  --quit-timeout SEC     Wait this long for a busy editor and for its exit (default: 120).
+                         reached over MCP (otherwise the script asks on a terminal; without one it
+                         waits --quit-timeout for the editor to exit by itself, then refuses).
+                         Unsaved packages still stop the script unless --force.
+  --quit-timeout SEC     Wait this long for a busy editor and for its exit, also the exit of one
+                         that cannot be asked and may be shutting down (default: 120).
   --keep-logs            Leave Saved/Logs as it is (default: move its files to
                          Saved/Logs/Previous/<timestamp>).
   --log-generations N    Old log generations to keep in Saved/Logs/Previous (default: 5).
@@ -486,7 +491,7 @@ wait_for_exit() {
 
 # Closes one editor; returns 1 when the script must refuse (reason printed).
 close_editor() {
-    local pid="$1" health waited=0 mcp_port answer answer_pid quitting dirty
+    local pid="$1" health waited=0 mcp_port answer answered=false answer_pid quitting dirty
 
     # Busy editors refuse MCP calls: wait for a slow task or a modal dialog to end first.
     while health="$(fresh_health_file "$signals_dir" "$pid")"; [[ -n "$health" ]]; do
@@ -498,7 +503,13 @@ close_editor() {
     kill -0 "$pid" 2>/dev/null || return 0
 
     mcp_port="$(editor_mcp_port "$pid")"
-    if answer="$(request_editor_quit "$pid" "$mcp_port" "$force")"; then
+    answer="$(request_editor_quit "$pid" "$mcp_port" "$force")" && answered=true
+    # The editor can finish exiting while the request is in flight (issue #761): whatever came back, it is gone.
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo "  PID $pid exited while it was being asked over MCP."
+        return 0
+    fi
+    if [[ "$answered" == true ]]; then
         answer_pid="$(printf '%s\n' "$answer" | sed -n 's/^pid=//p')"
         quitting="$(printf '%s\n' "$answer" | sed -n 's/^quitting=//p')"
         dirty="$(printf '%s\n' "$answer" | sed -n 's/^dirty=//p')"
@@ -524,14 +535,27 @@ close_editor() {
         echo "  No answer over MCP on port $mcp_port."
     fi
 
-    # Fallback: the pre-#697 behaviour, with consent.
+    # Fallback: the pre-#697 behaviour (SIGTERM), with consent: --stop-editor / --force, or "y" on a terminal. With
+    # nobody to ask (an agent, CI; issue #761) the editor is not signalled, but it gets --quit-timeout to exit by
+    # itself first: an editor that is finishing its own shutdown has no MCP endpoint either. The script goes on only
+    # when the process has ended, and the refusal does not offer the kill as the way on.
     if [[ "$stop_running" != true ]]; then
         local reply=""
         if [[ -t 0 ]]; then
             read -r -p "An editor for $project_name is running (PID $pid) and cannot be asked about unsaved work. Close it? Unsaved changes are lost. [y/N] " reply
-        fi
-        if [[ "$reply" != [yY]* ]]; then
-            echo "REFUSED: an editor for $project_name is running (PID $pid). Close it, or pass --stop-editor / --force." >&2
+            if [[ "$reply" != [yY]* ]]; then
+                echo "REFUSED: an editor for $project_name is running (PID $pid). Close it, or pass --stop-editor / --force." >&2
+                return 1
+            fi
+        else
+            echo "  PID $pid cannot be asked about unsaved work (an editor that is shutting down has no MCP endpoint); waiting up to $quit_timeout s for it to exit by itself..."
+            if wait_for_exit "$pid" "$quit_timeout"; then
+                echo "  PID $pid exited by itself: no kill."
+                return 0
+            fi
+            echo "REFUSED: the editor for $project_name (PID $pid) gives no answer over MCP and is still running after $quit_timeout s." >&2
+            echo "  An editor looks like this while it finishes shutting down. It was not signalled: wait for PID $pid to exit, then run this script again (--quit-timeout waits longer)." >&2
+            echo "  Whether it has unsaved work is not known. Only if it never exits: close it yourself, or pass --stop-editor / --force." >&2
             return 1
         fi
     fi
@@ -634,7 +658,7 @@ stop_editors() {
         echo "Closing the editor for $project_name (PID $pid)..."
         if ! close_editor "$pid"; then
             if [[ "$holding_lock" == true ]]; then
-                write_build_lease refused done 5 "" 0 none "" "An editor of the project (PID $pid) has unsaved packages or could not be asked to quit; nothing was built."
+                write_build_lease refused done 5 "" 0 none "" "An editor of the project (PID $pid) has unsaved packages, could not be asked to quit or was still exiting; nothing was built."
             fi
             exit 5
         fi

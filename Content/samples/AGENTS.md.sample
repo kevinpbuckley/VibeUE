@@ -106,7 +106,9 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   editor opens the project default map. `-SkipBuild` relaunches only, `-StrictRebuild` recompiles the
   plugin under warnings-as-errors, `-Clean` wipes build artifacts (`--skip-build` etc. on the `.sh`). A running
   editor of this project is asked over MCP to quit; **with unsaved packages the script stops (exit 5) and lists
-  them** - save or discard them, or pass `-Force` (they are lost). Old logs move to `Saved/Logs/Previous`.
+  them** - save or discard them, or pass `-Force` (they are lost). An editor that is already shutting down (no MCP
+  answer, no window) is waited for (`-QuitTimeoutSec`); if the script still refuses, wait for that PID to exit and
+  run it again - do not kill it or pass `-Force`. Old logs move to `Saved/Logs/Previous`.
   `-Port <n>` for a second editor, `-Muted` for a silent run, `-WaitForReady` / `-WaitForIdle` to block until the
   editor is ready / has compiled its shaders and assets.
 - **Compile check without an editor: `-NoLaunch`** (`-BuildOnly`, `--no-launch`), never `Build.bat` / UBT directly. It
