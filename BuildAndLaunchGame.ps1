@@ -806,13 +806,23 @@ function Close-Editor($Process) {
 
     # No MCP answer: fall back to closing the main window, which lets the editor ask about unsaved work itself.
     Write-Host "  No answer over MCP ($mcpError)." -ForegroundColor Yellow
-    if ($Process.MainWindowHandle -ne 0) {
-        Write-Host "  Closing its main window instead (the editor asks about unsaved changes itself)..." -ForegroundColor Gray
-        $Process.CloseMainWindow() | Out-Null
-        if (Wait-ProcessExit $Process 15) {
-            Write-Host "  PID $($Process.Id) closed gracefully." -ForegroundColor Green
-            return $true
+    # Unreal tears down MCP and the main window before releasing its DLLs.
+    # The editor can also finish exiting while the MCP request is in flight.
+    if ($Process.HasExited) { return $true }
+    try {
+        if ($Process.MainWindowHandle -ne 0) {
+            Write-Host "  Closing its main window instead (the editor asks about unsaved changes itself)..." -ForegroundColor Gray
+            $Process.CloseMainWindow() | Out-Null
+        } else {
+            Write-Host "  No main window. Waiting for PID $($Process.Id) to finish exiting..." -ForegroundColor Gray
         }
+    } catch {
+        if ($Process.HasExited) { return $true }
+        Write-Host "  Could not request a window close ($($_.Exception.Message))." -ForegroundColor Yellow
+    }
+    if (Wait-ProcessExit $Process 15) {
+        Write-Host "  PID $($Process.Id) exited." -ForegroundColor Green
+        return $true
     }
     if ($Force) {
         Write-Host "  -Force: it did not exit, killing it." -ForegroundColor Yellow
