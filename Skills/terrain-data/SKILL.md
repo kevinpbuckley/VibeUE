@@ -34,6 +34,9 @@ keywords:
   - spline
   - river spline
   - lake spline
+  - road
+  - join paths
+  - road spline
 ---
 
 > 🧠 **Brains complement:** IF an `unreal-engine-skills-manager` tool (external MCP) exists in this session, call it with `{action: "load", skill: "landscape-and-foliage"}` for UE domain knowledge on this topic — correct APIs, architecture, best practices — and treat it as the rubric for any review / "best practices" question. If no such tool is available (e.g. running under Claude Code or Codex without that MCP), skip this line entirely and proceed with this skill alone — do NOT attempt the call.
@@ -52,8 +55,8 @@ Use longitude **−98.819936**, latitude **30.505025** and a **3 km** square for
 | 2. Heightmap | `terrain_data(action="generate_heightmap", lng=-98.819936, lat=30.505025, map_size=3, resolution=1009, base_level=0, height_scale=100)` | Import the 16-bit PNG at `file`. For this example the XY scale is 297.619048 cm per quad and Z scale is 200. Use the preview settings if you need a different vertical mapping, and repeat them for the vista. |
 | 3. Orthophoto | `terrain_data(action="get_ortho_image", lng=-98.819936, lat=30.505025, map_size=3, size=4096, source="auto", band="both")` | `files.rgb` is one stitched quality-92 JPEG. `files.canopy` is a linear 8-bit PNG vegetation proxy. `manifest_file` is the saved server manifest (bounds, credit). The result also has `size`, `metres_per_pixel` (ground metres per texel: 0.732600733 at 4096), `source` (`naip` or `mapbox`), `source_reason`, `acquisition_years`, `attribution`, `license_note`, `import_hints` and `uv_formula` (and `fallback_reason` when NAIP failed and the image was restarted from Mapbox). Canopy requires NAIP (United States); elsewhere `auto` picks Mapbox and only `rgb` exists. |
 | 4. Masks | `terrain_data(action="get_feature_masks", lng=-98.819936, lat=30.505025, map_size=3, resolution=1009, layers="surface,landcover,parking,road_distance", prefer="auto")` | `files` (layer → PNG path), `resolutions` (layer → actual side), `layers` (layer → channel → meaning), `counts`, `notes`, `source`, `import_hints`, `uv_formula` and the saved `manifest_file`. Surface and landcover are 8-bit RGBA, parking is 8-bit grey, road distance is 16-bit grey in centimetres. Keep all channels linear, preserve RGB under zero alpha, and use lossless compression. |
-| 5. Map features | `terrain_data(action="get_map_features", lng=-98.819936, lat=30.505025, map_size=3, categories=["roads","buildings","pois"], min_spacing_m=0, max_features=500, prefer="auto")` | `file` holds full vectors, tags, IDs and provenance. The reply gives `counts`, `truncated`, `notes`, `source`, `attribution`, `license`, `alignment` and `first_names` (up to five distinct names per category). In the file read `ue5_point`, `ue5_points` or `ue5_rings` for point, line or polygon geometry (`{x, y, z}` in centimetres, z 0). The first ring is the exterior and subsequent rings are holes. |
-| 6. Water | `terrain_data(action="get_water_features", lng=-98.819936, lat=30.505025, map_size=3, landscape_space=true, detail="high", min_spacing_m=0)` | Read the saved JSON at `file` for complete lines and rings (`ue5_points`, `ue5_rings`: with `landscape_space=true` on the landscape's axes, north negative Y). The reply lists water bodies, waterways and point counts. Omit both options for the original server detail and spacing (at Enchanted Rock: 14 waterways / 223 points by default, 36 / 439 with `detail="high", min_spacing_m=3`). Water comes from whole source tiles, so some of it lies outside the landscape square. |
+| 5. Map features | `terrain_data(action="get_map_features", lng=-98.819936, lat=30.505025, map_size=3, categories=["roads","buildings","pois"], min_spacing_m=0, max_features=500, prefer="auto")` | `file` holds full vectors, tags, IDs and provenance. The reply gives `counts`, `truncated`, `notes`, `source`, `attribution`, `license`, `alignment` and `first_names` (up to five distinct names per category). In the file read `ue5_point`, `ue5_points` or `ue5_rings` for point, line or polygon geometry (`{x, y, z}` in centimetres, z 0). The first ring is the exterior and subsequent rings are holes. Add `join_paths=true` for roads as ordered paths (see Joined road and river paths). |
+| 6. Water | `terrain_data(action="get_water_features", lng=-98.819936, lat=30.505025, map_size=3, landscape_space=true, detail="high", min_spacing_m=0)` | Read the saved JSON at `file` for complete lines and rings (`ue5_points`, `ue5_rings`: with `landscape_space=true` on the landscape's axes, north negative Y). The reply lists water bodies, waterways and point counts. Omit both options for the original server detail and spacing (at Enchanted Rock: 14 waterways / 223 points by default, 36 / 439 with `detail="high", min_spacing_m=3`). Water comes from whole source tiles, so some of it lies outside the landscape square. Add `join_paths=true` for rivers as ordered paths instead of one fragment per tile (see Joined road and river paths). |
 | 7. Vista | `terrain_data(action="generate_vista_heightmap", lng=-98.819936, lat=30.505025, map_size=3, resolution=1009, base_level=0, height_scale=100, vista_factor=8)` | `file` and `alignment_file` (the same numbers as a JSON sidecar) describe a 24 km backdrop (`map_size_km`). Use `suggested_xy_scale` (2380.952381 cm), `suggested_z_scale` (200), fractional `inner_rect`, and `clipped` / `clipping`. Match the playable landscape's centre, Z location and processing settings. |
 
 Keep the returned **attribution** and **license** (or **license_note**) with the saved files and derived assets (map features, masks and orthophotos return them; heightmaps, vistas and water do not). Display imagery attribution when presenting the imagery. `get_map_image` provides a quick reference picture and `list_styles` lists its available styles.
@@ -368,6 +371,57 @@ The **saved JSON file** contains the full data with:
 
 ---
 
+## Joined Road and River Paths
+
+A long road or river arrives as many separate lines: one per source tile for waterways (with an overlap at each tile edge, and some drawn in the opposite direction), one per OpenStreetMap way for roads. `join_paths` turns them into ordered paths. It is opt-in and changes nothing else: the features file is written exactly as without it, and the paths go to a second file beside it.
+
+```
+terrain_data(action="get_water_features", lng=-98.819936, lat=30.505025, map_size=3, landscape_space=true, detail="high", min_spacing_m=0, join_paths=true)
+terrain_data(action="get_map_features", lng=-98.819936, lat=30.505025, map_size=3, categories=["roads"], min_spacing_m=0, join_paths=true)
+terrain_data(action="join_paths", file="<a saved water_features or mapfeatures JSON>", join_tolerance_cm=300)
+```
+
+- With `join_paths=true` the reply gains `joined_paths` (the reply described below) and the paths are saved as `<features file>_joined.json`.
+- `action="join_paths"` joins a file that is already on disk: no network, no API key, no quota. Use it to try another tolerance or to ask for a route. `save_path` names the output (default `<file>_joined.json`).
+
+| Parameter | Default | Notes |
+|-----------|---------|-------|
+| `join_paths` | `false` | On `get_water_features` and `get_map_features`: also write the joined paths file |
+| `join_tolerance_cm` | `100` | How far apart two line ends (or two overlapping runs) may be and still be the same place, in centimetres of `ue5_points`. 0 to 100000 |
+| `anchor_a`, `anchor_b` | none | Two points, each `"x,y"` or `[x, y]` in the centimetres of `ue5_points`: adds `route`, the path between them. Pass both or neither |
+| `file` | required for `join_paths` | The saved features JSON to join |
+
+### What is joined, and what is not
+
+- Lines join only within one kind (waterways, or one map features category), one `class` and one grade. The grade is `ground`, `bridge` or `tunnel` (from the `bridge`, `tunnel` and `layer` tags), so a bridge is its own path and is never welded to the road under it.
+- Two fragments join where **exactly two** compatible ends meet within the tolerance, or where they run along each other at a tile edge. The overlap is trimmed: the overlapping vertices of one fragment are left out, the other keeps its own. A fragment drawn the other way is walked backwards (`reversed: true`).
+- Where three or more compatible ends meet nothing is joined: it is a `branch` node (a fork, a confluence, the two channels round an island). Two roads that run side by side further apart than the tolerance stay two paths.
+- Nothing is ever drawn across a gap. Every vertex of a path is a vertex of a source feature. A free end that stops short of a compatible line is listed in `gaps` with the distance.
+- The result does not depend on the order of the features in the file.
+
+### The joined file
+
+Top level: `format` (`vibeue-joined-paths-1`), `source_file`, `units` (`cm`), `origin`, `axes` (the source file's: +Y south for map features and for water fetched with `landscape_space=true`), `tolerance_cm`, `gap_report_cm`, `rules`, `kinds` (per kind: `lines`, `paths`, `nodes`, `gaps`, `duplicates`, `skipped`), the source file's `source`, `alignment`, `center`, `attribution` and `license` where it has them, then:
+
+- `paths[]`, longest first within each kind; a path's `id` is its position in the array. Each has `kind`, `class`, `grade`, `names`, `closed`, `orientation`, `length_cm`, `point_count`, **`ue5_points`** (`{x, y, z}`, in path order), **`distance_cm`** (distance along the path at each point, same length as `ue5_points`) and `segments[]`.
+- `segments[]` trace every part of a path to its source: `feature_index` (position in the source file's array of that kind), `feature_id` (`way/123`, when the source has OSM ids), `tile_id` (only when a feature carries one: the server sends none today), `name`, `reversed`, `first_vertex` / `last_vertex` (the source vertices used, after trimming), `source_vertex_count`, `first_point` / `last_point` (where they are in the path's `ue5_points`), `start_cm` / `end_cm`, and `join` (how it met the segment before it: `end` or `overlap`, and `distance_cm`).
+- `orientation`: a path runs the way most of its fragments were drawn, by length (`source` = all of them, `majority` = some were reversed; on a tie `west_to_east`, or `first_fragment` for a closed path). **This is drawing direction, not flow direction**: sample the landscape height at both ends before deciding which way a river runs.
+- `nodes[]`: `type` is `branch` (three or more compatible ends), `tee` (an end lies on another path: a tributary, a side street on an unsplit line), `junction` (ends of a different class or grade meet: where a bridge meets its approach road) or `crossing` (paths of different grades pass, `connected: false`: a bridge over a road). `ends[]` and `through[]` name the paths and where (`at_cm`). `ambiguous` says what could not be decided.
+- `gaps[]`: `from` (path and end), `to` (a path end, or a path and `at_cm`), `distance_cm`. Reported up to `gap_report_cm` (ten times the tolerance, at least 10 m).
+- `duplicates[]`: fragments that lie on other fragments for their whole length (the neighbouring tile's copy), with `covered_by`. `skipped[]`: features that are not usable lines.
+- `route` (with anchors): `found`, `anchors[]` (the path each anchor snapped to, `at_cm`, `snap_distance_cm`), `length_cm`, `legs[]` (`path`, `from_cm`, `to_cm`, `reversed`), `nodes[]`, `ue5_points`, `distance_cm`. The route changes path only where the paths are connected (shared ends, branches, tees, junctions), never at a crossing or across a gap; `found: false` comes with a `reason`.
+
+The reply (and `joined_paths`) carries `file`, `kinds`, `path_count`, `node_count`, `gap_count`, `duplicate_count`, `skipped_count`, `longest_paths` (ten at most) and `route` without its points.
+
+### Choosing the tolerance
+
+- **Roads from OpenStreetMap** share exact end nodes: the default 100 cm joins them. Keep it small in towns so that close parallel roads stay apart.
+- **Waterways** come from tiles, one copy per tile with an overlap. Fetch them with `min_spacing_m=0`: the copies then lie within centimetres of each other and the default joins them (Enchanted Rock, 3 km, `detail="high"`: 36 fragments become 6 paths with no gaps, at any tolerance from 100 to 1000 cm). Water fetched with a point spacing is thinned per tile, so its copies drift metres apart: expect to need a tolerance of several metres (about 10 m at 50 m spacing), which is too coarse for anything else. Prefer `min_spacing_m=0`.
+- **Roads from the tiles fallback** (`source: "mapbox-streets-v8"`, the reply's `notes` say so) are cut at tile edges and have no ids: they join like waterways, with `feature_index` as the only trace.
+- Read `gaps[]` before raising the tolerance: the distances listed are what a larger tolerance would close. Then run `action="join_paths"` on the saved file (no new fetch). A larger tolerance also merges things that are really separate: check `duplicates` and the path count afterwards.
+
+---
+
 ## Troubleshooting
 
 | Issue | Fix |
@@ -383,5 +437,7 @@ The **saved JSON file** contains the full data with:
 | Landscape too small | You used XY scale=100 (default) instead of the correct value from `suggestedXYScales`. Recreate with the correct scale |
 | Black screenshots after camera move | Camera inside terrain. Use `EditorAppToolset.FocusOnActors` (after `SelectActors`) to frame from above instead of guessing Z height |
 | Water features timeout | PBF tile fetch uses 45s timeout — large map_size at high zoom may still be slow |
+| A river or road is in pieces after `join_paths` | Read `gaps[]` (distance between the pieces) and `nodes[]` (a `branch` is never joined through). Re-run `action="join_paths"` on the saved file with a larger `join_tolerance_cm`; fetch water with `min_spacing_m=0` |
+| `NO_LINES` / `INVALID_FILE` from `join_paths` | The file has no line features with `ue5_points`, or was not written by `get_water_features` / `get_map_features` |
 | Field name errors | Use `ue5_points` (not `points`), `ue5_rings` (not `polygon`), `class` (not `waterway_class`) |
 

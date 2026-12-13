@@ -333,6 +333,13 @@ FString GetMapFeatures(const FParams& Params)
 {
 	const TSharedPtr<FJsonObject> Body = MapBody(Params);
 	if (!Body) return Error(TEXT("INVALID_PARAMS"), TEXT("categories must be a comma list or JSON array of strings."));
+	// join_paths=true: refuse unusable join options before a request is spent on them.
+	const bool bJoinPaths = Boolean(Params, TEXT("join_paths"), false);
+	if (bJoinPaths)
+	{
+		const FString JoinFailure = JoinParamsError(Params);
+		if (!JoinFailure.IsEmpty()) return JoinFailure;
+	}
 	const FTerrainReply Reply = RequestTerrain(TEXT("/api/terrain/map-features"), Body.ToSharedRef(), TEXT("application/json"));
 	if (!Reply.Failure.IsEmpty()) return Reply.Failure;
 	const TSharedPtr<FJsonObject>* Features;
@@ -366,7 +373,8 @@ FString GetMapFeatures(const FParams& Params)
 		Names->SetArrayField(*Category.Key, MoveTemp(Examples));
 	}
 	const FString Path = SavePath(Param(Params, TEXT("save_path")), TerrainStem(TEXT("mapfeatures"), *Body) + TEXT(".json"));
-	if (!SaveText(Serialize(Reply.Json.ToSharedRef()), Path)) return TerrainSaveError(Path);
+	const FString FeaturesText = Serialize(Reply.Json.ToSharedRef());
+	if (!SaveText(FeaturesText, Path)) return TerrainSaveError(Path);
 	FBody Summary = MakeShared<FJsonObject>();
 	// Result field names are the ones the UE 5.9 line returns (first_names, manifest_file, metres_per_pixel,
 	// uv_formula ...), so a prompt or script written against one line reads the other's replies.
@@ -376,6 +384,9 @@ FString GetMapFeatures(const FParams& Params)
 	Summary->SetStringField(TEXT("file"), Path);
 	Summary->SetObjectField(TEXT("first_names"), Names);
 	Summary->SetStringField(TEXT("ue5_coordinate_note"), TEXT("In the file each feature has ue5_point, ue5_points or ue5_rings: origin-centred centimetres, +X east, +Y south (north is negative Y), z 0. Add the landscape actor's location if it is not at the origin."));
+	// Opt-in (#762): the features file above is written exactly as without the option; the joined paths go in a
+	// second file beside it, made from that file's text.
+	if (bJoinPaths) Summary->SetObjectField(TEXT("joined_paths"), JoinFeatures(FeaturesText, Path, JoinedPathsFile(Path), Params));
 	return Serialize(Summary);
 }
 

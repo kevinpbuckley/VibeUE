@@ -170,7 +170,9 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   `reverse_geocode` for a place's lat/lng.
 - `terrain_data` (needs the free VibeUE API key): real-world heightmaps and water. Chain: geocode ->
   `preview_elevation` -> `generate_heightmap` (resolution must match the landscape) -> import with
-  `unreal.LandscapeService` -> `get_water_features`. Load `terrain-data` and `landscape`.
+  `unreal.LandscapeService` -> `get_water_features`. Roads and rivers arrive in pieces (one per tile
+  or OSM way): pass `join_paths=true` for ordered paths in a second file. Load `terrain-data` and
+  `landscape`.
 
 ## Working style
 
