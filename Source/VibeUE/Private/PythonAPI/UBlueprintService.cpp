@@ -1304,6 +1304,15 @@ bool UBlueprintService::CreateMacroGraph(const FString& BlueprintPath, const FSt
 		}
 	}
 
+	// CreateNewGraph renames an existing graph of the same name out of the way (an EventGraph or a
+	// function graph would lose its name), so refuse a name already used inside the Blueprint.
+	if (const UObject* Existing = FindObject<UObject>(Blueprint, *MacroName))
+	{
+		UE_LOG(LogTemp, Error, TEXT("CreateMacroGraph: '%s' is already used by %s in %s"),
+			*MacroName, *Existing->GetClass()->GetName(), *BlueprintPath);
+		return false;
+	}
+
 	UEdGraph* NewGraph = FBlueprintEditorUtils::CreateNewGraph(
 		Blueprint,
 		FName(*MacroName),
