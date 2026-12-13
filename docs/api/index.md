@@ -19,7 +19,7 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | [AnimGraphService](AnimGraphService.md) | `VibeUE.AnimGraphService` | 6 | 6 | Animation Blueprint checks that the engine's own tools do not give. |
 | [AnimMontageService](AnimMontageService.md) | `VibeUE.AnimMontageService` | 55 | 54 | Animation Montage service exposed directly to Python. |
 | [AnimSequenceService](AnimSequenceService.md) | `VibeUE.AnimSequenceService` | 76 | 76 | Animation Sequence service exposed directly to Python. |
-| [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 8 | 5 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
+| [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 10 | 7 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
 | [BehaviorTreeService](BehaviorTreeService.md) | `VibeUE.BehaviorTreeService` | 1 | 1 | Behavior Tree Service - one repair capability the engine does not provide. |
 | [BlackboardService](BlackboardService.md) | `VibeUE.BlackboardService` | 1 | 1 | One read on Blackboard (UBlackboardData) assets that the engine's tools do not give: which Behavior Tree nodes are bound to a key. |
 | [BlueprintService](BlueprintService.md) | `VibeUE.BlueprintService` | 19 | 19 | Blueprint Service - Timelines, macro graphs, a layout audit and an editor refresh. |

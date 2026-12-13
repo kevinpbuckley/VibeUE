@@ -84,6 +84,12 @@ VibeUE **complements** them — it focuses on the domains and depth the engine d
   twin copy (an asset a live object held). It fixes up the redirectors the move caused, unloads the maps it loaded,
   never saves an old package, and reports each pair as moved / redirector_left / twin_left / failed;
   `CheckMovedAsset` re-checks a move later. See `Skills/asset-management/` "Moving assets".
+- **Soft references without loading the target** -- `AssetDiscoveryService.ListSoftReferences` lists the soft
+  references a data asset or DataTable holds as paths (nested structs, arrays of rows, a distinct null), with
+  each target's registry status; `ReplaceSoftReferences` retargets them behind an expected old value, with a
+  preview, a match count and a registry check of the new target. A Python read of a `TSoftObjectPtr<UWorld>`
+  loads the map and leaves it resident; these never resolve a reference. Epic's `ObjectToolset` reads and writes
+  one known field as a path; it does not find, guard or preview. See `Skills/asset-management/` "Soft references".
 
 It deliberately **does not duplicate** the engine's general tools (basic asset/actor/blueprint/material
 CRUD, screenshots, logs, PIE) — agents use Unreal's native toolsets for those.
