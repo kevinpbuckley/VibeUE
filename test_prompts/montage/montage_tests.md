@@ -176,6 +176,24 @@ With AM_Reload_UpperBody from above:
 
 ---
 
+## Editor Preview (verify the pose, not the return value)
+
+Create a montage from a walk or run animation (the engine's
+/Engine/Tutorial/SubEditors/TutorialAssets/Character/Tutorial_Walk_Fwd works) as AM_PreviewTest in
+/Game/Tests/Montages/ and add a section "Mid" at 0.45s, both BEFORE opening its editor (structural edits with the
+editor open can crash it). For each call below, do not trust the True it returns: find the editor's
+AnimPreviewInstance for the montage and read a foot bone's location (socket location of foot_l on its owning
+component), comparing it with the pose you get by setting the preview instance's position yourself.
+1. set_preview_time at 0.45s with the editor closed: the editor opens, the foot matches your own 0.45s pose, and it
+   stays there (paused)
+2. Move the preview to 0.0 yourself, then jump_to_section "Mid": the foot matches the 0.45s pose
+3. play_preview with no section: the foot moves over the next half second
+4. play_preview from "Mid": the preview restarts from 0.45s and plays
+5. play_preview from a section that does not exist, and set_preview_time past the end: both return False
+6. Close the editor and delete AM_PreviewTest
+
+---
+
 ## Summary
 
 Verify:
@@ -189,3 +207,4 @@ Verify:
 8. Multi-animation montage creates visible animations in each section
 9. Layered montage workflow sets up upper body slot
 10. Reads give the same answers during Play In Editor; edits stay refused there
+11. Editor preview calls move the actual preview pose (checked on the bones, not the return value)

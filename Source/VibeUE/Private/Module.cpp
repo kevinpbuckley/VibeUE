@@ -347,8 +347,13 @@ void FModule::StartupModule()
 	// Skip all interactive services when running as a commandlet (e.g. -run=Cook).
 	// The MCP HTTP server and Python services keep threads alive that prevent
 	// UnrealEditor-Cmd.exe from exiting cleanly, causing UAT cook timeouts.
+	// A headless script (-run=pythonscript) still gets the service toolsets, which start no threads.
 	if (IsRunningCommandlet())
 	{
+		if (!IsRunningCookCommandlet())
+		{
+			FCoreDelegates::GetOnPostEngineInit().AddRaw(this, &FModule::RegisterHeadlessToolsets);
+		}
 		return;
 	}
 
@@ -515,6 +520,29 @@ void FModule::RegisterToolsets()
 #endif
 }
 
+void FModule::RegisterHeadlessToolsets()
+{
+	if (bHeadlessToolsetsRegistered)
+	{
+		return;
+	}
+	if (!UToolsetRegistry::IsAvailable())
+	{
+		UE_LOG(LogTemp, Display, TEXT("VibeUE: ToolsetRegistry not available in this commandlet; service toolsets not registered."));
+		return;
+	}
+
+	TArray<UClass*> ToolsetClasses;
+	GatherVibeUEToolsetClasses(ToolsetClasses);
+	for (UClass* Class : ToolsetClasses)
+	{
+		UToolsetRegistry::RegisterToolsetClass(Class);
+	}
+	bHeadlessToolsetsRegistered = true;
+	UE_LOG(LogTemp, Display, TEXT("VibeUE: registered %d service toolset(s) for a headless commandlet (no MCP bridge, signals or journal)."),
+		ToolsetClasses.Num());
+}
+
 void FModule::HandleMCPRefreshTools()
 {
 	// RefreshTools already emptied the MCP module's tool list; UnregisterAll() only clears
@@ -585,6 +613,18 @@ void FModule::ShutdownModule()
 
 	if (!bServicesInitialized)
 	{
+		// Commandlet: only the headless toolsets (if any) and the PostEngineInit binding to undo.
+		FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
+		if (bHeadlessToolsetsRegistered && UToolsetRegistry::IsAvailable())
+		{
+			TArray<UClass*> ToolsetClasses;
+			GatherVibeUEToolsetClasses(ToolsetClasses);
+			for (UClass* Class : ToolsetClasses)
+			{
+				UToolsetRegistry::UnregisterToolsetClass(Class);
+			}
+		}
+		bHeadlessToolsetsRegistered = false;
 		UE_LOG(LogTemp, Display, TEXT("VibeUE Module has shut down"));
 		return;
 	}

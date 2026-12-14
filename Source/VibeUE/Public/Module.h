@@ -21,6 +21,13 @@ public:
 	void UnregisterToolsets();
 
 	/**
+	 * Headless (non-cook commandlet, e.g. UnrealEditor-Cmd -run=pythonscript): register only the service toolsets with
+	 * ToolsetRegistry, so vibeue.exec_tool reaches VibeUE tools as it does in the editor. No MCP bridge, signals,
+	 * journal or threads. Runs at PostEngineInit; the toolsets are unregistered in ShutdownModule.
+	 */
+	void RegisterHeadlessToolsets();
+
+	/**
 	 * Bind / unbind the forced-exit cleanup on FCoreDelegates::GetApplicationWillTerminateDelegate(). A forced
 	 * exit (the Automation "Quit" of -ExecCmds="Automation RunTests ...; Quit", any RequestExit(true)) ends in
 	 * TerminateProcess with neither OnPreExit nor ShutdownModule, and WillTerminate is the one callback it still
@@ -54,6 +61,9 @@ private:
 	// False when running as a commandlet (cook, etc.) — services are skipped to
 	// avoid keeping UnrealEditor-Cmd.exe alive after the commandlet finishes.
 	bool bServicesInitialized = false;
+
+	// True after RegisterHeadlessToolsets registered the service toolsets in a commandlet.
+	bool bHeadlessToolsetsRegistered = false;
 
 	FDelegateHandle OnRefreshToolsHandle;
 

@@ -3,6 +3,8 @@
 #include "PythonAPI/UAnimSequenceService.h"
 #include "Utils/VibeUEPIEGuard.h"
 #include "Utils/VibeUEToolError.h"
+#include "Utils/VibeUEAnimPreview.h"
+#include "AnimPreviewInstance.h"
 #include "PythonAPI/USkeletonService.h"
 
 #include "Animation/AnimSequence.h"
@@ -2589,8 +2591,17 @@ bool UAnimSequenceService::SetPreviewTime(const FString& AnimPath, float Time)
 		return false;
 	}
 
-	// TODO: Implement through IPersonaToolkit if editor is open
-	UE_LOG(LogTemp, Log, TEXT("UAnimSequenceService::SetPreviewTime: Would set preview time to %f for %s"), Time, *AnimPath);
+	FString Error;
+	UAnimPreviewInstance* Preview = VibeUE::AnimPreview::FindPreviewInstance(AnimSeq, /*bOpenEditor=*/true, Error);
+	if (!Preview)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::SetPreviewTime: %s"), *Error);
+		return false;
+	}
+
+	// Pause first so the pose stays at Time: a scrub, like dragging the editor's timeline.
+	Preview->SetPlaying(false);
+	Preview->SetPosition(Time, /*bFireNotifies=*/false);
 	return true;
 }
 
@@ -2602,8 +2613,21 @@ bool UAnimSequenceService::PlayPreview(const FString& AnimPath, bool bLoop)
 		return false;
 	}
 
-	// TODO: Implement through IPersonaToolkit if editor is open
-	UE_LOG(LogTemp, Log, TEXT("UAnimSequenceService::PlayPreview: Would play preview for %s (loop: %d)"), *AnimPath, bLoop);
+	FString Error;
+	UAnimPreviewInstance* Preview = VibeUE::AnimPreview::FindPreviewInstance(AnimSeq, /*bOpenEditor=*/true, Error);
+	if (!Preview)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UAnimSequenceService::PlayPreview: %s"), *Error);
+		return false;
+	}
+
+	Preview->SetLooping(bLoop);
+	// A non-looping preview parked at its end would stop again on the next tick: start it over instead.
+	if (!bLoop && Preview->GetCurrentTime() >= Preview->GetLength())
+	{
+		Preview->SetPosition(0.0f, /*bFireNotifies=*/false);
+	}
+	Preview->SetPlaying(true);
 	return true;
 }
 
@@ -2615,8 +2639,16 @@ bool UAnimSequenceService::StopPreview(const FString& AnimPath)
 		return false;
 	}
 
-	// TODO: Implement through IPersonaToolkit if editor is open
-	UE_LOG(LogTemp, Log, TEXT("UAnimSequenceService::StopPreview: Would stop preview for %s"), *AnimPath);
+	// Stopping never opens an editor: with none showing the asset, nothing is playing it.
+	FString Error;
+	UAnimPreviewInstance* Preview = VibeUE::AnimPreview::FindPreviewInstance(AnimSeq, /*bOpenEditor=*/false, Error);
+	if (!Preview)
+	{
+		UE_LOG(LogTemp, Log, TEXT("UAnimSequenceService::StopPreview: %s, so no preview of it is playing"), *Error);
+		return true;
+	}
+
+	Preview->SetPlaying(false);
 	return true;
 }
 

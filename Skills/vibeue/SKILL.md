@@ -314,7 +314,9 @@ inside a script makes the call answer `isError: true, "Canceled"` although the e
 
 **A script in a private editor:** `scripts/run_isolated_editor.py --project <uproject> --script <file>` starts a
 headless editor of its own (own UserDir, own free port, no pip install), runs the script, prints one JSON line
-with its result, `vibeue.report()` and traceback, and stops the editor. Details in `pie-testing`.
+with its result, `vibeue.report()` and traceback, and stops the editor. `--commandlet` runs the same script in
+`UnrealEditor-Cmd -run=pythonscript` instead (no editor, MCP or rendering; every VibeUE service and toolset is
+there): the cheap, robust choice for audits and batch asset work. Details in `pie-testing`.
 
 ## 4. Levels: resident maps and unsaved changes
 

@@ -208,6 +208,18 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   A script that calls `quit_editor()` itself counts as ok when the editor exits cleanly.
 - Costs, measured on a blank 5.9 host: ready in 11-25 s (89 s once while the machine was loaded), then the
   script, then about 5-11 s of engine shutdown. `--rhi null` uses `-nullrhi` (no GPU, faster, nothing renders).
+- **`--commandlet`: no editor at all.** Runs the script in `UnrealEditor-Cmd <project> -run=pythonscript -nullrhi`
+  (same run folder, UserDir, pip and `-ini` overrides, `--args`, `vibeue.report()`, JSON line and exit codes;
+  `"mode": "commandlet"`, `"port": null`). The bundled `scripts/commandlet_entry.py` gives the script the
+  `execute_python` contract (`unreal` and `asyncio` imported, top-level `await`, final expression = result) and
+  the traceback without its own frames. Every `unreal.<Name>Service`, the asset registry, Blueprint loading and
+  every ToolsetRegistry toolset, VibeUE's own included (`vibeue.exec_tool("VibeUE.WorkflowService",
+  "GetEnvironment")`), are there: VibeUE registers its toolsets in any non-cook commandlet, without the MCP bridge,
+  signals or journal. Not there: MCP, PIE, viewport or scene captures, `--map` (refused with exit 64; load a level
+  in the script if you must), and anything waiting for editor frames (`await` is plain asyncio). The process
+  exits by itself; a hang is killed at `--start-timeout + --timeout`. Measured on a 11k-asset game project beside
+  its open GUI editor: 16-19 s for a whole run (warm), 134 s on the first cold start. Use it for read-only audits
+  and batch asset work: it does not depend on a shared editor that another agent may close mid-run.
 - **No pip install per run.** A new UserDir used to re-run the engine's pip install (250-400 MB each; 28.5 GB
   after a day of agents). UE 5.9 has no `-NoPipInstall` switch: the runner passes
   `-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup=False` and points

@@ -1017,31 +1017,34 @@ public:
 	static bool RefreshMontageEditor(const FString& MontagePath);
 
 	/**
-	 * Jump the editor preview to a specific section.
+	 * Move the montage editor's preview to the start of a section and pause it there.
+	 * Opens the montage's editor first when none shows it.
 	 *
 	 * @param MontagePath - Path to montage
 	 * @param SectionName - Name of the section to jump to
-	 * @return True if successful
+	 * @return True once the preview is at the section start; false when the montage, section or editor preview is invalid
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Animation|Montage|Editor")
 	static bool JumpToSection(const FString& MontagePath, const FString& SectionName);
 
 	/**
-	 * Set the editor preview time.
+	 * Move the montage editor's preview to a time and pause it there (a scrub).
+	 * Opens the montage's editor first when none shows it.
 	 *
 	 * @param MontagePath - Path to montage
-	 * @param Time - Time in seconds
-	 * @return True if successful
+	 * @param Time - Time in seconds, 0 to the play length
+	 * @return True once the preview is at Time; false when the montage, the time or the editor preview is invalid
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Animation|Montage|Editor")
 	static bool SetPreviewTime(const FString& MontagePath, float Time);
 
 	/**
-	 * Play the montage in the editor preview.
+	 * Play the montage in its editor preview, as the montage editor's Play does: restart from a section and play the
+	 * sections in order. Opens the montage's editor first when none shows it.
 	 *
 	 * @param MontagePath - Path to montage
-	 * @param StartSection - Optional section to start from (empty = beginning)
-	 * @return True if successful
+	 * @param StartSection - Optional section to start from (empty = the section at time 0)
+	 * @return True once the preview is playing; false when the montage, the section or the editor preview is invalid
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Animation|Montage|Editor")
 	static bool PlayPreview(const FString& MontagePath, const FString& StartSection = TEXT(""));

@@ -9,7 +9,9 @@ failure. About four minutes on a blank UE 5.9 host.
 Checks: a script with --args returns its result and its vibeue.report() (exit 0, Unicode intact); a second run makes no
 pip install (no Intermediate/PipInstall in its UserDir, the shared pip folder unchanged); a script that raises returns
 its traceback (exit 1); a hung editor is killed at --timeout with its log kept (exit 2); two runs at once get
-different ports; a script that quits the editor itself counts as ok.
+different ports; a script that quits the editor itself counts as ok. Then --commandlet (also alone with
+--commandlet-only): the result, --args and report come back with VibeUE's toolsets registered and exec_tool working,
+a raise returns only the script's traceback, a hang is killed, --map is a usage error.
 """
 
 import argparse
@@ -51,6 +53,16 @@ SCRIPTS = {
         "import vibeue\n"
         "vibeue.report({'step': 'quitting'})\n"
         "unreal.SystemLibrary.quit_editor()\n"),
+    "cmdlet_ok.py": (
+        "import os\n"
+        "import vibeue\n"
+        "await asyncio.sleep(0.2)\n"
+        "args = vibeue.run_args()\n"
+        "vibeue.report({'args': args, 'text': '\\u2192 15\\u00b0'})\n"
+        "names = vibeue.list_toolset_names()\n"
+        "env = vibeue.exec_tool('VibeUE.WorkflowService', 'GetEnvironment')\n"
+        "{'args': args, 'vibeue_toolsets': len([n for n in names if n.startswith('VibeUE.')]),\n"
+        " 'service': bool(unreal.WorkflowService.get_environment()), 'exec_tool': 'projectFile' in str(env)}\n"),
 }
 
 RESULTS = []
@@ -90,18 +102,55 @@ def folder_state(path):
     return count, size
 
 
+def commandlet_checks(project, priority, folder):
+    """--commandlet: the same contract in UnrealEditor-Cmd -run=pythonscript, VibeUE's toolsets registered."""
+    common = ["--commandlet", "--priority", priority]
+    code, ok = run(project, "cmdlet_ok.py", common + ["--args", "a=1", "name=x y", "--timeout", "300"], folder)
+    result = ok.get("result") or {}
+    check("commandlet ok: exit code", 0, code)
+    check("commandlet ok: mode and port", ("commandlet", None), (ok.get("mode"), ok.get("port")))
+    check("commandlet ok: result args", {"a": "1", "name": "x y"}, result.get("args"))
+    check("commandlet ok: report", "→ 15°", (ok.get("report") or {}).get("text"))
+    check("commandlet ok: VibeUE toolsets registered", True, (result.get("vibeue_toolsets") or 0) > 0)
+    check("commandlet ok: service and exec_tool", (True, True), (result.get("service"), result.get("exec_tool")))
+    check("commandlet ok: process gone", False, vibeue_client.pid_alive(ok.get("pid")))
+    print("     timings {}".format(ok.get("timings")))
+
+    code, raised = run(project, "raise.py", common + ["--timeout", "300"], folder)
+    error = raised.get("error", "")
+    check("commandlet raise: exit code", 1, code)
+    check("commandlet raise: traceback is the script's", (True, False),
+          ("ValueError" in error and "inner" in error, "commandlet_entry" in error))
+    check("commandlet raise: report kept", {"step": "before the error"}, raised.get("report"))
+
+    code, hung = run(project, "hang.py", common + ["--start-timeout", "120", "--timeout", "20"], folder)
+    check("commandlet hang: exit code", 2, code)
+    check("commandlet hang: process killed", False, vibeue_client.pid_alive(hung.get("pid")))
+
+    code, _ = run(project, "ok.py", common + ["--map", "/Game/Nothing"], folder)
+    check("commandlet --map: usage error", 64, code)
+
+
 def main():
     vibeue_client.use_utf8_output()
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", required=True)
     parser.add_argument("--priority", default="normal")
     parser.add_argument("--rhi", default="offscreen")
+    parser.add_argument("--commandlet-only", action="store_true",
+                        help="only the --commandlet checks (no editor is started; under a minute when warm)")
     args = parser.parse_args()
     common = ["--priority", args.priority, "--rhi", args.rhi]
     folder = tempfile.mkdtemp(prefix="isolated_runner_test_")
     for name, text in SCRIPTS.items():
         with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
             handle.write(text)
+    if args.commandlet_only:
+        commandlet_checks(args.project, args.priority, folder)
+        shutil.rmtree(folder, ignore_errors=True)
+        failed = RESULTS.count(False)
+        print("{} passed, {} failed".format(RESULTS.count(True), failed))
+        return 1 if failed else 0
 
     # 1. A script with --args: its result and its report come back.
     code, first = run(args.project, "ok.py", common + ["--args", "a=1", "name=x y", "--timeout", "300"], folder)
@@ -157,6 +206,9 @@ def main():
     code, quit_run = run(args.project, "selfquit.py", common + ["--timeout", "120"], folder)
     check("self quit: exit code", 0, code)
     check("self quit: report", {"step": "quitting"}, quit_run.get("report"))
+
+    # 7. --commandlet: the same script contract with no editor.
+    commandlet_checks(args.project, args.priority, folder)
 
     shutil.rmtree(folder, ignore_errors=True)
     failed = RESULTS.count(False)

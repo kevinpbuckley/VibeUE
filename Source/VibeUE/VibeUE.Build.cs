@@ -99,6 +99,7 @@ public class VibeUE : ModuleRules
 				"AnimGraph",              // For AnimGraphNode types (state machines, states)
 				"AnimGraphRuntime",       // For animation runtime types
 				"Persona",                // For IAnimationBlueprintEditor interface
+				"AnimationEditor",        // For IAnimationEditor: the live preview set_preview_time / play_preview drive (VibeUEAnimPreview)
 				"SkeletalMeshModifiers",  // For SkeletonModifier (bone manipulation) - MeshModelingToolset plugin
 				"SkeletalMeshEditor",     // For SkeletalMeshEditorSubsystem
 				"InputBlueprintNodes",    // For UK2Node_EnhancedInputAction (Enhanced Input event nodes)
