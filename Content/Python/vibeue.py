@@ -78,7 +78,8 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
 - run_args() / report() / report_path() / quit_editor() — for scripts run by
   scripts/run_isolated_editor.py: its --args as a dict, a JSON report written atomically (temp file, then
   rename), and a quit that answers its caller first and quits a tick later, refusing while packages are
-  unsaved unless discard=True. (#720, #722)
+  unsaved unless discard=True. (#720, #722) run_args() and report() work the same in its --commandlet mode
+  (UnrealEditor-Cmd -run=pythonscript); quit_editor() is not needed there, the commandlet exits by itself.
 """
 
 import asyncio

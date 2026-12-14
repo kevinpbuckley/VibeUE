@@ -32,6 +32,15 @@ What a run does:
 6. Prints ONE JSON line on stdout: {"status", "exit_code", "result", "report", "error", "run_dir", "log",
    "port", "pid", "timings", ...}. Progress goes to stderr.
 
+--commandlet: the same run without a full editor. Steps 2-5 become: start UnrealEditor-Cmd.exe <project>
+-run=pythonscript -script=commandlet_entry.py -nullrhi (same -UserDir, log, pip and -ini overrides; no MCP port, no
+map), which runs your script under the same contract (unreal and asyncio imported, top-level `await`, the final
+expression is the result, vibeue.run_args() / vibeue.report()) and exits by itself. VibeUE's services
+(unreal.<Name>Service) and every ToolsetRegistry toolset, VibeUE's included, are there (vibeue.exec_tool); what needs
+the editor loop is not: no PIE, no viewport or scene capture, no MCP, and `await` does not let frames pass.
+Use it for read-only audits and batch asset work; it does not depend on an editor that someone else may close.
+The JSON line carries "mode": "commandlet", "port": null.
+
 Exit codes: 0 ok, 1 the script raised (its traceback is in "error"), 2 timeout (the editor was killed, its log
 kept), 3 the editor crashed or exited during the script (log and crash folder kept), 4 the editor could not
 start (or never became ready, or did not open --map), 64 usage error.
@@ -70,6 +79,7 @@ import vibeue_client  # noqa: E402  (same folder; standard library only)
 from vibeue_client import Client, ClientError, pid_alive, port_open  # noqa: E402
 
 EXIT_OK, EXIT_SCRIPT, EXIT_TIMEOUT, EXIT_CRASH, EXIT_START, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+COMMANDLET_ENTRY = os.path.join(HERE, "commandlet_entry.py")
 DEFAULT_PORT_RANGE = "8100-8999"
 ALWAYS_AVOID = {8000}
 STATUS = {EXIT_OK: "ok", EXIT_SCRIPT: "script_error", EXIT_TIMEOUT: "timeout", EXIT_CRASH: "crash",
@@ -110,6 +120,13 @@ def editor_exe(root):
     if sys.platform == "darwin":
         return os.path.join(root, "Engine", "Binaries", "Mac", "UnrealEditor.app", "Contents", "MacOS", "UnrealEditor")
     return os.path.join(root, "Engine", "Binaries", "Linux", "UnrealEditor")
+
+
+def editor_cmd_exe(root):
+    """The console editor for commandlets: UnrealEditor-Cmd.exe on Windows, the same binary elsewhere."""
+    if os.name == "nt":
+        return os.path.join(root, "Engine", "Binaries", "Win64", "UnrealEditor-Cmd.exe")
+    return editor_exe(root)
 
 
 def find_engine(uproject, explicit=None):
@@ -408,7 +425,9 @@ class Run(object):
         self.port_lock = None
         self.pip_lock = None
         self.timings = {}
+        self.result_path = os.path.join(self.run_dir, "script_result.json")
         self.out = {"status": None, "exit_code": None, "result": None, "report": None, "error": "",
+                    "mode": "commandlet" if args.commandlet else "editor",
                     "run_dir": self.run_dir, "log": self.log_path, "report_path": None, "port": None,
                     "pid": None, "map": args.map or "", "userdir_kept": bool(args.keep_userdir),
                     "pip_dir": None, "crash_dir": None, "editor_exit_code": None, "notes": []}
@@ -435,8 +454,10 @@ class Run(object):
         args = self.args
         os.makedirs(self.userdir, exist_ok=True)
         locks = os.path.join(self.runs_root, "_ports")
-        self.port_lock = choose_port(args.port, args.port_range, set(args.avoid_ports), locks)
-        port = self.port_lock.port
+        port = None
+        if not args.commandlet:
+            self.port_lock = choose_port(args.port, args.port_range, set(args.avoid_ports), locks)
+            port = self.port_lock.port
         self.out["port"] = port
         pip_dir, pip_why = choose_pip_dir(self.uproject, self.runs_root, args.pip_dir)
         self.out["pip_dir"] = pip_dir
@@ -452,13 +473,24 @@ class Run(object):
                 time.sleep(1.0)
         _log("pip packages from {} ({}){}".format(
             pip_dir, pip_why, "; installing this run" if args.pip_install else ""))
-        cmd = [editor_exe(self.engine), self.uproject]
-        if args.map:
-            cmd.append(args.map)
-        cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile",
-                "-nullrhi" if args.rhi == "null" else "-RenderOffscreen",
-                "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port),
-                "-UserDir={}".format(self.userdir), "-abslog={}".format(self.log_path),
+        if args.commandlet:
+            # No editor loop, no MCP server, no rendering: the commandlet runs the entry script and exits.
+            script_file = os.path.abspath(args.script) if args.script else os.path.join(self.run_dir, "script.py")
+            if not args.script:
+                with open(script_file, "w", encoding="utf-8") as handle:
+                    handle.write(self._script_source())
+            self.script_file = script_file
+            cmd = [editor_cmd_exe(self.engine), self.uproject, "-run=pythonscript",
+                   "-script={}".format(COMMANDLET_ENTRY), "-unattended", "-nosplash", "-NoLiveCoding",
+                   "-NoCompile", "-nullrhi"]
+        else:
+            cmd = [editor_exe(self.engine), self.uproject]
+            if args.map:
+                cmd.append(args.map)
+            cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile",
+                    "-nullrhi" if args.rhi == "null" else "-RenderOffscreen",
+                    "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port)]
+        cmd += ["-UserDir={}".format(self.userdir), "-abslog={}".format(self.log_path),
                 "-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup={}".format(
                     "True" if args.pip_install else "False"),
                 "-ini:Engine:[/Script/DisasterRecoveryClient.DisasterRecoverClientConfig]:bIsEnabled=False"]
@@ -472,6 +504,9 @@ class Run(object):
         env["VIBEUE_RUN_DIR"] = self.run_dir
         if args.script:
             env["VIBEUE_RUN_SCRIPT"] = os.path.abspath(args.script)
+        if args.commandlet:
+            env["VIBEUE_RUN_SCRIPT"] = self.script_file
+            env["VIBEUE_RUN_RESULT"] = self.result_path
         # The run folder is the editor's working directory, so files a plugin writes there stay in the run.
         kwargs = {"env": env, "cwd": self.run_dir, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                   "stderr": subprocess.DEVNULL}
@@ -490,9 +525,37 @@ class Run(object):
             except (AttributeError, OSError):
                 pass
         self.out["pid"] = self.proc.pid
-        self.port_lock.note_editor(self.proc.pid)
+        if self.port_lock is not None:
+            self.port_lock.note_editor(self.proc.pid)
         self._write_run_json()
-        _log("editor pid {} on port {}, run folder {}".format(self.proc.pid, port, self.run_dir))
+        if args.commandlet:
+            _log("commandlet pid {}, run folder {}".format(self.proc.pid, self.run_dir))
+        else:
+            _log("editor pid {} on port {}, run folder {}".format(self.proc.pid, port, self.run_dir))
+
+    def run_commandlet(self):
+        """Wait for the commandlet to run the entry script and exit; read the outcome it wrote."""
+        args = self.args
+        try:
+            self.proc.wait(timeout=args.start_timeout + args.timeout)
+        except subprocess.TimeoutExpired:
+            raise RunError("the commandlet did not finish within --start-timeout + --timeout ({:.0f} s); see {}"
+                           .format(args.start_timeout + args.timeout, self.log_path), EXIT_TIMEOUT)
+        self.timings["process_s"] = round(time.monotonic() - self.t_launch, 1)
+        self.out["editor_exit_code"] = self.proc.returncode
+        self._collect_report()
+        outcome = _read_json(self.result_path)
+        if outcome is None:
+            crashed = self._copy_crashes()
+            raise RunError("the commandlet {} before the script reported (exit code {}); see {}".format(
+                "crashed" if crashed else "exited", self.proc.returncode, self.log_path),
+                EXIT_CRASH if crashed or self.proc.returncode not in (0, None) else EXIT_START)
+        self.timings["script_s"] = outcome.get("script_s")
+        if not outcome.get("ok"):
+            self.out["error"] = outcome.get("error") or "the script failed"
+            return EXIT_SCRIPT
+        self.out["result"] = outcome.get("result")
+        return EXIT_OK
 
     def wait_ready(self):
         args = self.args
@@ -620,7 +683,7 @@ class Run(object):
         if self.proc is None:
             return
         t0 = time.monotonic()
-        if self.proc.poll() is None and not kill_now:
+        if self.proc.poll() is None and not kill_now and not self.args.commandlet:
             url = "http://127.0.0.1:{}/mcp".format(self.out["port"])
             client = Client(url, timeout=30.0, busy_wait=30.0, project=self.userdir)
             try:
@@ -683,7 +746,12 @@ def parse_args(argv):
                         help="one more editor argument, e.g. --extra=-ExecCmds=stat unit (repeatable)")
     parser.add_argument("--gc", type=float, metavar="HOURS",
                         help="delete finished run folders older than HOURS (alone: only that)")
+    parser.add_argument("--commandlet", action="store_true",
+                        help="run the script in UnrealEditor-Cmd -run=pythonscript instead of a full editor: no MCP "
+                             "server, no rendering, no editor tick; same script contract and output")
     args = parser.parse_args(argv)
+    if args.commandlet and args.map:
+        parser.error("--map needs the editor mode: a commandlet opens no map (load one in the script if you must)")
     pairs = {}
     for item in args.args:
         key, sep, value = item.partition("=")
@@ -731,8 +799,11 @@ def main(argv=None):
     try:
         try:
             run.launch()
-            run.wait_ready()
-            code = run.run_script()
+            if args.commandlet:
+                code = run.run_commandlet()
+            else:
+                run.wait_ready()
+                code = run.run_script()
             run.shutdown()
         except RunError as exc:
             code = exc.code
