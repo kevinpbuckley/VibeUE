@@ -46,6 +46,13 @@ namespace VibeUE::AnimPreview
 			OutError = TEXT("no animation asset");
 			return nullptr;
 		}
+		// A commandlet (run_isolated_editor.py --commandlet, -run=pythonscript) has no editor UI: no Animation
+		// Editor shows anything there, and opening one would build Slate tabs with no application to host them.
+		if (IsRunningCommandlet())
+		{
+			OutError = TEXT("no Animation Editor runs in a commandlet (the preview tools need the editor)");
+			return nullptr;
+		}
 		UAssetEditorSubsystem* Editors = GEditor ? GEditor->GetEditorSubsystem<UAssetEditorSubsystem>() : nullptr;
 		if (!Editors)
 		{
