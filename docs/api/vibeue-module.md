@@ -60,6 +60,10 @@ this page is rendered from the file itself. Back to the [API index](index.md).
 - [`dirty_snapshot`](#dirty_snapshot)
 - [`dirty_delta`](#dirty_delta)
 - [`set_array_prop`](#set_array_prop)
+- class [`PackageSaveError`](#packagesaveerror)
+- class [`PackageSaveRefused`](#packagesaverefused)
+- class [`PackageSaveFailed`](#packagesavefailed)
+- [`safe_save_packages`](#safe_save_packages)
 - [`viewport_state`](#viewport_state)
 - class [`GateSession`](#gatesession)
 - [`gate_session`](#gate_session)
@@ -155,6 +159,10 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
 - set_prop_pie() / get_prop() / set_array_prop() — property writes that do not rebuild a live PIE
   actor's components, reads that do not raise, and array writes that really mark the package dirty.
 - dirty_snapshot() / dirty_delta() — bracket an audit to see which packages it dirtied.
+- safe_save_packages(packages, roots=..., before=...) — save exactly the listed packages, one at a time and
+  checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
+  save would also write an unlisted dirty package (a level's external actors); names what was saved when a
+  later save fails.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -1219,6 +1227,91 @@ Example:
     s.import_text("/Script/MyGame.WeightFragment(WeightPerUnit=0.02)")
     print(vibeue.set_array_prop(da, "fragments", frags + [s]))
     unreal.EditorAssetLibrary.save_asset(da.get_path_name(), only_if_is_dirty=False)
+```
+
+### PackageSaveError
+
+```python
+class PackageSaveError(RuntimeError)
+```
+
+```text
+Base of the safe_save_packages() errors. `.result` is the per-package outcome dict.
+```
+
+#### PackageSaveError.__init__
+
+```python
+def __init__(self, message: str, result: dict)
+```
+
+### PackageSaveRefused
+
+```python
+class PackageSaveRefused(PackageSaveError)
+```
+
+```text
+safe_save_packages() refused the request before writing anything.
+```
+
+### PackageSaveFailed
+
+```python
+class PackageSaveFailed(PackageSaveError)
+```
+
+```text
+A save in safe_save_packages() failed, or the engine also saved a package that was not listed. Packages
+saved before the failure stay saved (there is no rollback).
+```
+
+### safe_save_packages
+
+```python
+def safe_save_packages(packages, *, roots, before) -> dict
+```
+
+```text
+Save exactly the packages you name, check each save, and refuse anything that would write other work.
+
+The engine's batch saves (EditorLoadingAndSavingUtils.save_packages, EditorAssetLibrary.save_loaded_assets)
+answer ONE bool: when a later package fails, the earlier ones are already on disk and nothing says which.
+Saving a level that uses external actors (World Partition, one file per actor) also saves EVERY dirty package
+of that level under __ExternalActors__ / __ExternalObjects__, including actors someone else edited, and
+rewrites its _BuiltData. dirty_delta() cannot see a second edit to a package that was already dirty. So:
+
+1. The WHOLE request is validated before the first write. PackageSaveRefused (nothing written) when a
+   package is not loaded, is outside `roots`, was already dirty in `before` (it may hold someone else's
+   unsaved edits), or would also write a dirty package you did not list (see the external folders above).
+2. Packages are saved one at a time: external actor / object packages first, then the rest in the order
+   given (so a level's save finds its listed actors already saved). Each save must return True and leave its
+   package clean. A listed package that is clean is not written: "unchanged" with a warning when it was
+   already clean at the start (already saved, or the edit never marked it dirty: use modify() or
+   set_array_prop()); "saved" when an earlier save in the same call wrote it.
+3. The first failure stops the run with PackageSaveFailed. Packages saved before it STAY saved (no
+   rollback, no retry). A save that also cleaned an unlisted dirty package raises PackageSaveFailed too.
+
+packages: package names ('/Game/Tool/DA_X'), object paths ('/Game/Tool/DA_X.DA_X') or loaded objects. For a
+    level with external actors, list the external actor and actor folder packages you changed as well
+    (dirty_delta(before)["dirtied"] lists them); they are scoped by the level's folder.
+roots: folders the save may write in, e.g. ['/Game/Tool']. '/Game/Tool' does not cover '/Game/ToolKit'; a
+    whole mount ('/Game') and /Temp, /Script, /Memory are refused (ValueError).
+before: the dirty_snapshot() taken BEFORE your edits (a set of package names; TypeError otherwise). After a
+    PackageSaveFailed, retry with the SAME `before`: a fresh snapshot counts your own unsaved packages as
+    someone else's. A package that was already dirty when your work began (for example one the engine
+    dirtied while loading a map) cannot be saved through this helper; save or discard it first.
+
+Returns {"ok": True, "saved": [...], "unchanged": [...], "failed": [], "errors": {}, "not_attempted": [],
+"refused": {}, "also_saved": []}; the exceptions carry the same dict as `.result`. "refused" and "errors" map
+package names to reasons. "also_saved" lists unlisted packages that were dirty (as dirty_snapshot() sees
+them) before the saves and clean after. Names in the result use the engine's spelling of each package.
+
+Example:
+    before = vibeue.dirty_snapshot()
+    # ... create or edit assets under /Game/MyTool ...
+    out = vibeue.safe_save_packages(vibeue.dirty_delta(before)["dirtied"], roots=["/Game/MyTool"],
+                                    before=before)
 ```
 
 ### viewport_state
