@@ -200,7 +200,18 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   signal with `mcpListening` (and `--map` open), sends the script through `execute_python` (top-level `await`
   works; the final expression is `result`), asks the editor to quit (unsaved packages are discarded: save in
   the script), and deletes the UserDir. One JSON line on stdout: `status`, `exit_code`, `result`, `report`,
-  `error` (the traceback), `log`, `run_dir`, `port`, `timings`.
+  `error` (the traceback), `log`, `save_failures`, `run_dir`, `port`, `timings`.
+- **A failed save does not fail the run by itself.** `save_asset()` and friends return `False` and the engine
+  only logs why (read-only file, a file another process holds open), so a script that ignores the bool exits 0.
+  The runner logs a marker before and after the script and, once the editor has exited, lists in `save_failures`
+  every `LogSavePackage` error between them (to the end of the log on a quit, timeout or interrupt), plus the
+  warnings that report a failed write (`Error saving ...`, `Failed to move ...`). That covers failed writes; a
+  save the engine refuses before writing (not allowed to save, partly loaded, asset not found) is not logged
+  there and not listed. `[]` = none listed; `null` = not checked (markers missing, log unreadable, editor still
+  running; the reason is in `notes`). Saves at start-up or in the discard-quit are outside the markers.
+  `--strict-saves` turns an otherwise ok run with save failures, or unchecked, into `script_error`, exit 1, the
+  lines in `error`. Check each save's bool in the script first; this catches failed writes a script forgot to
+  check.
 - In the script: `vibeue.run_args()` is the `--args` dict; `vibeue.report(obj)` writes the run's report
   atomically (temp file, then rename), so the runner never reads half a file; the last report wins.
 - Exit codes: 0 ok, 1 the script raised, 2 timeout (the editor is killed, its log kept), 3 the editor crashed or

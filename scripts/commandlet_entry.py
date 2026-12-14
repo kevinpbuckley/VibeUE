@@ -82,6 +82,9 @@ def main():
     result_path = os.environ.get("VIBEUE_RUN_RESULT", "")
     script_path = os.environ.get("VIBEUE_RUN_SCRIPT", "")
     payload = {"ok": False, "result": None, "error": "", "script_s": None}
+    marker = os.environ.get("VIBEUE_RUN_MARKER", "")
+    if marker:   # bounds the script's part of the log, where the runner looks for save failures
+        unreal.log("{} script start".format(marker))
     started = time.monotonic()
     try:
         if not result_path or not script_path:
@@ -92,6 +95,8 @@ def main():
     except BaseException as exc:  # noqa: BLE001 (SystemExit too: the runner reports it, the commandlet still exits)
         payload["error"] = _user_traceback(exc)
     payload["script_s"] = round(time.monotonic() - started, 1)
+    if marker:
+        unreal.log("{} script end".format(marker))
     if result_path:
         try:
             _write(result_path, payload)
