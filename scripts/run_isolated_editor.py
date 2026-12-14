@@ -39,7 +39,8 @@ start" / "end"; to the end of the log when there is no end marker: the script qu
 interrupt) and lists in "save_failures" each LogSavePackage error there, plus its warnings that report a failed
 write ("Error saving ...", "Failed to move ..."), not its diagnostics. These cover failed writes (read-only or
 locked file, move, serialization); a save the engine refuses before writing (package not allowed to save, only
-partly loaded, asset not found) is not logged under LogSavePackage and not listed: check the bool for those.
+partly loaded, asset not found, or failing validation such as an illegal reference) is not logged under
+LogSavePackage and not listed: check the bool for those.
 [] = none listed; null = not checked (markers missing, start marker not logged, log unreadable, editor still
 running; the reason is in "notes"). With --strict-saves an otherwise ok run with save failures, or unchecked,
 is a script_error (exit 1). Saves made outside the script (start-up, the discard-quit) are not counted.
@@ -342,7 +343,8 @@ def _rmtree(path):
     return False
 
 
-LOG_PREFIX = r"(\[[^\]]*\]\[[^\]]*\])?"     # [time][frame], absent on some lines (e.g. very early ones)
+LOG_STAMP = r"\[[^\]]*\]\[[^\]]*\]"           # [time][frame]
+LOG_PREFIX = r"(" + LOG_STAMP + r")?"           # absent on some lines (e.g. very early ones)
 SAVE_FAILURE_LINE = re.compile(r"^" + LOG_PREFIX + r"LogSavePackage: (Error|Warning): (.*?)\s*$")
 SAVE_FAILURE_WARNINGS = ("Error saving ", "Failed to move ")
 
@@ -351,19 +353,19 @@ def save_failures_in_log(text, marker):
     """LogSavePackage failure lines between the "<marker> script start" and "... script end" records of a log.
 
     The markers must be whole LogPython records (what unreal.log writes), so a script printing the marker text
-    inside another message does not move them. Every LogSavePackage error counts; a warning only when it reports
-    a failed write (SAVE_FAILURE_WARNINGS), since the category also warns about recoverable things. When the start
-    record has a [time][frame] prefix, failure lines need one too, so a line inside a multi-line message does not
-    count. No end record: to the end of the text (the script quit the editor, or the run timed out or was
-    interrupted, so the kill or quit phase is included). No start record: None, as nothing can be said about the
-    script's saves (also when log categories are switched off and no record matches).
+    inside another message does not move them. Every LogSavePackage error counts; a warning only when it reports a
+    failed write (SAVE_FAILURE_WARNINGS), since the category also warns about recoverable things. When the start
+    record has a [time][frame] prefix, failure lines and the end record need one too, so a line inside a multi-line
+    message does not count. No end record: to the end of the text (the script quit the editor, or the run timed out
+    or was interrupted, so the kill or quit phase is included). No start record: None, as nothing can be said about
+    the script's saves (also when log categories are switched off and no record matches).
     """
-    record = r"^" + LOG_PREFIX + r"LogPython: " + re.escape(marker) + r" script {}\s*$"
-    start = re.search(record.format("start"), text, re.MULTILINE)
+    record = r"^{}LogPython: " + re.escape(marker) + r" script {}\s*$"
+    start = re.search(record.format(LOG_PREFIX, "start"), text, re.MULTILINE)
     if start is None:
         return None
-    end = re.compile(record.format("end"), re.MULTILINE).search(text, start.end())
     stamped = bool(start.group(1))
+    end = re.compile(record.format(LOG_STAMP if stamped else LOG_PREFIX, "end"), re.MULTILINE).search(text, start.end())
     failures = []
     for line in text[start.end():end.start() if end else len(text)].split("\n"):   # not splitlines: U+2028 etc.
         match = SAVE_FAILURE_LINE.match(line)
@@ -694,9 +696,10 @@ class Run(object):
 
     def _mark(self, url, what):
         """Log "<marker> script start|end", which bounds the script's part of editor.log for save_failures."""
-        # As patient as the script's own call: an editor busy just after start-up must not cost the check.
-        wait = max(30.0, self.args.timeout)
-        client = Client(url, timeout=wait, busy_wait=wait, project=self.userdir)
+        # unreal.log answers at once. A slow task in progress is a "busy" refusal, which the start marker waits out
+        # as long as the script's own call would; an editor that does not answer within 30 s is hung.
+        client = Client(url, timeout=30.0, busy_wait=max(30.0, self.args.timeout) if what == "start" else 30.0,
+                        project=self.userdir)
         source = "unreal.log({!r})".format("{} script {}".format(self.marker, what))
         t0 = time.monotonic()
         while True:
@@ -704,6 +707,9 @@ class Run(object):
                 text, is_error, _ = client.call_exact(vibeue_client.PYTHON_TOOLSET, "execute_python",
                                                       {"script": {"language": "Python", "content": source}})
             except ClientError as exc:
+                if what == "start" and exc.code == vibeue_client.EXIT_TIMEOUT:
+                    raise RunError("the editor did not answer within 30 s before the script was sent: {}".format(exc),
+                                   EXIT_TIMEOUT)
                 self._mark_failed(what, str(exc))
                 return
             # Python toolsets register a moment after the C++ ones (and after the readiness signal).
@@ -728,6 +734,10 @@ class Run(object):
         except OSError as exc:
             self.out["notes"].append("could not read {} for save failures: {}".format(self.log_path, exc))
             self.unchecked = "{} could not be read ({})".format(self.log_path, exc)
+        if self.out["save_failures"] is None and not self.unchecked:
+            self.unchecked = "this run's script markers are not in {} (log categories switched off?)".format(
+                self.log_path)
+            self.out["notes"].append("save failures not checked: " + self.unchecked)
         failures = self.out["save_failures"]
         if failures:
             self.out["notes"].append("{} save-failure log line(s) during the script; see save_failures".format(
@@ -838,8 +848,8 @@ def parse_args(argv):
     parser.add_argument("--gc", type=float, metavar="HOURS",
                         help="delete finished run folders older than HOURS (alone: only that)")
     parser.add_argument("--strict-saves", action="store_true",
-                        help="a run whose script logged a save failure (LogSavePackage) is a script_error, "
-                             "even when the script returned")
+                        help="a run whose script logged a save failure (LogSavePackage), or whose saves could not "
+                             "be checked, is a script_error, even when the script returned")
     parser.add_argument("--commandlet", action="store_true",
                         help="run the script in UnrealEditor-Cmd -run=pythonscript instead of a full editor: no MCP "
                              "server, no rendering, no editor tick; same script contract and output")

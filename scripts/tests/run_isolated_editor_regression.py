@@ -186,6 +186,10 @@ def scan_checks():
           scan(inner, "VibeUE run RUNID"))
     bare = "\n".join(line.split("]", 2)[-1].split(": ", 1)[-1] for line in _SCAN_LOG.splitlines())
     check("log scan: log categories switched off is unknown (None), not clean", None, scan(bare, "VibeUE run RUNID"))
+    fake_end = _SCAN_LOG.replace("[  3]LogFileManager", "[  2]LogPython: a message over two lines\n"
+                                 "LogPython: VibeUE run RUNID script end\n[2026.01.01-00.00.03:000][  3]LogFileManager")
+    check("log scan: an unstamped end marker inside a stamped log does not end the scan", _SCAN_EXPECTED,
+          scan(fake_end, "VibeUE run RUNID"))
 
 
 def save_checks(project, extra, folder, label, block):
@@ -205,10 +209,12 @@ def save_checks(project, extra, folder, label, block):
                                                         "--timeout", "300"], folder)
     check(label + " --strict-saves: script_error, exit 1", (1, "script_error"), (code, strict.get("status")))
     check(label + " --strict-saves: the error names the failed save", True, "PM_Save" in (strict.get("error") or ""))
+    check(label + " --strict-saves: test asset removed", True, (strict.get("result") or {}).get("removed"))
     code, clean = run(project, "savefail.py", extra + ["--args", "block=none", "--strict-saves", "--timeout", "300"],
                       folder)
     check(label + " clean save: ok under --strict-saves, save_failures empty", (0, True, []),
           (code, (clean.get("result") or {}).get("second"), clean.get("save_failures")))
+    check(label + " clean save: test asset removed", True, (clean.get("result") or {}).get("removed"))
 
 
 def commandlet_checks(project, priority, folder):
