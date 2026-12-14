@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import stat
+import types
 import uuid
 
 import unreal
@@ -126,18 +127,77 @@ def _call(fn):
         return None, exc
 
 
-def _expect_refused(results, name, call, untouched, refused, reason=None):
+def _expect_refused(results, name, call, untouched, refused, not_attempted, reason=None):
     """call() must raise PackageSaveRefused for exactly the `refused` names (each reason containing `reason`),
-    list every other name as not attempted, and leave every file in `untouched` exactly as it was."""
+    list exactly `not_attempted` as not attempted, write nothing, and leave every path in `untouched` (files or
+    absent files) exactly as it was."""
     before = _stamps(untouched)
     _, error = _call(call)
     res = getattr(error, "result", None) or {}
     got = res.get("refused", {})
+    unchanged = _stamps(untouched) == before
     ok = (type(error).__name__ == "PackageSaveRefused" and set(got) == set(refused)
           and (reason is None or all(reason in v for v in got.values()))
-          and not res.get("saved") and _stamps(untouched) == before)
-    _check(results, name, ok, {"error": repr(error), "result": res, "files_unchanged": _stamps(untouched) == before})
+          and res.get("not_attempted") == list(not_attempted) and not res.get("ok")
+          and not any(res.get(k) for k in ("saved", "deleted", "unchanged", "failed", "also_saved")) and unchanged)
+    _check(results, name, ok, {"error": repr(error), "result": res, "files_unchanged": unchanged})
     return res
+
+
+def _info(package):
+    return unreal.PythonTools.get_package_save_info(package)
+
+
+_INFO_FIELDS = ("package_name", "loaded", "dirty", "fully_loaded", "newly_created", "empty", "is_map", "filename",
+                "file_exists", "owner_package", "external_packages", "dirty_external_packages", "map_data_packages")
+
+
+def _fake_infos(overrides):
+    """A stand-in for vibeue._package_save_info: the engine's answer, with fields replaced per package
+    ({package: {field: value}}), to put the helper in states a blank project cannot reach (map build data, a
+    never-saved level, chains of dependencies). Returns (real, fake)."""
+    real = vibeue._package_save_info
+
+    def fake(name):
+        i = real(name)
+        changes = {k.lower(): v for k, v in overrides.items()}.get(str(i.package_name).lower())   # live
+        if not changes:
+            return i
+        out = types.SimpleNamespace(**{k: getattr(i, k) for k in _INFO_FIELDS})
+        for k, v in changes.items():
+            setattr(out, k, v)
+        return out
+    return real, fake
+
+
+def _on_later_calls(package, change):
+    """A stand-in for vibeue._package_save_info that answers truthfully for `package` the first time (the
+    request's validation) and then returns change(info) (the re-read just before its save). Returns (real, fake)."""
+    real, calls = vibeue._package_save_info, {"n": 0}
+
+    def fake(name):
+        i = real(name)
+        if str(i.package_name).lower() != package.lower():
+            return i
+        calls["n"] += 1
+        return i if calls["n"] == 1 else change(types.SimpleNamespace(**{k: getattr(i, k) for k in _INFO_FIELDS}))
+    return real, fake
+
+
+def _not_fully_loaded(i):
+    i.fully_loaded = False
+    return i
+
+
+def _raise(_info):
+    raise RuntimeError("injected engine error")
+
+
+def _with_writes(*packages):
+    def change(i):
+        i.dirty_external_packages = list(packages)
+        return i
+    return change
 
 
 async def run():
@@ -147,11 +207,33 @@ async def run():
     data, sibling, maps = base + "/Data", base + "_Sibling/Data", base + "/Maps"
     read_only = []
     patched = None
-    have_helper = hasattr(vibeue, "safe_save_packages")
-    _check(results, "vibeue.safe_save_packages exists", have_helper)
+    have_helper = hasattr(vibeue, "safe_save_packages") and hasattr(unreal.PythonTools, "get_package_save_info")
+    _check(results, "vibeue.safe_save_packages and PythonTools.get_package_save_info exist", have_helper)
     try:
         vibeue.require_no_pie("safe_save_packages regression")
         await asyncio.sleep(0)
+        temp_level = _world().get_outermost().get_name()     # the editor's startup level, a /Temp package
+        if have_helper:
+            cb = "/Feature/__ExternalActors__/ContentBundle/0A1B/Maps/L/0/AB/XYZ"   # mount stripped by the engine
+            for name, got, want in (
+                    ("root covers its folder, not a sibling prefix", vibeue._under_root("/Game/ToolKit/A",
+                                                                                         "/Game/Tool"), False),
+                    ("root does not cover itself", vibeue._under_root("/Game/Tool", "/Game/Tool"), False),
+                    ("ASCII-only case folding", vibeue._under_root("/Game/Stra\u00dfe/A", "/Game/Strasse"), False),
+                    ("case-insensitive", vibeue._under_root("/game/tool/A", "/Game/Tool"), True),
+                    ("external actor in scope through its path", vibeue._in_scope(
+                        "/Game/__ExternalActors__/Maps/L/0/AB/XYZ", "", ["/Game/Maps"]), True),
+                    ("another mount's actor is not in scope through its level",
+                     vibeue._in_scope(cb, "/Game/Maps/L", ["/Game/Maps"]), False),
+                    ("another mount's actor needs a root on that mount",
+                     vibeue._in_scope(cb, "/Game/Maps/L", ["/Feature/ContentBundle"]), True),
+                    ("same-mount Data Layer actor in scope through its level", vibeue._in_scope(
+                        "/Game/__ExternalActors__/EDL/0A1B/Game/Maps/L/0/AB/XYZ", "/Game/Maps/L", ["/Game/Maps"]),
+                     True),
+                    ("same-mount actor of a level outside the roots", vibeue._in_scope(
+                        "/Game/__ExternalActors__/EDL/0A1B/Game/Other/L/0/AB/XYZ", "/Game/Other/L", ["/Game/Maps"]),
+                     False)):
+                _check(results, "scope rule: " + name, got is want, got)
 
         # --- Fixtures saved once, so each later edit dirties a package that exists on disk.
         a = _new_physical_material(data, "PM_A", 0.11)
@@ -188,29 +270,45 @@ async def run():
             # --- Refusals write nothing at all, not even the valid packages of the same request.
             _set_friction(a, 0.41)
             _set_friction(out_of_root, 0.44)
-            res = _expect_refused(results, "pre-dirty package refused, nothing written",
-                                  lambda: save([a, other], roots=[base], before=before), [a, other], [other],
-                                  "already dirty")
-            _check(results, "refusal lists the valid package as not attempted", res.get("not_attempted") == [a], res)
+            _expect_refused(results, "pre-dirty package refused, nothing written",
+                            lambda: save([a, other], roots=[base], before=before), [a, other], [other], [a],
+                            "already dirty")
             _expect_refused(results, "sibling-prefix root refused, nothing written",
                             lambda: save([a, out_of_root], roots=[base], before=before), [a, out_of_root],
-                            [out_of_root], "outside roots")
+                            [out_of_root], [a], "outside roots")
             _expect_refused(results, "unknown package refused", lambda: save([data + "/PM_Missing"], roots=[base],
                                                                              before=before), [a],
-                            [data + "/PM_Missing"], "not loaded")
-            _expect_refused(results, "/Temp package refused", lambda: save(["/Temp/Untitled_1"], roots=[base],
-                                                                           before=before), [a], ["/Temp/Untitled_1"])
-            for name, kwargs, kind in (
-                    ("before=None", {"roots": [base], "before": None}, TypeError),
-                    ("before is a dirty_delta dict", {"roots": [base], "before": vibeue.dirty_delta(before)},
+                            [data + "/PM_Missing"], [], "not loaded")
+            malformed = ["None", maps + "/L_Nope.L_Nope:PersistentLevel.A",       # unloaded package
+                         a + ".Missing:" + "X" * 600 + "." + "Y" * 600,              # suffix past NAME_SIZE
+                         a + "\x00oops", a + "..oops",                              # NUL, empty name
+                         "/Game/" + "\U0001F600" * 600, "/Game/\ud800"]              # UTF-16 length, lone surrogate
+            _expect_refused(results, "malformed names and unresolved subobject paths refused, nothing loaded",
+                            lambda: save(malformed + [a], roots=[base], before=before), [a], malformed, [a])
+            dotted = _info(a + "." + a.rsplit("/", 1)[-1])
+            _check(results, "save info: invalid names answer not loaded, and nothing is loaded or created",
+                   not _info("None").loaded and not dotted.loaded and unreal.find_package(maps + "/L_Nope") is None,
+                   {"dotted_loaded": dotted.loaded})
+            _check(results, "fixture: the startup level is a loaded /Temp package",
+                   temp_level.startswith("/Temp/") and unreal.find_package(temp_level) is not None, temp_level)
+            _expect_refused(results, "loaded /Temp package refused as outside roots",
+                            lambda: save([temp_level, a], roots=[base], before=before), [a], [temp_level], [a],
+                            "outside roots")
+            for name, packages, kwargs, kind in (
+                    ("before=None", [a], {"roots": [base], "before": None}, TypeError),
+                    ("before is a dirty_delta dict", [a], {"roots": [base], "before": vibeue.dirty_delta(before)},
                      TypeError),
-                    ("roots is a string", {"roots": base, "before": before}, ValueError),
-                    ("empty roots", {"roots": [], "before": before}, ValueError),
-                    ("whole-mount root", {"roots": ["/Game"], "before": before}, ValueError),
-                    ("/Temp root", {"roots": ["/Temp/Stuff"], "before": before}, ValueError),
-                    ("external-folder root", {"roots": ["/Game/__ExternalActors__/X"], "before": before},
-                     ValueError)):
-                _, error = _call(lambda: save([a], **kwargs))
+                    ("before holds a non-name", [a], {"roots": [base], "before": {"PM_A"}}, ValueError),
+                    ("roots is a string", [a], {"roots": base, "before": before}, ValueError),
+                    ("empty roots", [a], {"roots": [], "before": before}, ValueError),
+                    ("whole-mount root", [a], {"roots": ["/Game"], "before": before}, ValueError),
+                    ("/Temp root", [a], {"roots": ["/Temp/Stuff"], "before": before}, ValueError),
+                    ("external-folder root", [a], {"roots": ["/Game/__ExternalActors__/X"], "before": before},
+                     ValueError),
+                    ("packages is a dirty_delta dict", vibeue.dirty_delta(before), {"roots": [base], "before": before},
+                     TypeError),
+                    ("empty packages", [], {"roots": [base], "before": before}, ValueError)):
+                _, error = _call(lambda: save(packages, **kwargs))
                 _check(results, "argument check: " + name, type(error) is kind and _dirty(a), repr(error))
             _check(results, "refusals left the targets dirty", _dirty(a) and _dirty(other) and _dirty(out_of_root))
 
@@ -231,6 +329,29 @@ async def run():
                    error is None and result.get("saved") == [b] and _stamp(b) != stamp_b and not _dirty(b),
                    {"result": result, "error": repr(error)})
             results["expect"][b] = 0.43
+
+            # --- Other input forms: one string, a loaded object, duplicates in any spelling, several roots.
+            before = vibeue.dirty_snapshot()
+            _set_friction(a, 0.45)
+            result, error = _call(lambda: save([a, a.lower(), unreal.EditorAssetLibrary.load_asset(a)],
+                                               roots=[base + "_Sibling", base], before=before))
+            _check(results, "object, duplicates and several roots: saved once", error is None
+                   and result.get("saved") == [a] and not _dirty(a), {"result": result, "error": repr(error)})
+            result, error = _call(lambda: save(b, roots=[base], before=before))
+            _check(results, "one string, clean: unchanged", error is None and result.get("unchanged") == [b],
+                   {"result": result, "error": repr(error)})
+            results["expect"][a] = 0.45
+
+            # --- A package created in this session and never saved.
+            before = vibeue.dirty_snapshot()
+            fresh = _new_physical_material(data, "PM_F", 0.18)
+            _check(results, "engine: a new package reports newly_created", _info(fresh).newly_created
+                   and not _info(fresh).file_exists)
+            result, error = _call(lambda: save([fresh], roots=[base], before=before))
+            _check(results, "never-saved package: saved and on disk", error is None
+                   and result.get("saved") == [fresh] and _file(fresh) is not None,
+                   {"result": result, "error": repr(error)})
+            results["expect"][fresh] = 0.18
 
             # --- A later save fails: the earlier one stays on disk and both are named.
             c = _new_physical_material(data, "PM_C", 0.15)
@@ -278,6 +399,65 @@ async def run():
             read_only.remove(d)
             _save_now([d, e])
 
+            # --- Plans the engine could produce (through the vibeue._package_save_info seam).
+            before = vibeue.dirty_snapshot()
+            _set_friction(b, 0.71)
+            _set_friction(c, 0.72)
+            patched, vibeue._package_save_info = _fake_infos({b: {"dirty_external_packages": [c]},
+                                                              c: {"dirty_external_packages": [b]}})
+            _expect_refused(results, "dependency cycle refused", lambda: save([b, c], roots=[base], before=before),
+                            [b, c], [b, c], [], "cycle")
+            vibeue._package_save_info = patched
+            patched, vibeue._package_save_info = _fake_infos({b: {"dirty_external_packages": [d]},
+                                                              d: {"dirty_external_packages": [other]}})
+            _expect_refused(results, "a dependency's own unlisted write refuses the request",
+                            lambda: save([b, d], roots=[base], before=before), [b, d, other], [d], [b], "did not list")
+            vibeue._package_save_info = patched
+            patched, vibeue._package_save_info = _fake_infos({b: {"fully_loaded": False}})
+            _expect_refused(results, "partly loaded package refused", lambda: save([b], roots=[base], before=before),
+                            [b], [b], [], "partly loaded")
+            vibeue._package_save_info = patched
+            # The write set is read again just before each save: a change stops the run before that save.
+            stamp_b, stamp_c = _stamp(b), _stamp(c)
+            patched, vibeue._package_save_info = _on_later_calls(c, _with_writes(other))
+            _, error = _call(lambda: save([b, c], roots=[base], before=before))
+            vibeue._package_save_info = patched
+            res = getattr(error, "result", {}) or {}
+            _check(results, "write set that changes before the save stops the run there",
+                   type(error).__name__ == "PackageSaveFailed" and res.get("saved") == [b]
+                   and res.get("failed") == [c] and "would now also write" in res.get("errors", {}).get(c, "")
+                   and _stamp(b) != stamp_b and _stamp(c) == stamp_c and _dirty(c), res)
+            # An engine call that raises mid-run still gives the per-package result.
+            _set_friction(b, 0.73)
+            patched, vibeue._package_save_info = _on_later_calls(b, _raise)
+            _, error = _call(lambda: save([b, c], roots=[base], before=before))
+            vibeue._package_save_info = patched
+            patched = None
+            res = getattr(error, "result", {}) or {}
+            _check(results, "engine error mid-run: PackageSaveFailed with the result",
+                   type(error).__name__ == "PackageSaveFailed" and res.get("failed") == [b]
+                   and "injected" in res.get("errors", {}).get(b, "") and res.get("not_attempted") == [c]
+                   and _dirty(b) and _dirty(c), res)
+            _save_now([b, c])
+            # Just before its save, a package is partly loaded, or its save would write a listed package that was
+            # not part of the validated plan (clean C, never checked): the run stops before writing it.
+            _set_friction(b, 0.74)
+            for label, change, reason in (("partly loaded", _not_fully_loaded, "partly loaded"),
+                                          ("new dependency on a listed clean package", _with_writes(c),
+                                           "outside the validated plan")):
+                stamp_b, stamp_c = _stamp(b), _stamp(c)
+                patched, vibeue._package_save_info = _on_later_calls(b, change)
+                _, error = _call(lambda: save([b, c], roots=[base], before=before))
+                vibeue._package_save_info = patched
+                patched = None
+                res = getattr(error, "result", {}) or {}
+                _check(results, "re-read before save: " + label + " stops the run",
+                       type(error).__name__ == "PackageSaveFailed" and res.get("failed") == [b]
+                       and reason in res.get("errors", {}).get(b, "") and res.get("not_attempted") == [c]
+                       and _stamp(b) == stamp_b and _stamp(c) == stamp_c and _dirty(b), res)
+            _save_now([b])
+            results["expect"][b], results["expect"][c] = 0.74, 0.72
+
         # --- World Partition: external actor and actor folder packages.
         level = maps + "/L_Save"
         vibeue.safe_new_level(level, partitioned=True)
@@ -287,6 +467,12 @@ async def run():
         mine.set_folder_path("SaveTest")
         mine_pkg, theirs_pkg = _actor_package(mine), _actor_package(theirs)
         _check(results, "actors are external packages", "/__ExternalActors__/" in mine_pkg, mine_pkg)
+        if have_helper:
+            level_info, mine_info = _info(level), _info(mine_pkg)
+            _check(results, "engine: save info lists the level's external packages and the actor's owner",
+                   level_info.is_map and {mine_pkg, theirs_pkg} <= set(level_info.external_packages)
+                   and str(mine_info.owner_package) == level and not mine_info.is_map,
+                   {"level_externals": list(level_info.external_packages), "owner": str(mine_info.owner_package)})
         _save_now([level] + _externals(vibeue.dirty_snapshot(), level))
 
         # --- engine: saving the map also saves another actor's dirty external package.
@@ -312,7 +498,7 @@ async def run():
             _check(results, "actor folder package dirtied under __ExternalObjects__", bool(folders), dirty_ext)
             _expect_refused(results, "map save that would sweep an undeclared dirty actor is refused",
                             lambda: save([level] + dirty_ext, roots=[base], before=before),
-                            [level, theirs_pkg] + [p for p in dirty_ext if _file(p)], [level], theirs_pkg)
+                            [level, theirs_pkg] + dirty_ext, [level], dirty_ext, theirs_pkg)
             stamp_theirs = _stamp(theirs_pkg)
             result = save(dirty_ext, roots=[base], before=before)
             _check(results, "external packages alone save; the other actor stays dirty and untouched",
@@ -321,18 +507,68 @@ async def run():
                    {"result": result, "theirs_dirty": _dirty(theirs_pkg)})
             results["expect"]["external"] = dirty_ext
 
-            # --- Backstop: with the pre-write sweep check switched off, the post-save check still names the
-            # unlisted package the engine wrote and fails the call.
-            patched = vibeue._swept_by
-            vibeue._swept_by = lambda *args: []
-            _, error = _call(lambda: save([level], roots=[base], before=before))
-            vibeue._swept_by = patched
+            # --- Backstop: with the engine's external packages hidden from the pre-write check, the check after
+            # each save names the unlisted package the engine wrote and stops before the next listed package.
+            later = _new_physical_material(data, "PM_G", 0.19)
+            patched, vibeue._package_save_info = _fake_infos(
+                {level: {"external_packages": [], "dirty_external_packages": []}})
+            _, error = _call(lambda: save([level, later], roots=[base], before=before))
+            vibeue._package_save_info = patched
             patched = None
             res = getattr(error, "result", {}) or {}
-            _check(results, "backstop: also_saved names a package swept in by the engine",
+            _check(results, "backstop: also_saved names the swept actor and stops the run",
                    type(error).__name__ == "PackageSaveFailed" and res.get("saved") == [level]
-                   and res.get("also_saved") == [theirs_pkg] and not _dirty(theirs_pkg),
+                   and res.get("also_saved") == [theirs_pkg] and res.get("not_attempted") == [later]
+                   and not _dirty(theirs_pkg) and _dirty(later) and _file(later) is None,
                    {"error": repr(error), "result": res})
+
+            # --- Map build data (faked: a blank project has no lighting build). The level's save would rewrite
+            # PM_B as its build data, so an unlisted PM_B refuses the save.
+            fakes = {level: {"map_data_packages": [b]}}
+            patched, vibeue._package_save_info = _fake_infos(fakes)
+            before = vibeue.dirty_snapshot()
+            _world().get_world_settings().set_editor_property("kill_z", -22222.0)
+            _expect_refused(results, "unlisted (clean) map build data refuses the map save",
+                            lambda: save([level], roots=[base], before=before), [level, b], [level], [],
+                            "map build data")
+            # Listed but read-only: it is saved first, on its own, and its failure stops the run before the map.
+            _read_only(b, True)
+            read_only.append(b)
+            stamp_level, stamp_b = _stamp(level), _stamp(b)
+            _, error = _call(lambda: save([level, b], roots=[base], before=before))
+            res = getattr(error, "result", {}) or {}
+            _check(results, "listed build data fails first: map not attempted, nothing written",
+                   type(error).__name__ == "PackageSaveFailed" and res.get("failed") == [b]
+                   and res.get("not_attempted") == [level] and _dirty(level) and _stamp(level) == stamp_level
+                   and _stamp(b) == stamp_b, res)
+            _read_only(b, False)
+            read_only.remove(b)
+            # Two dependencies of one save keep the order they were listed in (not alphabetical).
+            fakes[level] = {"map_data_packages": [b, c]}
+            result, error = _call(lambda: save([level, c, b], roots=[base], before=before))
+            _check(results, "sibling dependencies saved in the order listed, before the map",
+                   error is None and result.get("saved") == [c, b, level], {"result": result, "error": repr(error)})
+            _world().get_world_settings().set_editor_property("kill_z", -22223.0)
+            fakes[level] = {"map_data_packages": [b]}
+            stamp_b = _stamp(b)
+            # A chain: the level writes PM_B, PM_B's save writes PM_C. Clean PM_B and PM_C are saved, deepest first.
+            fakes[b] = {"dirty_external_packages": [c]}
+            stamp_c = _stamp(c)
+            result, error = _call(lambda: save([level, b, c], roots=[base], before=before))
+            _check(results, "dependency chain saved deepest first, clean dependencies written",
+                   error is None and result.get("saved") == [c, b, level] and _stamp(c) != stamp_c
+                   and _stamp(b) != stamp_b and not _dirty(level), {"result": result, "error": repr(error)})
+            # A never-saved level writes ALL its external packages, clean ones included.
+            vibeue._package_save_info = patched
+            patched, vibeue._package_save_info = _fake_infos({level: {"newly_created": True}})
+            before = vibeue.dirty_snapshot()
+            _world().get_world_settings().set_editor_property("kill_z", -33333.0)
+            _expect_refused(results, "never-saved level with clean external packages is refused",
+                            lambda: save([level], roots=[base], before=before), [level, mine_pkg], [level], [],
+                            "never-saved")
+            vibeue._package_save_info = patched
+            patched = None
+            _save_now([level])
 
             # --- The main path: map, its external actor and a new actor folder in one call, map saved last.
             before = vibeue.dirty_snapshot()
@@ -341,21 +577,51 @@ async def run():
             folder_last.set_folder_path("SaveTest/Last")
             _world().get_world_settings().set_editor_property("kill_z", -54321.0)
             dirtied = vibeue.dirty_delta(before)["dirtied"]
-            result, error = _call(lambda: save([level] + _externals(dirtied, level), roots=[base], before=before))
+            folder_pkgs = [p for p in _externals(dirtied, level) if "/__ExternalObjects__/" in p]
+            request = [level, mine, folder_last.get_path_name()] + folder_pkgs    # objects and an actor's path
+            result, error = _call(lambda: save(request, roots=[base], before=before))
             saved = (result or {}).get("saved", [])
-            _check(results, "map and its external packages in one call, map last",
-                   error is None and sorted(saved) == sorted(dirtied) and saved[-1] == level
-                   and not any(_dirty(p) for p in dirtied), {"result": result, "error": repr(error)})
+            expected = {level, mine_pkg, _actor_package(folder_last)} | set(folder_pkgs)
+            _check(results, "map, actors (as object and path) and folder in one call, map last",
+                   error is None and set(saved) == expected == set(dirtied) and bool(folder_pkgs)
+                   and saved[-1] == level and not any(_dirty(p) for p in dirtied),
+                   {"result": result, "error": repr(error), "dirtied": dirtied})
             results["expect"]["external"] = sorted(set(results["expect"]["external"]) | set(_externals(dirtied,
                                                                                                     level)))
+            results["expect"]["actors"] = sorted({mine_pkg, _actor_package(folder_last)})
             results["expect"]["map"] = level
             results["expect"]["kill_z"] = -54321.0
+
+            # --- A deleted actor: its now-empty package is saved by deleting its file.
+            before = vibeue.dirty_snapshot()
+            doomed = _actor_package(folder_new)
+            had_file = _file(doomed) is not None
+            eas.destroy_actor(folder_new)
+            info = _info(doomed)
+            result, error = _call(lambda: save([doomed], roots=[base], before=before))
+            _check(results, "deleted actor: still owned by its level, reported deleted, file gone",
+                   had_file and info.empty and str(info.owner_package) == level and error is None
+                   and result.get("deleted") == [doomed] and _file(doomed) is None,
+                   {"result": result, "error": repr(error), "empty": info.empty, "owner": str(info.owner_package)})
+            results["expect"]["external"] = [p for p in results["expect"]["external"] if p != doomed]
+            results["expect"]["deleted"] = [doomed]
+
+            # --- A deleted actor whose file is already gone: nothing to delete, refused.
+            gone = eas.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(0, 500, 0))
+            gone_pkg = _actor_package(gone)
+            _save_now([level, gone_pkg])
+            before = vibeue.dirty_snapshot()
+            eas.destroy_actor(gone)
+            os.remove(_file(gone_pkg))
+            _expect_refused(results, "deleted actor with its file already gone is refused",
+                            lambda: save([gone_pkg], roots=[base], before=before), [gone_pkg], [gone_pkg], [],
+                            "no file on disk")
         await asyncio.sleep(0)
     except Exception as exc:   # noqa: BLE001 - report, then clean up
         _check(results, "no exception", False, repr(exc))
     finally:
         if patched is not None:
-            vibeue._swept_by = patched
+            vibeue._package_save_info = patched
         for p in read_only:
             if _file(p):
                 _read_only(p, False)
@@ -382,6 +648,14 @@ def verify_reload(base, expect):
            classes)
     _check(results, "registry finds ActorFolder packages",
            sum("ActorFolder" in v for v in classes.values()) >= 2, classes)
+    actors = {p: [str(x.asset_class_path.asset_name) for x in
+                  registry.get_assets_by_package_name(p, include_only_on_disk_assets=True)]
+              for p in expect.get("actors", [])}
+    _check(results, "registry has the spawned actors", bool(actors)
+           and all(v == ["StaticMeshActor"] for v in actors.values()), actors)
+    gone = {p: len(registry.get_assets_by_package_name(p, include_only_on_disk_assets=True))
+            for p in expect.get("deleted", [])}
+    _check(results, "deleted actor is not in the registry", bool(gone) and not any(gone.values()), gone)
     if expect.get("map"):
         world = unreal.EditorAssetLibrary.load_asset(expect["map"])
         kill_z = world.get_world_settings().get_editor_property("kill_z") if world else None
@@ -402,4 +676,10 @@ def cleanup(base):
             for f in files:
                 os.chmod(os.path.join(dirpath, f), stat.S_IREAD | stat.S_IWRITE)
         shutil.rmtree(path, ignore_errors=True)
+    for parent in ["/Game/VibeUETests", "/Game/__ExternalActors__/VibeUETests", "/Game/__ExternalObjects__/VibeUETests",
+                   "/Game/__ExternalActors__", "/Game/__ExternalObjects__"]:
+        try:
+            os.rmdir(_disk(parent))   # only when empty: other runs' folders stay
+        except OSError:
+            pass
     return not any(os.path.exists(_disk(f)) for f in folders)

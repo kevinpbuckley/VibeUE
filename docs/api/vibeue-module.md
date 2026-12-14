@@ -161,8 +161,8 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
 - dirty_snapshot() / dirty_delta() — bracket an audit to see which packages it dirtied.
 - safe_save_packages(packages, roots=..., before=...) — save exactly the listed packages, one at a time and
   checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
-  save would also write an unlisted dirty package (a level's external actors); names what was saved when a
-  later save fails.
+  save would also write a package not listed (external actors, map build data; asked of the engine through
+  PythonTools.get_package_save_info); names what was saved when a later save fails.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -1277,38 +1277,58 @@ Save exactly the packages you name, check each save, and refuse anything that wo
 
 The engine's batch saves (EditorLoadingAndSavingUtils.save_packages, EditorAssetLibrary.save_loaded_assets)
 answer ONE bool: when a later package fails, the earlier ones are already on disk and nothing says which.
-Saving a level that uses external actors (World Partition, one file per actor) also saves EVERY dirty package
-of that level under __ExternalActors__ / __ExternalObjects__, including actors someone else edited, and
-rewrites its _BuiltData. dirty_delta() cannot see a second edit to a package that was already dirty. So:
+Saving a package also saves its dirty external packages: for a World Partition level, every dirty actor and
+actor folder, including actors someone else edited; for a never-saved package, all of them, dirty or not. A
+level's save also rewrites its map build data even when that is clean. And dirty_delta() cannot see a second
+edit to a package that was already dirty. So:
 
-1. The WHOLE request is validated before the first write. PackageSaveRefused (nothing written) when a
-   package is not loaded, is outside `roots`, was already dirty in `before` (it may hold someone else's
-   unsaved edits), or would also write a dirty package you did not list (see the external folders above).
-2. Packages are saved one at a time: external actor / object packages first, then the rest in the order
-   given (so a level's save finds its listed actors already saved). Each save must return True and leave its
-   package clean. A listed package that is clean is not written: "unchanged" with a warning when it was
-   already clean at the start (already saved, or the edit never marked it dirty: use modify() or
-   set_array_prop()); "saved" when an earlier save in the same call wrote it.
-3. The first failure stops the run with PackageSaveFailed. Packages saved before it STAY saved (no
-   rollback, no retry). A save that also cleaned an unlisted dirty package raises PackageSaveFailed too.
+1. The WHOLE request is validated before the first write. PackageSaveRefused (nothing written) when a name is
+   not a package, a package is not loaded (or only partly loaded: its save would load the rest first, so
+   what it writes cannot be known), is outside `roots`, was already dirty in `before` (it may hold someone
+   else's unsaved edits), is empty and was never saved (nothing to write: discard it), or a save the request
+   makes would also write a package you did not list, or the request's dependencies form a cycle.
+   What a save writes comes from the engine (unreal.PythonTools.get_package_save_info): external packages,
+   External Data Layer and Content Bundle actors included, and map build data.
+2. Packages are saved one at a time, each checked, a package before any listed package whose save writes it
+   (otherwise in the order given). Just before each save the package is read again; if it is now partly
+   loaded or would write a package outside the validated plan, the run stops there. A save must return
+   True, leave the package clean and leave its file on disk. A listed package that another listed save
+   writes is saved on its own first, even when it is clean (so map build data you list is written twice).
+   An empty package (a deleted actor's) is saved by deleting its file: "deleted", checked by the file being
+   gone. A listed package that is clean and that no listed save writes is not written: "unchanged", with a
+   warning (already saved, or the edit never marked it dirty: use modify() or set_array_prop()).
 
-packages: package names ('/Game/Tool/DA_X'), object paths ('/Game/Tool/DA_X.DA_X') or loaded objects. For a
-    level with external actors, list the external actor and actor folder packages you changed as well
-    (dirty_delta(before)["dirtied"] lists them); they are scoped by the level's folder.
-roots: folders the save may write in, e.g. ['/Game/Tool']. '/Game/Tool' does not cover '/Game/ToolKit'; a
-    whole mount ('/Game') and /Temp, /Script, /Memory are refused (ValueError).
-before: the dirty_snapshot() taken BEFORE your edits (a set of package names; TypeError otherwise). After a
+3. The first failure stops the run with PackageSaveFailed. Packages saved before it STAY saved (no rollback,
+   no retry); a later package whose state cannot be told apart from a write is listed in "failed" with the
+   reason in "errors". A save that also saved an unlisted dirty package stops the run the same way
+   ("also_saved"); an unlisted package that was clean cannot be seen this way, which is why step 1 refuses
+   such saves.
+
+packages: package names ('/Game/Tool/DA_X'), object paths ('/Game/Tool/DA_X.DA_X') or loaded objects; one or
+    a list. For a level with external actors, list the actor and actor folder packages you changed too
+    (dirty_delta(before)["dirtied"] lists them); they are in scope through their level's folder when they
+    are on the level's mount. External packages on another mount (a plugin's Content Bundle or External Data
+    Layer actors) need a root on that mount, e.g. '/MyPlugin/ContentBundle'.
+roots: list of folders the save may write in, e.g. ['/Game/Tool']. '/Game/Tool' covers '/Game/Tool/A', not
+    '/Game/ToolKit/A' or '/Game/Tool' itself. A whole mount ('/Game'), /Temp, /Script, /Memory, /Config and
+    __ExternalActors__ / __ExternalObjects__ folders are refused (ValueError).
+before: the names of the packages that were dirty BEFORE your edits: a set (or list/tuple). Take it with
+    set(unreal.PythonTools.get_dirty_packages(True)), the same enumeration this helper uses (dirty_snapshot()
+    skips packages whose names it cannot read, which would make someone else's package look like yours). After a
     PackageSaveFailed, retry with the SAME `before`: a fresh snapshot counts your own unsaved packages as
     someone else's. A package that was already dirty when your work began (for example one the engine
-    dirtied while loading a map) cannot be saved through this helper; save or discard it first.
+    dirtied while loading a level) cannot be saved through this helper; save or discard it first.
 
-Returns {"ok": True, "saved": [...], "unchanged": [...], "failed": [], "errors": {}, "not_attempted": [],
-"refused": {}, "also_saved": []}; the exceptions carry the same dict as `.result`. "refused" and "errors" map
-package names to reasons. "also_saved" lists unlisted packages that were dirty (as dirty_snapshot() sees
-them) before the saves and clean after. Names in the result use the engine's spelling of each package.
+Raises PIEActiveError while PIE runs, TypeError / ValueError for malformed arguments (an empty `packages`
+included), PackageSaveRefused / PackageSaveFailed (both PackageSaveError) otherwise.
+
+Returns {"ok": True, "saved": [...], "deleted": [...], "unchanged": [...], "failed": [], "errors": {},
+"not_attempted": [], "refused": {}, "also_saved": []}; the exceptions carry the same dict as `.result`.
+"refused" and "errors" map package names to reasons. Names use the engine's spelling. Each package is its own
+engine save (and source-control checkout), which is slower than one batch save.
 
 Example:
-    before = vibeue.dirty_snapshot()
+    before = set(unreal.PythonTools.get_dirty_packages(True))
     # ... create or edit assets under /Game/MyTool ...
     out = vibeue.safe_save_packages(vibeue.dirty_delta(before)["dirtied"], roots=["/Game/MyTool"],
                                     before=before)
