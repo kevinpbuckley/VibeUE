@@ -1363,30 +1363,32 @@ public:
 	// ============================================================================
 
 	/**
-	 * Set preview playback time in the Animation Editor.
+	 * Move the Animation Editor's preview to a time and pause it there (a scrub).
+	 * Opens the asset's Animation Editor first when none shows it.
 	 *
 	 * @param AnimPath - Path to the animation asset
-	 * @param Time - Time in seconds
-	 * @return True if successful
+	 * @param Time - Time in seconds, 0 to the play length
+	 * @return True once the preview is at Time; false when the asset, the time or the editor preview is invalid
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Animation|Editor")
 	static bool SetPreviewTime(const FString& AnimPath, float Time);
 
 	/**
-	 * Start preview playback in the Animation Editor.
+	 * Start preview playback in the Animation Editor, from the current time (from the start when a non-looping
+	 * preview sits at its end). Opens the asset's Animation Editor first when none shows it.
 	 *
 	 * @param AnimPath - Path to the animation asset
 	 * @param bLoop - Whether to loop playback
-	 * @return True if successful
+	 * @return True once the preview is playing; false when the asset or the editor preview is invalid
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Animation|Editor")
 	static bool PlayPreview(const FString& AnimPath, bool bLoop = false);
 
 	/**
-	 * Stop preview playback in the Animation Editor.
+	 * Pause preview playback in the Animation Editor, keeping the current pose. Never opens an editor.
 	 *
 	 * @param AnimPath - Path to the animation asset
-	 * @return True if successful
+	 * @return True once no preview of the asset is playing (also when no editor shows it); false when the asset is invalid
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Animation|Editor")
 	static bool StopPreview(const FString& AnimPath);
