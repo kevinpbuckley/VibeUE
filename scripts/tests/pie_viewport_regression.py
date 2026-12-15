@@ -10,7 +10,7 @@ that can play, e.g. --map /Engine/Maps/Templates/Template_Default):
 
 With -RenderOffscreen the screen Slate places windows on is virtual and r.SetRes in size, and a new PIE window
 that exceeds it is clamped to it. A newly started editor holds the ini's 1280x720, so its first 2560x1440 window
-came out 1280x720 (a 1274x682 viewport); the engine then sets r.SetRes to each window's client size, so a window
+came out 1280x720 (a 1274x682 viewport); the engine then sets r.SetRes to each window's requested size, so a window
 larger than the last one was clamped too. pie_session() now raises r.SetRes to hold the window and its
 frame first, records the measured viewport, notes a smaller one, and with min_viewport raises on it.
 
@@ -114,6 +114,10 @@ async def _checks(results):
            _attempt(lambda: vibeue._viewport_meets((1274, 682), (2400, 0))))
     _check(results, "rule: r.SetRes 1280x720wf reads as 1280x720", (1280, 720),
            _attempt(lambda: vibeue._parse_setres("1280x720wf")))
+    _check(results, "rule: r.SetRes 3840X2160w reads as 3840x2160", (3840, 2160),
+           _attempt(lambda: vibeue._parse_setres("3840X2160w")))
+    _check(results, "rule: r.SetRes '', '1280 x 720' and '1280x720 -x' are not read", [None, None, None],
+           [_attempt(lambda: vibeue._parse_setres(v)) for v in ("", "1280 x 720", "1280x720 -x")])
     for bad in ((-1, 0), (1.5, 0), (float("inf"), 0), (True, 0), "1280x720", (1280,)):
         made = str(_attempt(lambda: vibeue.PieSession(640, 360, min_viewport=bad)))
         _check(results, "min_viewport {!r}: ValueError when made, before PIE".format(bad), ["ValueError", None],
@@ -147,7 +151,8 @@ async def _checks(results):
 
     # min_viewport: met, then not met (the session is undone and the error says why).
     seen, measured, error = await _session(1280, 720, min_viewport=(1270, 710))
-    _check(results, "min_viewport met: no error", None, error)
+    _check(results, "min_viewport met: about 1280x720, no error", [True, None, measured],
+           [_about(measured, 1280, 720), error, measured])
     window_before = _window_values()
     seen, measured, error = await _session(640, 360, min_viewport=(1280, 0))
     _check(results, "min_viewport not met: RuntimeError naming min_viewport", True,

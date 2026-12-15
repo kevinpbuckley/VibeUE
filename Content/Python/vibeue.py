@@ -2934,15 +2934,16 @@ def _min_viewport(value):
 def _rendering_offscreen() -> bool:
     """Whether this editor runs with -RenderOffscreen (Slate's null application, no real display)."""
     try:
-        line = unreal.SystemLibrary.get_command_line()
+        line = unreal.SystemLibrary.get_command_line() or ""
     except Exception:
         return False
     return re.search(r"(^|\s)-renderoffscreen(\s|$)", line, re.IGNORECASE) is not None
 
 
 def _parse_setres(text):
-    """(width, height) from an r.SetRes value such as "1280x720wf", or None."""
-    match = re.match(r"\s*(\d+)\s*x\s*(\d+)", text or "")
+    """(width, height) from an r.SetRes value of the form WIDTHxHEIGHT plus mode letters ("1280x720wf",
+    "3840X2160w"), or None for anything else (such a value is left alone, never written back)."""
+    match = re.fullmatch(r"(\d+)x(\d+)[a-z]*", (text or "").strip(), re.IGNORECASE)
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
@@ -2952,7 +2953,7 @@ def _fit_offscreen_display(width: int, height: int):
     There, the display Slate places windows on is r.SetRes in size (NullApplication.cpp) and a new PIE
     window larger than it is clamped to it (SWindow SaneWindowPlacement). A newly started editor holds the
     ini's 1280x720, so a larger first PIE window came out 1280x720 (a 1274x682 viewport); the engine then
-    sets r.SetRes to each window's client size, so a later, larger window was clamped again.
+    sets r.SetRes to each window's size from the play settings, so a later, larger window was clamped again.
     r.SetRes is only raised (never lowered), to the window plus its frame, at the priority the ini value
     has (SystemSettingsIni), as the engine's own write keeps it. Returns (value before, value written,
     note): nothing written when the display is already large enough or the editor renders on screen."""
@@ -2961,15 +2962,17 @@ def _fit_offscreen_display(width: int, height: int):
     need = (int(width) + _WINDOW_FRAME_PX, int(height) + _WINDOW_FRAME_PX)
     before = unreal.SystemLibrary.get_console_variable_string_value("r.SetRes")
     have = _parse_setres(before)
-    if have is not None and have[0] >= need[0] and have[1] >= need[1]:
+    if have is None:
+        return None, None, ("r.SetRes is {!r}, not WIDTHxHEIGHT: left alone, so with -RenderOffscreen the PIE "
+                            "window may be clamped to it".format(before))
+    if have[0] >= need[0] and have[1] >= need[1]:
         return None, None, None
-    if have is not None:
-        need = (max(need[0], have[0]), max(need[1], have[1]))
+    need = (max(need[0], have[0]), max(need[1], have[1]))
     want = "{}x{}w".format(need[0], need[1])
     unreal.SystemLibrary.execute_console_command(None, "SetCVar r.SetRes {} -setby=SystemSettingsIni".format(want))
     now = unreal.SystemLibrary.get_console_variable_string_value("r.SetRes")
     if now.lower() == want:
-        return before, want, None
+        return before.strip(), want, None
     return None, None, ("r.SetRes stays {} (set at a higher priority than the ini): with -RenderOffscreen the PIE "
                         "window is clamped to that size".format(now))
 
@@ -3048,7 +3051,7 @@ class PieSession(object):
 
     def _restore_offscreen_display(self):
         """Put r.SetRes back while it still holds the value written here: no PIE window opened (one that opens
-        sets r.SetRes to its own client size, which never equals the window plus its frame)."""
+        sets r.SetRes to its window size from the play settings, which never equals the window plus its frame)."""
         written, self._setres_written = self._setres_written, None
         if written is None:
             return
@@ -3075,7 +3078,11 @@ class PieSession(object):
             if not server:
                 return _game_viewport_size(world)
             # A dedicated server has no viewport: the first client world that has one (any mount, not only /Game).
-            for other in unreal.EditorLevelLibrary.get_pie_worlds(False):
+            try:
+                others = list(unreal.EditorLevelLibrary.get_pie_worlds(False))
+            except Exception:
+                return None
+            for other in others:
                 if other is None:
                     continue
                 size = _game_viewport_size(other)
