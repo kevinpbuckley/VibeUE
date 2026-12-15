@@ -1264,6 +1264,8 @@ public:
 	 * the bounding box and the vertices. bKeepHandEdits = true imports anyway but keeps the landscape's
 	 * height at exactly those vertices (a merge). The compare reads the edit layer the import writes into
 	 * and never dirties the map. With no ExpectedBaseline the import behaves as it always did.
+	 * For a landscape in the persistent level of a World Partition world, every streaming proxy must be loaded;
+	 * otherwise it writes nothing and names how many are not.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param FilePath - Absolute path to the heightmap file
@@ -1284,7 +1286,9 @@ public:
 	 *
 	 * The file (16-bit PNG, or a RAW whose size is unambiguous) holds the rectangle's heights: its
 	 * width x height in vertices is written with its first pixel at landscape vertex (StartX, StartY),
-	 * the indices get_height_in_region uses. The rectangle must lie inside the landscape.
+	 * the indices get_height_in_region uses. The rectangle must lie inside the landscape and, in World
+	 * Partition (persistent level), every proxy it touches must be loaded (otherwise nothing is written); with
+	 * an ExpectedBaseline, which is a whole-landscape file, every proxy of the landscape must be loaded.
 	 * ExpectedBaseline / bKeepHandEdits work as in ImportHeightmap (the baseline is a FULL-size file;
 	 * only the vertices inside the rectangle are compared, since nothing else is written).
 	 *
@@ -1313,6 +1317,8 @@ public:
 	 * reports every vertex whose 16-bit height differs from the file: count, bounding box, largest difference
 	 * and the vertices themselves. Use it to see hand sculpting before an import. Read-only: does not dirty
 	 * the map or add an undo entry.
+	 * For a landscape in the persistent level of a World Partition world, every streaming proxy must be loaded;
+	 * otherwise it fails and names how many are not.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param FilePath - Absolute path to a heightmap file of the landscape's resolution
@@ -1329,6 +1335,8 @@ public:
 	 * Export a heightmap to a 16-bit PNG file by default (or RAW if a non-PNG extension is provided).
 	 * Maps to action="export_heightmap"
 	 * Read-only: does not dirty the map or add an undo entry.
+	 * For a landscape in the persistent level of a World Partition world, every streaming proxy must be loaded;
+	 * otherwise it returns false, writes no file and logs how many are not.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param OutputFilePath - Absolute path for the output file
@@ -1873,6 +1881,8 @@ public:
 	/**
 	 * Export a single paint layer's weight data as an 8-bit grayscale PNG.
 	 * Maps to action="export_weight_map"
+	 * For a landscape in the persistent level of a World Partition world, every streaming proxy must be loaded;
+	 * otherwise it fails and names how many are not.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param LayerName - Layer to export (e.g. "L1")
@@ -1890,6 +1900,8 @@ public:
 	 * Maps to action="import_weight_map"
 	 *
 	 * Image dimensions must match the landscape vertex resolution exactly.
+	 * For a landscape in the persistent level of a World Partition world, every streaming proxy must be loaded;
+	 * otherwise it writes nothing and names how many are not.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape
 	 * @param LayerName - Target paint layer
