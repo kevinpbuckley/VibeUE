@@ -297,9 +297,10 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   seam a jump in `BaseColor`.
 - **Restored on every path, exceptions included:** the player's view target, the HUD, the on-screen
   messages, `r.ScreenPercentage` (set to 100 for the run so the shot is not an upscale; `None`
-  leaves it) and `r.HighResScreenshotDelay` (written back through the console with their old values),
-  background throttling (off for the run), and the camera is destroyed. PIE not running raises
-  `vibeue.PoseCaptureError` at once ("PIE is not running. Start it first ...").
+  leaves it) and `r.HighResScreenshotDelay` (set at Temp priority and taken back, so a value that
+  followed the scalability settings still does), background throttling (off for the run), and the
+  camera is destroyed. PIE not running raises `vibeue.PoseCaptureError` at once ("PIE is not
+  running. Start it first ...").
 - **Budget:** about settle + 1 s per pose plus about 1 s per buffer. Eight poses with `settle=1` and
   three buffers took 19 s including PIE start and stop. Keep a call under ~45 s.
 - **`vibeue.contact_sheet(paths, out, labels=None, *, columns=None, tile_width=640)`** tiles images

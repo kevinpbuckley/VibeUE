@@ -91,6 +91,7 @@ import inspect
 import json
 import math
 import os
+import struct
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -3236,32 +3237,93 @@ def _format_cvar(value) -> str:
     return repr(value) if isinstance(value, float) else str(value)
 
 
-class _CvarBracket(object):
-    """Set console variables and put the values read before back, in reverse order.
+def _same_cvar_value(a, b) -> bool:
+    """Equal as the engine stores them: a float console variable holds a 32-bit float (99.999 reads back as
+    99.9990005...), so both sides are rounded to that before comparing."""
+    if a is None or b is None:
+        return False
+    try:
+        return struct.pack("<f", float(a)) == struct.pack("<f", float(b))
+    except OverflowError:
+        return float(a) == float(b)
 
-    Restoring through the console leaves the variable at the console's set-by priority with its old
-    value (Python cannot restore a lower priority); later scalability changes then no longer move it.
+
+class _CvarBracket(object):
+    """Set console variables for a while, then take those settings back.
+
+    A console variable remembers who set it (its priority: Constructor < Scalability < ... < Temp < Console) and
+    a lower priority cannot override a higher one. A plain console set, and putting the old value back the same
+    way, would leave the variable at Console priority, so later scalability changes would no longer move it.
+    Instead each value is set at Temp priority with this bracket's own tag (SetCVar <name> <value> -setby=Temp
+    -tag=<tag>), and restore() removes the tag (UnsetCVarTag), so each variable falls back to the highest setting
+    left without it: one that followed the scalability settings still does, a Console setting someone made
+    meanwhile stays, and brackets may end in any order.
+
+    A variable already held at Console priority (someone's own setting, or one an older VibeUE pinned) ignores
+    Temp; the engine logs a warning and the value stays. The bracket then writes it through the console, and
+    restore() puts back the value it held before, unless someone has changed it since. Brackets overlapping on
+    such a variable do not coordinate: the value left at the end may be another bracket's (capture_poses and
+    measure_ab set each variable once per bracket).
+    Python cannot read a variable's priority, so a variable whose setter clamps or rejects the value looks held
+    and may be left at Console priority. Scalability groups (sg.*) are refused: their member variables follow
+    only a console set of the group. SetCVar does not check the read-only and cheat flags that a plain console
+    set checks; delegated variables cannot be unset.
     """
 
     def __init__(self, world):
-        self.world = world
-        self.before = []          # [(name, value), ...] in the order they were changed
+        self.world = world        # kept for callers; console variable commands need no world
+        self.tag = "VibeUECvarBracket_" + os.urandom(6).hex()
+        # [[name, value before, read, value before the first console write or None, last console write], ...]
+        self.before = []
 
     def set(self, name, value, read=_cvar_float):
+        if name.lower().startswith("sg."):
+            raise PoseCaptureError("console variable {}: scalability groups cannot be bracketed".format(name))
         old = read(name)
         if old is None:
             raise PoseCaptureError("console variable {} does not exist".format(name))
-        if all(n != name for n, _ in self.before):
-            self.before.append((name, old))
-        unreal.SystemLibrary.execute_console_command(self.world, "{} {}".format(name, _format_cvar(value)))
+        entry = next((e for e in self.before if e[0].lower() == name.lower()), None)
+        if entry is None:
+            entry = [name, old, read, None, None]
+            self.before.append(entry)
+        text = _format_cvar(value)
+        unreal.SystemLibrary.execute_console_command(
+            None, "SetCVar {} {} -setby=Temp -tag={}".format(name, text, self.tag))
+        now = read(name)
+        if now is None:
+            raise PoseCaptureError("console variable {}: could not read it back after setting it".format(name))
+        if not _same_cvar_value(now, old) and _same_cvar_value(now, value):
+            entry[3] = entry[4] = None    # Temp took effect: no console write of ours is left to take back
+        elif _same_cvar_value(now, old) and not _same_cvar_value(value, old):
+            # Unchanged: a Console-priority setting outranks Temp. Write it the way that setting was made.
+            if entry[3] is None or not _same_cvar_value(now, entry[4]):
+                entry[3] = now        # first console write, or someone changed it since ours
+            unreal.SystemLibrary.execute_console_command(None, "{} {}".format(name, text))
+            applied = read(name)
+            entry[4] = applied if applied is not None else value
+            if applied is None:
+                raise PoseCaptureError("console variable {}: could not read it back after setting it".format(name))
+            if not _same_cvar_value(applied, value):
+                raise PoseCaptureError("console variable {}: {} was not applied (it is {})".format(
+                    name, text, _format_cvar(applied)))
         return old
 
     def restore(self, world=None) -> list:
+        """Take this bracket's settings back. world is accepted for callers and not used."""
         notes = []
-        for name, value in reversed(self.before):
+        try:
+            unreal.SystemLibrary.execute_console_command(None, "UnsetCVarTag {}".format(self.tag))
+        except Exception as exc:
+            notes.append("could not remove the Temp settings ({}): {}".format(self.tag, exc))
+        for name, _, read, held, written in reversed(self.before):
+            if held is None:
+                continue
             try:
-                unreal.SystemLibrary.execute_console_command(
-                    world if world is not None else self.world, "{} {}".format(name, _format_cvar(value)))
+                now = read(name)
+                if now is None:
+                    notes.append("could not read {} back; left at {}".format(name, _format_cvar(written)))
+                elif _same_cvar_value(now, written):        # nobody else changed it since
+                    unreal.SystemLibrary.execute_console_command(None, "{} {}".format(name, _format_cvar(held)))
             except Exception as exc:
                 notes.append("could not restore {}: {}".format(name, exc))
         self.before = []
@@ -3525,8 +3587,9 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     run_up_frames sets r.HighResScreenshotDelay (engine default 4) for the run.
 
     Restored on every path, exceptions included: the player's view target, the HUD, the on-screen
-    messages, r.ScreenPercentage and r.HighResScreenshotDelay (written back through the console,
-    so they keep their old values at console priority), the background-throttling setting
+    messages, r.ScreenPercentage and r.HighResScreenshotDelay (set at Temp priority and taken back
+    afterwards, so each falls back to the highest setting left: a value that followed the scalability
+    settings still does), the background-throttling setting
     (turned off for the run so an unfocused editor does not drop to 3 fps), and the spawned camera
     is destroyed. Raises PoseCaptureError (a RuntimeError) at once when PIE is not running.
 

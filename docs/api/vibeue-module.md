@@ -1550,8 +1550,9 @@ shot is rendered at its own size, not upscaled from the viewport's setting; None
 run_up_frames sets r.HighResScreenshotDelay (engine default 4) for the run.
 
 Restored on every path, exceptions included: the player's view target, the HUD, the on-screen
-messages, r.ScreenPercentage and r.HighResScreenshotDelay (written back through the console,
-so they keep their old values at console priority), the background-throttling setting
+messages, r.ScreenPercentage and r.HighResScreenshotDelay (set at Temp priority and taken back
+afterwards, so each falls back to the highest setting left: a value that followed the scalability
+settings still does), the background-throttling setting
 (turned off for the run so an unfocused editor does not drop to 3 fps), and the spawned camera
 is destroyed. Raises PoseCaptureError (a RuntimeError) at once when PIE is not running.
 
