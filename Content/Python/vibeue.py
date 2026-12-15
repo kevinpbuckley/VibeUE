@@ -91,6 +91,7 @@ import inspect
 import json
 import math
 import os
+import re
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -2885,6 +2886,94 @@ def _pie_running() -> bool:
         return game_world() is not None
 
 
+# A measured game viewport smaller than the window asked for by more than this (pixels) is reported.
+_VIEWPORT_SLACK_PX = 8
+# Room around a floating PIE window for its frame and title bar (about 6 x 40 px in UE 5.9), with spare.
+_WINDOW_FRAME_PX = 64
+
+
+def _game_viewport_size(world):
+    """(width, height) of world's game viewport in pixels, or None when unknown. The engine answers 1x1 for
+    a world without a game viewport (a dedicated server), so 1 or less counts as unknown. One place for
+    the read, so a test can stand in a fake."""
+    try:
+        size = unreal.WidgetLayoutLibrary.get_viewport_size(world)
+        width, height = int(round(size.x)), int(round(size.y))
+    except Exception:
+        return None
+    return (width, height) if width > 1 and height > 1 else None
+
+
+def _viewport_short(asked, got) -> bool:
+    """Whether the measured viewport got is smaller than the window asked for, beyond a few pixels."""
+    return got[0] < asked[0] - _VIEWPORT_SLACK_PX or got[1] < asked[1] - _VIEWPORT_SLACK_PX
+
+
+def _viewport_meets(got, minimum) -> bool:
+    """Whether got is at least minimum in both dimensions (0 in minimum: any size)."""
+    return got[0] >= minimum[0] and got[1] >= minimum[1]
+
+
+def _min_viewport(value):
+    """min_viewport as a (width, height) tuple of non-negative ints, or None; ValueError otherwise."""
+    if value is None:
+        return None
+    try:
+        width, height = value
+        if isinstance(width, bool) or isinstance(height, bool) or int(width) != width or int(height) != height:
+            raise ValueError
+        width, height = int(width), int(height)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("vibeue.pie_session: min_viewport must be (width, height) in whole pixels, got {!r}".format(
+            value)) from None
+    if width < 0 or height < 0:
+        raise ValueError("vibeue.pie_session: min_viewport must not be negative, got {!r}".format(value))
+    return (width, height)
+
+
+def _rendering_offscreen() -> bool:
+    """Whether this editor runs with -RenderOffscreen (Slate's null application, no real display)."""
+    try:
+        line = unreal.SystemLibrary.get_command_line()
+    except Exception:
+        return False
+    return re.search(r"(^|\s)-renderoffscreen(\s|$)", line, re.IGNORECASE) is not None
+
+
+def _parse_setres(text):
+    """(width, height) from an r.SetRes value such as "1280x720wf", or None."""
+    match = re.match(r"\s*(\d+)\s*x\s*(\d+)", text or "")
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _fit_offscreen_display(width: int, height: int):
+    """With -RenderOffscreen, make the editor's virtual display hold the PIE window about to open.
+
+    There, the display Slate places windows on is r.SetRes in size (NullApplication.cpp) and a new PIE
+    window larger than it is clamped to it (SWindow SaneWindowPlacement). A newly started editor holds the
+    ini's 1280x720, so a larger first PIE window came out 1280x720 (a 1274x682 viewport); the engine then
+    sets r.SetRes to each window's client size, so a later, larger window was clamped again.
+    r.SetRes is only raised (never lowered), to the window plus its frame, at the priority the ini value
+    has (SystemSettingsIni), as the engine's own write keeps it. Returns (value before, value written,
+    note): nothing written when the display is already large enough or the editor renders on screen."""
+    if not _rendering_offscreen() or width <= 0 or height <= 0:
+        return None, None, None
+    need = (int(width) + _WINDOW_FRAME_PX, int(height) + _WINDOW_FRAME_PX)
+    before = unreal.SystemLibrary.get_console_variable_string_value("r.SetRes")
+    have = _parse_setres(before)
+    if have is not None and have[0] >= need[0] and have[1] >= need[1]:
+        return None, None, None
+    if have is not None:
+        need = (max(need[0], have[0]), max(need[1], have[1]))
+    want = "{}x{}w".format(need[0], need[1])
+    unreal.SystemLibrary.execute_console_command(None, "SetCVar r.SetRes {} -setby=SystemSettingsIni".format(want))
+    now = unreal.SystemLibrary.get_console_variable_string_value("r.SetRes")
+    if now.lower() == want:
+        return before, want, None
+    return None, None, ("r.SetRes stays {} (set at a higher priority than the ini): with -RenderOffscreen the PIE "
+                        "window is clamped to that size".format(now))
+
+
 async def _await_until(predicate, timeout_s: float, step_s: float = 0.1):
     """Poll predicate() with await asyncio.sleep(step_s) until it is truthy or the wall-clock deadline
     passes; returns the truthy value or None. The editor ticks during each await."""
@@ -2909,7 +2998,8 @@ class PieSession(object):
                  position=(0, 0), play_mode: str = "PlayMode_InEditorFloating",
                  warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None,
                  net_mode: Optional[str] = None, stop_on_exit: bool = True,
-                 game_mode: Optional[str] = None):
+                 game_mode: Optional[str] = None, min_viewport=None):
+        self.min_viewport = _min_viewport(min_viewport)
         self.width = int(width)
         self.height = int(height)
         self.hide_screen_messages = bool(hide_screen_messages)
@@ -2920,10 +3010,13 @@ class PieSession(object):
         self.stop_on_exit = bool(stop_on_exit)
         self.game_mode = game_mode or None
         self.state = {"world": None, "player_controller": None, "started_pie": False,
-                      "window": (self.width, self.height), "gate": None, "game_mode": None, "notes": []}
+                      "window": (self.width, self.height), "viewport": None, "gate": None, "game_mode": None,
+                      "notes": []}
         self._gate = GateSession(clients=clients, net_mode=net_mode, throttle=False)
         self._window_before = []      # [(settings object, {field: value}), ...]
         self._hid_messages = False
+        self._setres_before = None    # r.SetRes before _fit_offscreen_display raised it, and the value written
+        self._setres_written = None
         self._requested_pie = False   # StartPIE was sent (it may have raised after PIE came up)
         self._started = False
         self._stopped = False
@@ -2948,6 +3041,68 @@ class PieSession(object):
             settings.set_editor_property("new_window_height", self.height)
             if position is not None:
                 settings.set_editor_property("new_window_position", position)
+        if self._floating():
+            self._setres_before, self._setres_written, note = _fit_offscreen_display(self.width, self.height)
+            if note:
+                self.state["notes"].append(note)
+
+    def _restore_offscreen_display(self):
+        """Put r.SetRes back while it still holds the value written here: no PIE window opened (one that opens
+        sets r.SetRes to its own client size, which never equals the window plus its frame)."""
+        written, self._setres_written = self._setres_written, None
+        if written is None:
+            return
+        try:
+            if unreal.SystemLibrary.get_console_variable_string_value("r.SetRes").lower() == written:
+                unreal.SystemLibrary.execute_console_command(
+                    None, "SetCVar r.SetRes {} -setby=SystemSettingsIni".format(self._setres_before))
+        except Exception as exc:
+            unreal.log_warning("vibeue.pie_session: could not restore r.SetRes: {}".format(exc))
+
+    def _floating(self) -> bool:
+        """Whether this session opens new PIE windows (the ones sized from the play settings)."""
+        return bool(self.game_mode) or self.play_mode == "PlayMode_InEditorFloating"
+
+    async def _measure_viewport(self, world):
+        """Record the game viewport's size; note a smaller one than asked for; enforce min_viewport."""
+        server = False
+        try:
+            server = bool(unreal.SystemLibrary.is_dedicated_server(world))
+        except Exception:
+            pass
+
+        def _read():
+            if not server:
+                return _game_viewport_size(world)
+            # A dedicated server has no viewport: the first client world that has one (any mount, not only /Game).
+            for other in unreal.EditorLevelLibrary.get_pie_worlds(False):
+                if other is None:
+                    continue
+                size = _game_viewport_size(other)
+                if size is not None:
+                    return size
+            return None
+
+        size = await _await_until(_read, 5.0)
+        self.state["viewport"] = size
+        if size is None:
+            self.state["notes"].append("the game viewport size could not be read")
+        else:
+            if server:
+                self.state["notes"].append("viewport {}x{} is a client's (a dedicated server has none); not "
+                                           "compared with the window asked for".format(size[0], size[1]))
+            elif self._floating() and _viewport_short((self.width, self.height), size):
+                self.state["notes"].append(
+                    "the game viewport is {}x{}, smaller than the {}x{} window asked for (a window larger than "
+                    "the screen?): shots keep their size, but detail that follows the screen size, such as "
+                    "texture streaming, follows the viewport".format(size[0], size[1], self.width, self.height))
+        if self.min_viewport is not None:
+            if size is None:
+                raise RuntimeError("vibeue.pie_session: min_viewport={}x{} is set and the game viewport size could "
+                                   "not be read".format(*self.min_viewport))
+            if not _viewport_meets(size, self.min_viewport):
+                raise RuntimeError("vibeue.pie_session: the game viewport is {}x{}, smaller than min_viewport="
+                                   "{}x{}".format(size[0], size[1], *self.min_viewport))
 
     def _restore_window(self):
         for settings, before in reversed(self._window_before):
@@ -2989,6 +3144,7 @@ class PieSession(object):
                 raise TimeoutError("vibeue.pie_session: no player controller after {:.0f} s".format(
                     self.timeout_s))
             world = game_world()
+            await self._measure_viewport(world)
             if self.hide_screen_messages:
                 unreal.SystemLibrary.execute_console_command(world, "DisableAllScreenMessages")
                 self._hid_messages = True
@@ -3019,6 +3175,7 @@ class PieSession(object):
                     self.state["notes"].append("the PIE world was still alive 10 s after StopPIE")
         finally:
             self._restore_window()
+            self._restore_offscreen_display()
             self._gate.exit()
         return self.state
 
@@ -3034,7 +3191,7 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
                 position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0,
                 timeout_s: float = 30.0, clients: Optional[int] = None,
                 net_mode: Optional[str] = None, stop_on_exit: bool = True,
-                game_mode: Optional[str] = None) -> PieSession:
+                game_mode: Optional[str] = None, min_viewport=None) -> PieSession:
     """Start a PIE session set up for an agent, and put the editor back afterwards.
 
     An async context manager, for an execute_python script with top-level await:
@@ -3052,7 +3209,18 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     play_mode (floating window by default, so the size applies) and warmup_s; a wait, with awaits
     (never time.sleep), for player 0's controller up to timeout_s (TimeoutError after); then
     DisableAllScreenMessages when hide_screen_messages. Yields a dict {"world", "player_controller",
-    "started_pie", "window", "gate", "notes"}.
+    "started_pie", "window", "viewport", "gate", "notes"}: "window" is the size asked for, "viewport" the
+    game viewport's measured (width, height) (None if unreadable).
+
+    The viewport is about the window's size; it can be smaller where the window does not fit the screen,
+    and then it is named in "notes". With -RenderOffscreen (as in scripts/run_isolated_editor.py) the
+    screen is virtual and r.SetRes in size, and the engine clamps a new PIE window that exceeds it: a
+    newly started editor's first 2560x1440 window came out 1280x720 (a 1274x682 viewport). There, for a
+    floating window, r.SetRes is raised first to hold the window and its frame (never lowered; put back
+    if no PIE window opened; otherwise left as the engine leaves it, at the last window's size).
+    min_viewport=(width, height) (0: any) makes a smaller or unreadable viewport raise RuntimeError, after
+    the session is undone; use it when the shots are judged for detail. With a dedicated server the
+    viewport is the first client's that has one, and is not compared with the window (untested).
 
     On exit, on every path (exceptions included): EnableAllScreenMessages, StopPIE and a wait until
     the PIE world is gone (skipped with stop_on_exit=False), the window settings and the throttling /
@@ -3076,7 +3244,7 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     """
     return PieSession(width, height, hide_screen_messages, position=position, play_mode=play_mode,
                       warmup_s=warmup_s, timeout_s=timeout_s, clients=clients, net_mode=net_mode,
-                      stop_on_exit=stop_on_exit, game_mode=game_mode)
+                      stop_on_exit=stop_on_exit, game_mode=game_mode, min_viewport=min_viewport)
 
 
 async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> str:
@@ -3505,7 +3673,9 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     a pose may also be a dict with location / yaw / pitch / roll / fov). For each pose, in order: the
     camera moves there, the game runs `settle` seconds (streaming, exposure, temporal history), then
     HighResShot writes <folder>/<name>.png at exactly size (from any window size: the engine renders
-    a dummy viewport of that size) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
+    a dummy viewport of that size; detail that follows the screen size, such as texture streaming,
+    follows the PIE viewport, so for shots judged on detail open pie_session at the output size, with
+    min_viewport) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
     writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
     ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
     "SceneDepth", ...). Returns the paths in that order.

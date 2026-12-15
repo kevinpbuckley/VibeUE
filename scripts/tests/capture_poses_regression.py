@@ -64,9 +64,9 @@ async def phase_capture(out_dir):
         world = session["world"]
         await asyncio.sleep(1.0)
         size = unreal.WidgetLayoutLibrary.get_viewport_size(world)
-        # A 1280x720 floating PIE window has a 1280x688 viewport (title bar) at 100 % DPI.
+        # A 1280x720 floating PIE window: a viewport of about that size, well under the output.
         _check(results, "the viewport is smaller than the 1920x1080 output", True,
-               size.x <= 1280 and size.y <= 720)
+               size.x < 1920 and size.y < 1080)
         results["details"]["viewport"] = [int(size.x), int(size.y)]
         # Non-default values first, so "restored" cannot pass by never having been changed.
         unreal.SystemLibrary.execute_console_command(world, "r.ScreenPercentage 80")
