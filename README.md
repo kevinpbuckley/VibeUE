@@ -370,8 +370,10 @@ hidden watcher that keeps them muted for the editor's lifetime (log `Saved/VibeU
 engine still renders audio, so recording a submix and `au.DumpActiveSounds` keep working; only the speakers are
 silent. Windows remembers a session's mute per executable: after a `-Muted` run, an editor started from the same
 `UnrealEditor.exe` (any project, also from the launcher) starts muted too. The script records what it muted in
-`%LOCALAPPDATA%\VibeUE\muted-editor-executables.txt`, and its next launch without `-Muted` un-mutes the new editor
-once and clears the record; otherwise un-mute it in the Windows Volume Mixer.
+`%LOCALAPPDATA%\VibeUE\muted-editor-executables.txt`. The next launch without `-Muted` restores sound and clears
+the record. Use `-Unmute` to request this even when there is no record. Both modes watch the launched PID until
+exit and unmute each new session once, including sessions opened by PIE or an output change. Later manual mutes
+on that session stick. Neither mode changes volume levels. `-NoLaunch` ignores both audio switches.
 
 **Build only and the build lease (issue #721).** `-NoLaunch` (alias `-BuildOnly`) closes this project's editor only
 if one runs (with the unsaved-work refusal above, exit 5), builds, and exits 0 (succeeded) or 1 (failed) without

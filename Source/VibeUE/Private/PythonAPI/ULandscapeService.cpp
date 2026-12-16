@@ -30,6 +30,7 @@
 #include "EngineUtils.h"
 #include "WorldPartition/WorldPartition.h"
 #include "WorldPartition/WorldPartitionHelpers.h"
+#include "ActorPartition/ActorPartitionSubsystem.h"
 #include "WorldPartition/WorldPartitionActorDescInstance.h"
 #include "WorldPartition/Landscape/LandscapeActorDesc.h"
 #include "Materials/MaterialInterface.h"
@@ -1252,6 +1253,102 @@ bool ULandscapeService::WriteImportedHeights(ALandscape* Landscape, ULandscapeIn
 	return true;
 }
 
+namespace
+{
+	/**
+	 * World Partition streams a landscape in proxies, and ULandscapeInfo::GetLandscapeExtent covers only the
+	 * registered ones (it is built from the registered components). File I/O sized from it would read or write
+	 * a plausible subset without saying so.
+	 *
+	 * Calls Fn for the actor desc of each of this landscape's proxies that is not loaded: the rule of the
+	 * engine's private ULandscapeInfo::ForEachUnloadedProxyDesc. An unloaded proxy stays in memory until
+	 * garbage collection, so a live actor counts as loaded only once it is registered with the landscape
+	 * info, and a proxy deleted but not saved yet is skipped. Covers landscapes in the persistent level of a
+	 * World Partition world; does nothing otherwise.
+	 */
+	void ForEachUnloadedLandscapeProxyDesc(
+		const ALandscape* Landscape, TFunctionRef<bool(const FLandscapeActorDesc&)> Fn)
+	{
+		UWorld* World = Landscape ? Landscape->GetWorld() : nullptr;
+		UWorldPartition* WorldPartition = World ? World->GetWorldPartition() : nullptr;
+		if (!WorldPartition || !WorldPartition->IsInitialized() || Landscape->GetLevel() != World->PersistentLevel)
+		{
+			return;
+		}
+		const FGuid OriginalGuid = Landscape->GetOriginalLandscapeGuid();
+		const FGuid CurrentGuid = Landscape->GetLandscapeGuid();
+		auto Visit = [&](const FWorldPartitionActorDescInstance* Instance)
+		{
+			const FLandscapeActorDesc* Desc = static_cast<const FLandscapeActorDesc*>(Instance->GetActorDesc());
+			if (!Desc->GridGuid.IsValid() || (Desc->GridGuid != OriginalGuid && Desc->GridGuid != CurrentGuid))
+			{
+				return true;
+			}
+			if (const ALandscapeProxy* Proxy = Cast<ALandscapeProxy>(Instance->GetActor()))
+			{
+				if (!IsValidChecked(Proxy) || Proxy->bIsRegisteredWithLandscapeInfo)
+				{
+					return true;
+				}
+			}
+			return Fn(*Desc);
+		};
+		FWorldPartitionHelpers::ForEachActorDescInstance<ALandscapeProxy>(WorldPartition, Visit);
+	}
+
+	/** Empty when the whole landscape is loaded; otherwise why a whole-landscape read or write must not run. */
+	FString PartiallyLoadedLandscapeError(const ALandscape* Landscape, const FString& LandscapeNameOrLabel)
+	{
+		int32 Unloaded = 0;
+		ForEachUnloadedLandscapeProxyDesc(Landscape, [&Unloaded](const FLandscapeActorDesc&)
+		{
+			++Unloaded;
+			return true;
+		});
+		if (Unloaded == 0)
+		{
+			return FString();
+		}
+		const bool bOne = Unloaded == 1;
+		return FString::Printf(
+			TEXT("%d landscape prox%s of '%s' %s not loaded, so the loaded part is not the whole landscape: ")
+			TEXT("load %s first (e.g. unreal.WorldPartitionBlueprintLibrary.load_actors). ")
+			TEXT("Nothing was read or written."),
+			Unloaded, bOne ? TEXT("y") : TEXT("ies"), *LandscapeNameOrLabel,
+			bOne ? TEXT("is") : TEXT("are"),
+			bOne ? TEXT("it") : TEXT("them"));
+	}
+
+	/** True when a proxy covering part of vertex rectangle X1,Y1-X2,Y2 is not loaded (cell test as in the engine's
+	 *  ULandscapeInfo::HasUnloadedComponentsInRegion, with the loaded rule above). */
+	bool HasUnloadedLandscapeProxiesInRegion(const ALandscape* Landscape, int32 X1, int32 Y1, int32 X2, int32 Y2)
+	{
+		bool bFound = false;
+		// The grid math runs only for an unloaded proxy of this landscape, so never for a landscape outside
+		// World Partition (whose grid size is 0).
+		ForEachUnloadedLandscapeProxyDesc(Landscape, [&](const FLandscapeActorDesc& Desc)
+		{
+			const int32 Quads = Landscape->ComponentSizeQuads;
+			const uint32 GridSize = Landscape->GetGridSize();
+			if (Quads <= 0 || GridSize == 0)
+			{
+				bFound = true;  // cannot place the proxy: assume it overlaps
+				return false;
+			}
+			int32 CX1, CY1, CX2, CY2;
+			ALandscape::CalcComponentIndicesOverlap(X1, Y1, X2, Y2, Quads, CX1, CY1, CX2, CY2);
+			using FCellCoord = UActorPartitionSubsystem::FCellCoord;
+			ULevel* Level = Landscape->GetLevel();
+			const FCellCoord Min = FCellCoord::GetCellCoord(FIntPoint(CX1 * Quads, CY1 * Quads), Level, GridSize);
+			const FCellCoord Max = FCellCoord::GetCellCoord(FIntPoint(CX2 * Quads, CY2 * Quads), Level, GridSize);
+			bFound = Desc.GridIndexX >= Min.X && Desc.GridIndexY >= Min.Y &&
+				Desc.GridIndexX <= Max.X && Desc.GridIndexY <= Max.Y;
+			return !bFound;
+		});
+		return bFound;
+	}
+}
+
 FHeightmapImportResult ULandscapeService::ImportHeightmap(
 	const FString& LandscapeNameOrLabel,
 	const FString& FilePath,
@@ -1396,6 +1493,13 @@ FHeightmapImportResult ULandscapeService::ImportHeightmap(
 		return Result;
 	}
 
+	Result.ErrorMessage = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+	if (!Result.ErrorMessage.IsEmpty())
+	{
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportHeightmap: %s"), *Result.ErrorMessage);
+		return Result;
+	}
+
 	// Get landscape extent
 	int32 MinX, MinY, MaxX, MaxY;
 	if (!LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
@@ -1450,13 +1554,23 @@ FHeightmapImportResult ULandscapeService::ImportHeightmapRegion(
 		return Result;
 	}
 	ULandscapeInfo* LandscapeInfo = Landscape->GetLandscapeInfo();
-	int32 MinX, MinY, MaxX, MaxY;
-	if (!LandscapeInfo || !LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
+	if (!LandscapeInfo)
 	{
-		Result.ErrorMessage = TEXT("Failed to get landscape extent");
+		Result.ErrorMessage = TEXT("No landscape info");
 		return Result;
 	}
-	Result.Resolution = FString::Printf(TEXT("%dx%d"), MaxX - MinX + 1, MaxY - MinY + 1);
+
+	// GetLandscapeExtent covers loaded proxies only, so check before using it. A baseline is a whole-landscape
+	// file, so it needs the whole landscape; otherwise only the region has to be loaded.
+	if (!ExpectedBaseline.IsEmpty())
+	{
+		Result.ErrorMessage = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+		if (!Result.ErrorMessage.IsEmpty())
+		{
+			Result.ErrorMessage += TEXT(" (ExpectedBaseline is a whole-landscape file.)");
+			return Result;
+		}
+	}
 
 	int32 FileWidth = 0, FileHeight = 0;
 	if (!LandscapeHeightmapFiles::GetResolution(FilePath, FileWidth, FileHeight, Result.ErrorMessage))
@@ -1465,6 +1579,24 @@ FHeightmapImportResult ULandscapeService::ImportHeightmapRegion(
 	}
 
 	const int32 X1 = StartX, Y1 = StartY, X2 = StartX + FileWidth - 1, Y2 = StartY + FileHeight - 1;
+	if (ExpectedBaseline.IsEmpty() && HasUnloadedLandscapeProxiesInRegion(Landscape, X1, Y1, X2, Y2))
+	{
+		Result.ErrorMessage = FString::Printf(
+			TEXT("The %dx%d file at vertex (%d,%d) covers %d,%d-%d,%d, and part of that region of '%s' ")
+			TEXT("is not loaded: load the landscape proxies that cover it first ")
+			TEXT("(e.g. unreal.WorldPartitionBlueprintLibrary.load_actors). ")
+			TEXT("Nothing was written."),
+			FileWidth, FileHeight, StartX, StartY, X1, Y1, X2, Y2, *LandscapeNameOrLabel);
+		return Result;
+	}
+
+	int32 MinX, MinY, MaxX, MaxY;
+	if (!LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
+	{
+		Result.ErrorMessage = TEXT("Failed to get landscape extent");
+		return Result;
+	}
+	Result.Resolution = FString::Printf(TEXT("%dx%d"), MaxX - MinX + 1, MaxY - MinY + 1);
 	if (X1 < MinX || Y1 < MinY || X2 > MaxX || Y2 > MaxY)
 	{
 		Result.ErrorMessage = FString::Printf(TEXT("The %dx%d file at vertex (%d,%d) covers %d,%d-%d,%d, outside the landscape's %d,%d-%d,%d"),
@@ -1502,6 +1634,11 @@ FHeightmapDiffResult ULandscapeService::DiffHeightmap(
 		return Result;
 	}
 	ULandscapeInfo* LandscapeInfo = Landscape->GetLandscapeInfo();
+	Result.ErrorMessage = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+	if (!Result.ErrorMessage.IsEmpty())
+	{
+		return Result;
+	}
 	int32 MinX, MinY, MaxX, MaxY;
 	if (!LandscapeInfo || !LandscapeInfo->GetLandscapeExtent(MinX, MinY, MaxX, MaxY))
 	{
@@ -1550,6 +1687,13 @@ bool ULandscapeService::ExportHeightmap(
 	if (!LandscapeInfo)
 	{
 		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ExportHeightmap: No landscape info"));
+		return false;
+	}
+
+	const FString PartialLoad = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+	if (!PartialLoad.IsEmpty())
+	{
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ExportHeightmap: %s"), *PartialLoad);
 		return false;
 	}
 
@@ -4436,6 +4580,13 @@ FWeightMapExportResult ULandscapeService::ExportWeightMap(
 		return ExportResult;
 	}
 
+	ExportResult.ErrorMessage = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+	if (!ExportResult.ErrorMessage.IsEmpty())
+	{
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ExportWeightMap: %s"), *ExportResult.ErrorMessage);
+		return ExportResult;
+	}
+
 	ULandscapeLayerInfoObject* TargetLayer = FindLayerInfoByName(Info, LayerName);
 	if (!TargetLayer)
 	{
@@ -4512,6 +4663,13 @@ FWeightMapImportResult ULandscapeService::ImportWeightMap(
 	if (!Info)
 	{
 		ImportResult.ErrorMessage = TEXT("No landscape info");
+		return ImportResult;
+	}
+
+	ImportResult.ErrorMessage = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+	if (!ImportResult.ErrorMessage.IsEmpty())
+	{
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::ImportWeightMap: %s"), *ImportResult.ErrorMessage);
 		return ImportResult;
 	}
 

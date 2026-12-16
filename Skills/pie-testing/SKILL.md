@@ -136,7 +136,13 @@ with `await asyncio.sleep(0.1)` in a loop before touching it (never `time.sleep`
 (and `new_window_position`, an `unreal.IntPoint`) on BOTH
 `unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).get_play_settings()` and
 `unreal.LevelEditorPlaySettings.get_default_object()`: they are different objects, and with only one
-set the floating window comes back at the size it was last closed at.
+set the floating window comes back at the size it was last closed at. In an editor started with
+`-RenderOffscreen` (as `scripts/run_isolated_editor.py` starts it) the screen is virtual and `r.SetRes`
+in size, and a new PIE window that exceeds it is clamped to it: a newly started editor's first 2560x1440
+window came out 1280x720 (a 1274x682 viewport), and a window larger than the last one was clamped too.
+Raise `r.SetRes` to hold the window and its frame first (`SetCVar r.SetRes 2624x1504w
+-setby=SystemSettingsIni` for 2560x1440). Read the size you got with
+`unreal.WidgetLayoutLibrary.get_viewport_size(world)` (1x1 means the world has no viewport).
 
 ## Session helpers in vibeue (pie_session, capture_game)
 
@@ -156,15 +162,20 @@ async with vibeue.pie_session(1280, 720) as s:          # hide_screen_messages=T
 
 - **`vibeue.pie_session(width=1280, height=720, hide_screen_messages=True, *, position=(0, 0),
   play_mode="PlayMode_InEditorFloating", warmup_s=2.0, timeout_s=30.0, clients=None, net_mode=None,
-  stop_on_exit=True, game_mode=None)`**. `game_mode` plays under another game mode (see "PIE under
-  another game mode" below). On enter: background throttling off (and the PIE net mode, when `clients` /
-  `net_mode` are given, through `gate_session`); the window size and position on BOTH play-settings
-  objects; `StartPIE`; an awaited wait (never `time.sleep`) for player 0's controller, `TimeoutError`
-  after `timeout_s`; `DisableAllScreenMessages`. It yields `{"world", "player_controller",
-  "started_pie", "window", "gate", "notes"}`. On exit, on every path including an exception:
-  `EnableAllScreenMessages`, `StopPIE` and a wait until the PIE world is gone, then the window,
-  throttling and net-mode settings put back. It raises `RuntimeError` at once if PIE is already
-  running. The world and controller in the dict are dropped on exit; do not keep them elsewhere.
+  stop_on_exit=True, game_mode=None, min_viewport=None)`**. `game_mode` plays under another game mode
+  (see "PIE under another game mode" below). On enter: background throttling off (and the PIE net mode,
+  when `clients` / `net_mode` are given, through `gate_session`); the window size and position on BOTH
+  play-settings objects, and with `-RenderOffscreen` `r.SetRes` raised as above for a floating window;
+  `StartPIE`; an awaited wait (never `time.sleep`) for player 0's controller, `TimeoutError` after
+  `timeout_s`; the viewport measured; `DisableAllScreenMessages`. It yields `{"world",
+  "player_controller", "started_pie", "window", "viewport", "gate", "notes"}`: `window` is the size
+  asked for, `viewport` the measured one (a client's under a dedicated server, untested). A viewport
+  smaller than the window by more than a few pixels is named in `notes`; `min_viewport=(width, height)`
+  (0: any) makes a smaller or unreadable one raise `RuntimeError` after the session is undone. Use it
+  for shots judged on detail. On exit, on every path including an exception: `EnableAllScreenMessages`,
+  `StopPIE` and a wait until the PIE world is gone, then the window, throttling and net-mode settings
+  put back. It raises `RuntimeError` at once if PIE is already running. The world and controller in the
+  dict are dropped on exit; do not keep them elsewhere.
 - **`await vibeue.capture_game(path, max_res=None, world=None)`** calls
   `SceneCaptureToolset.SceneCaptureToolset.CaptureGameViewport` (scene plus UMG), writes the PNG
   (folders created) and returns `path`. `world` defaults to the PIE world (`vibeue.game_world()`);
@@ -180,7 +191,9 @@ async with vibeue.pie_session(1280, 720) as s:          # hide_screen_messages=T
 
 Tested headless (`scripts/tests/vibeue_helpers_regression.py`): world and controller yielded, the size
 on both objects, the capture 1:1 with the viewport, PIE stopped and every setting restored after the
-block and after an exception inside it.
+block and after an exception inside it. `scripts/tests/pie_viewport_regression.py` (off screen): the first session
+of a new editor at 2560x1440, a larger one after a smaller one, the measured viewport, the notes,
+`min_viewport` and `r.SetRes` put back when PIE does not start.
 
 ## A script in a private editor: `scripts/run_isolated_editor.py`
 
@@ -200,7 +213,18 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   signal with `mcpListening` (and `--map` open), sends the script through `execute_python` (top-level `await`
   works; the final expression is `result`), asks the editor to quit (unsaved packages are discarded: save in
   the script), and deletes the UserDir. One JSON line on stdout: `status`, `exit_code`, `result`, `report`,
-  `error` (the traceback), `log`, `run_dir`, `port`, `timings`.
+  `error` (the traceback), `log`, `save_failures`, `run_dir`, `port`, `timings`.
+- **A failed save does not fail the run by itself.** `save_asset()` and friends return `False` and the engine only
+  logs why (read-only file, a file another process holds open), so a script that ignores the bool exits 0. The
+  runner logs a marker before and after the script and, once the editor has exited, lists in `save_failures` every
+  `LogSavePackage` error between them (to the end of the log on a quit, timeout or interrupt), plus the warnings
+  that report a failed write (`Error saving ...`, `Failed to move ...`). That covers failed writes; a save the
+  engine refuses before writing (not allowed to save, partly loaded, asset not found, failed validation such as an
+  illegal reference) is not logged there and not listed. `[]` = none listed; `null` = not checked (markers missing,
+  log unreadable, editor still running; the reason is in `notes`). Saves at start-up or in the discard-quit are
+  outside the markers. `--strict-saves` turns an otherwise ok run with save failures, or unchecked, into
+  `script_error`, exit 1, the lines in `error`. Check each save's bool in the script first; this catches failed
+  writes a script forgot to check.
 - In the script: `vibeue.run_args()` is the `--args` dict; `vibeue.report(obj)` writes the run's report
   atomically (temp file, then rename), so the runner never reads half a file; the last report wins.
 - Exit codes: 0 ok, 1 the script raised, 2 timeout (the editor is killed, its log kept), 3 the editor crashed or
@@ -285,6 +309,9 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   gives) produced eight 1920x1080 PNGs in one call. It is the GAME's render through a spawned
   `CameraActor` made the player's view target (exposure, post-process volumes, a sky driven at run
   time), not an off-screen capture of the editor world (those come back black with a run-time sky).
+  The image size does not depend on the window, but detail that follows the screen size (texture
+  streaming, for one) follows the PIE viewport: for shots judged on detail, open the session at the
+  output size with `min_viewport`.
 - **UI.** HighResShot draws the scene and the AHUD canvas, never Slate, so **UMG is never in these
   images** (proved with a full-screen red UMG overlay: `capture_game` showed it, `capture_poses` did
   not). `hide_ui=True` also hides the AHUD (`bShowHUD`) and the on-screen debug messages. Stat
@@ -297,9 +324,10 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   seam a jump in `BaseColor`.
 - **Restored on every path, exceptions included:** the player's view target, the HUD, the on-screen
   messages, `r.ScreenPercentage` (set to 100 for the run so the shot is not an upscale; `None`
-  leaves it) and `r.HighResScreenshotDelay` (written back through the console with their old values),
-  background throttling (off for the run), and the camera is destroyed. PIE not running raises
-  `vibeue.PoseCaptureError` at once ("PIE is not running. Start it first ...").
+  leaves it) and `r.HighResScreenshotDelay` (set at Temp priority and taken back, so a value that
+  followed the scalability settings still does), background throttling (off for the run), and the
+  camera is destroyed. PIE not running raises `vibeue.PoseCaptureError` at once ("PIE is not
+  running. Start it first ...").
 - **Budget:** about settle + 1 s per pose plus about 1 s per buffer. Eight poses with `settle=1` and
   three buffers took 19 s including PIE start and stop. Keep a call under ~45 s.
 - **`vibeue.contact_sheet(paths, out, labels=None, *, columns=None, tile_width=640)`** tiles images

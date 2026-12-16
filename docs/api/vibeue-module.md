@@ -60,6 +60,10 @@ this page is rendered from the file itself. Back to the [API index](index.md).
 - [`dirty_snapshot`](#dirty_snapshot)
 - [`dirty_delta`](#dirty_delta)
 - [`set_array_prop`](#set_array_prop)
+- class [`PackageSaveError`](#packagesaveerror)
+- class [`PackageSaveRefused`](#packagesaverefused)
+- class [`PackageSaveFailed`](#packagesavefailed)
+- [`safe_save_packages`](#safe_save_packages)
 - [`viewport_state`](#viewport_state)
 - class [`GateSession`](#gatesession)
 - [`gate_session`](#gate_session)
@@ -155,6 +159,10 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
 - set_prop_pie() / get_prop() / set_array_prop() — property writes that do not rebuild a live PIE
   actor's components, reads that do not raise, and array writes that really mark the package dirty.
 - dirty_snapshot() / dirty_delta() — bracket an audit to see which packages it dirtied.
+- safe_save_packages(packages, roots=..., before=...) — save exactly the listed packages, one at a time and
+  checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
+  save would also write a package not listed (external actors, map build data; asked of the engine through
+  PythonTools.get_package_save_info); names what was saved when a later save fails.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -1221,6 +1229,111 @@ Example:
     unreal.EditorAssetLibrary.save_asset(da.get_path_name(), only_if_is_dirty=False)
 ```
 
+### PackageSaveError
+
+```python
+class PackageSaveError(RuntimeError)
+```
+
+```text
+Base of the safe_save_packages() errors. `.result` is the per-package outcome dict.
+```
+
+#### PackageSaveError.__init__
+
+```python
+def __init__(self, message: str, result: dict)
+```
+
+### PackageSaveRefused
+
+```python
+class PackageSaveRefused(PackageSaveError)
+```
+
+```text
+safe_save_packages() refused the request before writing anything.
+```
+
+### PackageSaveFailed
+
+```python
+class PackageSaveFailed(PackageSaveError)
+```
+
+```text
+A save in safe_save_packages() failed, or the engine also saved a package that was not listed. Packages
+saved before the failure stay saved (there is no rollback).
+```
+
+### safe_save_packages
+
+```python
+def safe_save_packages(packages, *, roots, before) -> dict
+```
+
+```text
+Save exactly the packages you name, check each save, and refuse anything that would write other work.
+
+The engine's batch saves (EditorLoadingAndSavingUtils.save_packages, EditorAssetLibrary.save_loaded_assets)
+answer ONE bool: when a later package fails, the earlier ones are already on disk and nothing says which.
+Saving a package also saves its dirty external packages: for a World Partition level, every dirty actor and
+actor folder, including actors someone else edited; for a never-saved package, all of them, dirty or not. A
+level's save also rewrites its map build data even when that is clean. And dirty_delta() cannot see a second
+edit to a package that was already dirty. So:
+
+1. The WHOLE request is validated before the first write. PackageSaveRefused (nothing written) when a name is
+   not a package, a package is not loaded (or only partly loaded: its save would load the rest first, so
+   what it writes cannot be known), is outside `roots`, was already dirty in `before` (it may hold someone
+   else's unsaved edits), is empty and was never saved (nothing to write: discard it), or a save the request
+   makes would also write a package you did not list, or the request's dependencies form a cycle.
+   What a save writes comes from the engine (unreal.PythonTools.get_package_save_info): external packages,
+   External Data Layer and Content Bundle actors included, and map build data.
+2. Packages are saved one at a time, each checked, a package before any listed package whose save writes it
+   (otherwise in the order given). Just before each save the package is read again; if it is now partly
+   loaded or would write a package outside the validated plan, the run stops there. A save must return
+   True, leave the package clean and leave its file on disk. A listed package that another listed save
+   writes is saved on its own first, even when it is clean (so map build data you list is written twice).
+   An empty package (a deleted actor's) is saved by deleting its file: "deleted", checked by the file being
+   gone. A listed package that is clean and that no listed save writes is not written: "unchanged", with a
+   warning (already saved, or the edit never marked it dirty: use modify() or set_array_prop()).
+
+3. The first failure stops the run with PackageSaveFailed. Packages saved before it STAY saved (no rollback,
+   no retry); a later package whose state cannot be told apart from a write is listed in "failed" with the
+   reason in "errors". A save that also saved an unlisted dirty package stops the run the same way
+   ("also_saved"); an unlisted package that was clean cannot be seen this way, which is why step 1 refuses
+   such saves.
+
+packages: package names ('/Game/Tool/DA_X'), object paths ('/Game/Tool/DA_X.DA_X') or loaded objects; one or
+    a list. For a level with external actors, list the actor and actor folder packages you changed too
+    (dirty_delta(before)["dirtied"] lists them); they are in scope through their level's folder when they
+    are on the level's mount. External packages on another mount (a plugin's Content Bundle or External Data
+    Layer actors) need a root on that mount, e.g. '/MyPlugin/ContentBundle'.
+roots: list of folders the save may write in, e.g. ['/Game/Tool']. '/Game/Tool' covers '/Game/Tool/A', not
+    '/Game/ToolKit/A' or '/Game/Tool' itself. A whole mount ('/Game'), /Temp, /Script, /Memory, /Config and
+    __ExternalActors__ / __ExternalObjects__ folders are refused (ValueError).
+before: the names of the packages that were dirty BEFORE your edits: a set (or list/tuple). Take it with
+    set(unreal.PythonTools.get_dirty_packages(True)), the same enumeration this helper uses (dirty_snapshot()
+    skips packages whose names it cannot read, which would make someone else's package look like yours). After a
+    PackageSaveFailed, retry with the SAME `before`: a fresh snapshot counts your own unsaved packages as
+    someone else's. A package that was already dirty when your work began (for example one the engine
+    dirtied while loading a level) cannot be saved through this helper; save or discard it first.
+
+Raises PIEActiveError while PIE runs, TypeError / ValueError for malformed arguments (an empty `packages`
+included), PackageSaveRefused / PackageSaveFailed (both PackageSaveError) otherwise.
+
+Returns {"ok": True, "saved": [...], "deleted": [...], "unchanged": [...], "failed": [], "errors": {},
+"not_attempted": [], "refused": {}, "also_saved": []}; the exceptions carry the same dict as `.result`.
+"refused" and "errors" map package names to reasons. Names use the engine's spelling. Each package is its own
+engine save (and source-control checkout), which is slower than one batch save.
+
+Example:
+    before = set(unreal.PythonTools.get_dirty_packages(True))
+    # ... create or edit assets under /Game/MyTool ...
+    out = vibeue.safe_save_packages(vibeue.dirty_delta(before)["dirtied"], roots=["/Game/MyTool"],
+                                    before=before)
+```
+
 ### viewport_state
 
 ```python
@@ -1359,7 +1472,7 @@ everything start() changed, also after a start() that failed half-way.
 #### PieSession.__init__
 
 ```python
-def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None)
+def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None, min_viewport=None)
 ```
 
 #### PieSession.start
@@ -1385,7 +1498,7 @@ StopPIE (if this session started it), then put back messages, window size and se
 ### pie_session
 
 ```python
-def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None) -> PieSession
+def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None, min_viewport=None) -> PieSession
 ```
 
 ```text
@@ -1406,7 +1519,18 @@ BOTH the LevelEditorSubsystem play settings and the LevelEditorPlaySettings CDO;
 play_mode (floating window by default, so the size applies) and warmup_s; a wait, with awaits
 (never time.sleep), for player 0's controller up to timeout_s (TimeoutError after); then
 DisableAllScreenMessages when hide_screen_messages. Yields a dict {"world", "player_controller",
-"started_pie", "window", "gate", "notes"}.
+"started_pie", "window", "viewport", "gate", "notes"}: "window" is the size asked for, "viewport" the
+game viewport's measured (width, height) (None if unreadable).
+
+The viewport is about the window's size; it can be smaller where the window does not fit the screen,
+and then it is named in "notes". With -RenderOffscreen (as in scripts/run_isolated_editor.py) the
+screen is virtual and r.SetRes in size, and the engine clamps a new PIE window that exceeds it: a
+newly started editor's first 2560x1440 window came out 1280x720 (a 1274x682 viewport). There, for a
+floating window, r.SetRes is raised first to hold the window and its frame (never lowered; put back
+if no PIE window opened; otherwise left as the engine leaves it, at the last window's size).
+min_viewport=(width, height) (0: any) makes a smaller or unreadable viewport raise RuntimeError, after
+the session is undone; use it when the shots are judged for detail. With a dedicated server the
+viewport is the first client's that has one, and is not compared with the window (untested).
 
 On exit, on every path (exceptions included): EnableAllScreenMessages, StopPIE and a wait until
 the PIE world is gone (skipped with stop_on_exit=False), the window settings and the throttling /
@@ -1530,7 +1654,9 @@ poses is {name: (location, yaw, pitch[, fov])} (or a list of (name, pose) pairs,
 a pose may also be a dict with location / yaw / pitch / roll / fov). For each pose, in order: the
 camera moves there, the game runs `settle` seconds (streaming, exposure, temporal history), then
 HighResShot writes <folder>/<name>.png at exactly size (from any window size: the engine renders
-a dummy viewport of that size) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
+a dummy viewport of that size; detail that follows the screen size, such as texture streaming,
+follows the PIE viewport, so for shots judged on detail open pie_session at the output size, with
+min_viewport) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
 writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
 ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
 "SceneDepth", ...). Returns the paths in that order.
@@ -1550,8 +1676,9 @@ shot is rendered at its own size, not upscaled from the viewport's setting; None
 run_up_frames sets r.HighResScreenshotDelay (engine default 4) for the run.
 
 Restored on every path, exceptions included: the player's view target, the HUD, the on-screen
-messages, r.ScreenPercentage and r.HighResScreenshotDelay (written back through the console,
-so they keep their old values at console priority), the background-throttling setting
+messages, r.ScreenPercentage and r.HighResScreenshotDelay (set at Temp priority and taken back
+afterwards, so each falls back to the highest setting left: a value that followed the scalability
+settings still does), the background-throttling setting
 (turned off for the run so an unfocused editor does not drop to 3 fps), and the spawned camera
 is destroyed. Raises PoseCaptureError (a RuntimeError) at once when PIE is not running.
 

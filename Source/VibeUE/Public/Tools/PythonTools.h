@@ -44,6 +44,74 @@ struct VIBEUE_API FVibeUEEditorBusyState
 };
 
 /**
+ * What saving one package writes, read from the engine's own save path (FileHelpers.cpp SaveWorld / SaveAsset).
+ * Read by vibeue.safe_save_packages() before it writes anything.
+ */
+USTRUCT(BlueprintType)
+struct VIBEUE_API FVibeUEPackageSaveInfo
+{
+	GENERATED_BODY()
+
+	/** The package's name as the engine spells it (the name asked for when it is not loaded). */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	FString PackageName;
+
+	/** The package is in memory. Every other field keeps its default when it is not (or the name is not a valid long
+	 *  package name). */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bLoaded = false;
+
+	/** The package has unsaved changes (UPackage::IsDirty). */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bDirty = false;
+
+	/** UPackage::IsFullyLoaded. A save fully loads a partly loaded package first (FileHelpers.cpp
+	 *  InternalGetValidPackages), so what it writes is only known for a fully loaded one. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bFullyLoaded = false;
+
+	/** Never saved (PKG_NewlyCreated): its save also writes its CLEAN external packages. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bNewlyCreated = false;
+
+	/** Fully loaded and holds no asset (UPackage::IsEmptyPackage), e.g. a deleted actor's external package: a save
+	 *  DELETES its file. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bEmpty = false;
+
+	/** Holds a level, or a redirector to one: saved as a .umap. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bIsMap = false;
+
+	/** Where a save writes it (absolute): the existing file, else the name with .umap / .uasset. Empty when the name
+	 *  maps to no file. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	FString Filename;
+
+	/** Filename is on disk now. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	bool bFileExists = false;
+
+	/** For an external package (an actor or actor folder stored in its own file): the package of the level
+	 *  that owns it. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	FString OwnerPackage;
+
+	/** UPackage::GetExternalPackages(): the external packages a save of this package also writes when they are dirty
+	 *  (all of them when bNewlyCreated). Includes External Data Layer and Content Bundle actors. Sorted. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	TArray<FString> ExternalPackages;
+
+	/** The ExternalPackages that are dirty now (UPackage::IsDirty, as SaveExternalPackages checks). Sorted. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	TArray<FString> DirtyExternalPackages;
+
+	/** For a level: its map build data package(s), which a save of the level rewrites even when they are clean. */
+	UPROPERTY(BlueprintReadOnly, Category = "VibeUE|Python")
+	TArray<FString> MapDataPackages;
+};
+
+/**
  * Editor-safety helpers for scripts run through the engine's execute_python.
  *
  * Registered as AICallable tools via ToolsetRegistry. Python execution and API discovery
@@ -156,5 +224,20 @@ public:
 	/** The refusal text VibeUE's asset-writing services give while PIE runs, for Operation (e.g. "BlueprintService.add_timeline"). (#705) */
 	UFUNCTION(BlueprintCallable, Category="VibeUE|Python")
 	static FString GetPIEWriteRefusal(const FString& Operation);
+
+	/**
+	 * What saving PackageName writes besides itself, from the engine's own rules: its external packages, a level's map
+	 * build data, and whether the save writes, deletes (empty package) or also writes clean external packages (never
+	 * saved). Reads only: never loads, creates or dirties a package. vibeue.safe_save_packages()
+	 * uses it to refuse, before the first write, a save that would write a package nobody listed.
+	 *
+	 * Python usage:
+	 *   info = unreal.PythonTools.get_package_save_info("/Game/Maps/L_Test")
+	 *   info.is_map, list(info.external_packages), list(info.map_data_packages), info.newly_created
+	 *
+	 * @param PackageName - A long package name, e.g. /Game/Maps/L_Test (any letter case)
+	 */
+	UFUNCTION(BlueprintCallable, Category="VibeUE|Python")
+	static FVibeUEPackageSaveInfo GetPackageSaveInfo(const FString& PackageName);
 
 };

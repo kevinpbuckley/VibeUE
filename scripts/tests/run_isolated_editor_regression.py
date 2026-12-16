@@ -3,7 +3,9 @@
     python scripts/tests/run_isolated_editor_regression.py --project C:/Host/Host.uproject [--priority idle]
 
 Use a small host project with VibeUE, ModelContextProtocol and ToolsetRegistry enabled, never a project someone is
-working in (the runs only read it, but they start full editors). Prints one PASS / FAIL line per check, exits 1 on any
+working in: the runs start full editors, and the save checks create, block and delete a test asset under
+/Game/VibeUETests (a writable, disposable host; a save run that times out or crashes can leave its RunnerSave_*
+folder there, possibly read-only). Prints one PASS / FAIL line per check, exits 1 on any
 failure. About four minutes on a blank UE 5.9 host.
 
 Checks: a script with --args returns its result and its vibeue.report() (exit 0, Unicode intact); a second run makes no
@@ -12,6 +14,11 @@ its traceback (exit 1); a hung editor is killed at --timeout with its log kept (
 different ports; a script that quits the editor itself counts as ok. Then --commandlet (also alone with
 --commandlet-only): the result, --args and report come back with VibeUE's toolsets registered and exec_tool working,
 a raise returns only the script's traceback, a hang is killed, --map is a usage error.
+
+Save failures: a script that saves a read-only (or, in --commandlet on Windows, locked) asset without checking the
+bool still exits 0, and "save_failures" lists the engine's LogSavePackage lines for it, from the script's own part of
+the log; with --strict-saves the same run is a script_error (exit 1); a clean save lists none. The log-scan rules
+(scope markers, which lines count) are checked first on a fixed text, with no editor (alone: --scan-only).
 """
 
 import argparse
@@ -63,7 +70,60 @@ SCRIPTS = {
         "env = vibeue.exec_tool('VibeUE.WorkflowService', 'GetEnvironment')\n"
         "{'args': args, 'vibeue_toolsets': len([n for n in names if n.startswith('VibeUE.')]),\n"
         " 'service': bool(unreal.WorkflowService.get_environment()), 'exec_tool': 'projectFile' in str(env)}\n"),
+    # Saves an asset, blocks its file (block=readonly|lock|none), edits and saves it again WITHOUT checking the
+    # bool, as an unchecked script would, then removes it. The script itself returns normally.
+    "savefail.py": (
+        "import ctypes, os, stat, uuid\n"
+        "import vibeue\n"
+        "block = vibeue.run_args().get('block', 'readonly')\n"
+        "folder = '/Game/VibeUETests/RunnerSave_' + uuid.uuid4().hex[:8]\n"
+        "path = folder + '/PM_Save'\n"
+        "content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())\n"
+        "filename = os.path.join(content, folder[len('/Game/'):], 'PM_Save.uasset')\n"
+        "handle = None\n"
+        "out = {'block': block}\n"
+        "try:\n"
+        "    tools = unreal.AssetToolsHelpers.get_asset_tools()\n"
+        "    asset = tools.create_asset('PM_Save', folder, unreal.PhysicalMaterial,\n"
+        "                               unreal.PhysicalMaterialFactoryNew())\n"
+        "    out['first'] = unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False)\n"
+        "    if block == 'readonly':\n"
+        "        os.chmod(filename, stat.S_IREAD)\n"
+        "    elif block == 'lock':\n"
+        "        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "        kernel32.CreateFileW.restype = ctypes.c_void_p\n"
+        "        handle = kernel32.CreateFileW(filename, 0x80000000, 0, None, 3, 0x80, None)   # read, no sharing\n"
+        "        out['locked'] = handle not in (None, ctypes.c_void_p(-1).value)\n"
+        "    asset.set_editor_property('friction', 0.37)\n"
+        "    out['second'] = unreal.EditorAssetLibrary.save_asset(path, only_if_is_dirty=False)   # unchecked\n"
+        "finally:\n"
+        "    if handle not in (None, ctypes.c_void_p(-1).value):\n"
+        "        kernel32.CloseHandle(ctypes.c_void_p(handle))\n"
+        "    if os.path.exists(filename):\n"
+        "        os.chmod(filename, stat.S_IREAD | stat.S_IWRITE)\n"
+        "    out['removed'] = unreal.EditorAssetLibrary.delete_directory(folder) and not os.path.exists(filename)\n"
+        "out\n"),
 }
+
+# A log as the runner reads it: scope markers around this run's script, and the lines that count.
+_SCAN_LOG = (
+    "[2026.01.01-00.00.00:000][  0]LogSavePackage: Error: Error saving 'D:/P/Content/Startup.uasset'\n"
+    "[2026.01.01-00.00.01:000][  1]LogPython: VibeUE run other-run script start\n"
+    "[2026.01.01-00.00.02:000][  2]LogPython: VibeUE run RUNID script start\n"
+    "[2026.01.01-00.00.03:000][  3]LogFileManager: Warning: MoveFile was unable to move 'a.tmp' to 'a' "
+    "(Error Code 32), retrying in .5s...\n"
+    "[2026.01.01-00.00.03:500][  3]LogFileManager: Warning: MoveFile recovered during retry!\n"
+    "[2026.01.01-00.00.04:000][  4]LogSavePackage: Error: Cannot remove 'D:/P/Content/A.uasset' as it is read only!\n"
+    "[2026.01.01-00.00.04:000][  4]LogSavePackage: Error: Error saving 'D:/P/Content/A.uasset'\n"
+    "[2026.01.01-00.00.04:000][  4]EditorErrors: Warning: Error saving 'D:/P/Content/A.uasset'\n"
+    "[2026.01.01-00.00.05:000][  5]LogSavePackage: Warning: Error saving 'D:/P/Content/B.uasset'\n"
+    "[2026.01.01-00.00.05:000][  5]LogSavePackage: Display: Saving 'D:/P/Content/C.uasset'\n"
+    "[2026.01.01-00.00.05:000][  5]LogBlueprint: Error: an unrelated error\n"
+    "[2026.01.01-00.00.06:000][  6]LogPython: VibeUE run RUNID script end\n"
+    "[2026.01.01-00.00.07:000][  7]LogSavePackage: Error: Error saving 'D:/P/Content/Z.uasset'\n")
+_SCAN_EXPECTED = ["LogSavePackage: Error: Cannot remove 'D:/P/Content/A.uasset' as it is read only!",
+                  "LogSavePackage: Error: Error saving 'D:/P/Content/A.uasset'",
+                  "LogSavePackage: Warning: Error saving 'D:/P/Content/B.uasset'"]
 
 RESULTS = []
 
@@ -102,6 +162,61 @@ def folder_state(path):
     return count, size
 
 
+def scan_checks():
+    """The log scan alone, on a fixed text: no editor."""
+    try:
+        import run_isolated_editor as runner
+        scan = runner.save_failures_in_log
+    except (ImportError, AttributeError) as exc:
+        check("log scan: runner has save_failures_in_log", "present", repr(exc))
+        return
+    check("log scan: only LogSavePackage failures between this run's markers", _SCAN_EXPECTED,
+          scan(_SCAN_LOG, "VibeUE run RUNID"))
+    no_end = _SCAN_LOG.split("[2026.01.01-00.00.06")[0] + "[2026.01.01-00.00.09:000][  9]LogSavePackage: Error: late\n"
+    check("log scan: no end marker (the script quit the editor) reads to the end",
+          _SCAN_EXPECTED + ["LogSavePackage: Error: late"], scan(no_end, "VibeUE run RUNID"))
+    check("log scan: no start marker is unknown (None), not clean", None, scan(_SCAN_LOG, "VibeUE run MISSING"))
+    early_end = _SCAN_LOG.replace("[  3]LogFileManager", "[  2]LogPython: VibeUE run RUNID script end soon\n"
+                                  "[2026.01.01-00.00.03:000][  3]LogFileManager")
+    check("log scan: marker text inside another message is not a marker", _SCAN_EXPECTED,
+          scan(early_end, "VibeUE run RUNID"))
+    inner = _SCAN_LOG.replace("[  5]LogBlueprint: Error: an unrelated error\n",
+                              "[  5]LogPython: a message over two lines\nLogSavePackage: Error: quoted, not logged\n")
+    check("log scan: an unstamped line inside a stamped log is not a record", _SCAN_EXPECTED,
+          scan(inner, "VibeUE run RUNID"))
+    bare = "\n".join(line.split("]", 2)[-1].split(": ", 1)[-1] for line in _SCAN_LOG.splitlines())
+    check("log scan: log categories switched off is unknown (None), not clean", None, scan(bare, "VibeUE run RUNID"))
+    fake_end = _SCAN_LOG.replace("[  3]LogFileManager", "[  2]LogPython: a message over two lines\n"
+                                 "LogPython: VibeUE run RUNID script end\n[2026.01.01-00.00.03:000][  3]LogFileManager")
+    check("log scan: an unstamped end marker inside a stamped log does not end the scan", _SCAN_EXPECTED,
+          scan(fake_end, "VibeUE run RUNID"))
+
+
+def save_checks(project, extra, folder, label, block):
+    """An unchecked failed save: exit 0 with the failure listed; --strict-saves fails the run; a clean save lists
+    none."""
+    code, out = run(project, "savefail.py", extra + ["--args", "block=" + block, "--timeout", "300"], folder)
+    result = out.get("result") or {}
+    failures = out.get("save_failures")
+    check(label + " engine: the unchecked save returned False and the script returned (exit 0)",
+          (0, True, False), (code, result.get("first"), result.get("second")))
+    check(label + ": test asset removed", True, result.get("removed"))
+    if block == "lock":
+        check(label + ": the file was held open", True, result.get("locked"))
+    check(label + ": save_failures lists the asset's LogSavePackage lines", True,
+          bool(failures) and all(line.startswith("LogSavePackage:") and "PM_Save" in line for line in failures))
+    code, strict = run(project, "savefail.py", extra + ["--args", "block=" + block, "--strict-saves",
+                                                        "--timeout", "300"], folder)
+    check(label + " --strict-saves: script_error, exit 1", (1, "script_error"), (code, strict.get("status")))
+    check(label + " --strict-saves: the error names the failed save", True, "PM_Save" in (strict.get("error") or ""))
+    check(label + " --strict-saves: test asset removed", True, (strict.get("result") or {}).get("removed"))
+    code, clean = run(project, "savefail.py", extra + ["--args", "block=none", "--strict-saves", "--timeout", "300"],
+                      folder)
+    check(label + " clean save: ok under --strict-saves, save_failures empty", (0, True, []),
+          (code, (clean.get("result") or {}).get("second"), clean.get("save_failures")))
+    check(label + " clean save: test asset removed", True, (clean.get("result") or {}).get("removed"))
+
+
 def commandlet_checks(project, priority, folder):
     """--commandlet: the same contract in UnrealEditor-Cmd -run=pythonscript, VibeUE's toolsets registered."""
     common = ["--commandlet", "--priority", priority]
@@ -130,23 +245,33 @@ def commandlet_checks(project, priority, folder):
     code, _ = run(project, "ok.py", common + ["--map", "/Game/Nothing"], folder)
     check("commandlet --map: usage error", 64, code)
 
+    save_checks(project, common, folder, "commandlet save (read-only)", "readonly")
+    if os.name == "nt":
+        save_checks(project, common, folder, "commandlet save (file held open without sharing)", "lock")
+
 
 def main():
     vibeue_client.use_utf8_output()
     parser = argparse.ArgumentParser()
-    parser.add_argument("--project", required=True)
+    parser.add_argument("--project")
     parser.add_argument("--priority", default="normal")
     parser.add_argument("--rhi", default="offscreen")
-    parser.add_argument("--commandlet-only", action="store_true",
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--scan-only", action="store_true", help="only the offline log-scan checks (no editor)")
+    only.add_argument("--commandlet-only", action="store_true",
                         help="only the --commandlet checks (no editor is started; under a minute when warm)")
     args = parser.parse_args()
+    if not args.project and not args.scan_only:
+        parser.error("--project is required (except with --scan-only)")
     common = ["--priority", args.priority, "--rhi", args.rhi]
     folder = tempfile.mkdtemp(prefix="isolated_runner_test_")
     for name, text in SCRIPTS.items():
         with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
             handle.write(text)
-    if args.commandlet_only:
-        commandlet_checks(args.project, args.priority, folder)
+    scan_checks()
+    if args.scan_only or args.commandlet_only:
+        if args.commandlet_only:
+            commandlet_checks(args.project, args.priority, folder)
         shutil.rmtree(folder, ignore_errors=True)
         failed = RESULTS.count(False)
         print("{} passed, {} failed".format(RESULTS.count(True), failed))
@@ -161,6 +286,7 @@ def main():
           ((first.get("report") or {}).get("args"), (first.get("report") or {}).get("text")))
     check("ok: editor gone", False, vibeue_client.pid_alive(first.get("pid")))
     check("ok: UserDir deleted", False, os.path.isdir(os.path.join(first.get("run_dir", ""), "UserDir")))
+    check("ok: no save failures", [], first.get("save_failures"))
     print("     timings {}".format(first.get("timings")))
 
     # 2. A second run makes no pip install: nothing in its UserDir, the shared pip folder untouched.
@@ -207,7 +333,10 @@ def main():
     check("self quit: exit code", 0, code)
     check("self quit: report", {"step": "quitting"}, quit_run.get("report"))
 
-    # 7. --commandlet: the same script contract with no editor.
+    # 7. A save that fails while the script returns normally.
+    save_checks(args.project, common, folder, "editor save (read-only)", "readonly")
+
+    # 8. --commandlet: the same script contract with no editor.
     commandlet_checks(args.project, args.priority, folder)
 
     shutil.rmtree(folder, ignore_errors=True)

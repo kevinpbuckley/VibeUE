@@ -71,6 +71,10 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
 - set_prop_pie() / get_prop() / set_array_prop() — property writes that do not rebuild a live PIE
   actor's components, reads that do not raise, and array writes that really mark the package dirty.
 - dirty_snapshot() / dirty_delta() — bracket an audit to see which packages it dirtied.
+- safe_save_packages(packages, roots=..., before=...) — save exactly the listed packages, one at a time and
+  checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
+  save would also write a package not listed (external actors, map build data; asked of the engine through
+  PythonTools.get_package_save_info); names what was saved when a later save fails.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -91,6 +95,8 @@ import inspect
 import json
 import math
 import os
+import re
+import struct
 import sys
 import time
 from typing import Any, Callable, Optional
@@ -2590,6 +2596,477 @@ def set_array_prop(obj, name: str, values, *, force_dirty: bool = True) -> dict:
     return out
 
 
+# --- Checked, scoped package saves --------------------------------------------------------------
+
+class PackageSaveError(RuntimeError):
+    """Base of the safe_save_packages() errors. `.result` is the per-package outcome dict."""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = result
+
+
+class PackageSaveRefused(PackageSaveError):
+    """safe_save_packages() refused the request before writing anything."""
+
+
+class PackageSaveFailed(PackageSaveError):
+    """A save in safe_save_packages() failed, or the engine also saved a package that was not listed. Packages
+    saved before the failure stay saved (there is no rollback)."""
+
+
+_EXTERNAL_FOLDERS = ("__ExternalActors__", "__ExternalObjects__")
+_UNSCOPABLE_MOUNTS = ("/Temp", "/Script", "/Memory", "/Config")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _fold(name: str) -> str:
+    """Package names compare case-insensitively, ASCII letters only (as FName does)."""
+    return name.translate(_ASCII_LOWER)
+
+
+def _clean_root(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("root must be a folder path string such as '/Game/MyTool': {!r}".format(value))
+    root = value.strip().rstrip("/")
+    if not root.startswith("/") or "//" in root or "." in root or ":" in root or root.count("/") < 2:
+        raise ValueError("root must be a folder inside a mount point, such as '/Game/MyTool' (a whole mount "
+                         "like '/Game' is too wide to scope a save): {!r}".format(value))
+    if _fold(root).startswith(tuple(_fold(m) + "/" for m in _UNSCOPABLE_MOUNTS)):
+        raise ValueError("{} hold no saveable content: {!r}".format(", ".join(_UNSCOPABLE_MOUNTS), value))
+    if any("/{}/".format(_fold(f)) in _fold(root) + "/" for f in _EXTERNAL_FOLDERS):
+        raise ValueError("give the level's folder as the root, not its {} folder: {!r}".format(
+            " / ".join(_EXTERNAL_FOLDERS), value))
+    return root
+
+
+def _under_root(path: str, root: str) -> bool:
+    """A package inside the folder `root` ('/Game/Tool' covers '/Game/Tool/A', not '/Game/ToolKit/A')."""
+    return _fold(path).startswith(_fold(root) + "/")
+
+
+def _mount(name: str) -> str:
+    parts = name.split("/", 2)
+    return _fold(parts[1]) if name.startswith("/") and len(parts) > 1 else ""
+
+
+_INVALID_PACKAGE_CHARS = set("\\:*?\"<>|' ,.&!~\n\r\t@#")   # INVALID_LONGPACKAGE_CHARACTERS (NameTypes.h)
+_INVALID_OBJECT_CHARS = set("\"' ,/.:|&!~\n\r\t@#(){}[]=;^%$`")   # INVALID_OBJECTNAME_CHARACTERS
+_MAX_NAME = 1023                                              # NAME_SIZE - 1, in UTF-16 units (TCHAR)
+
+
+def _tchar_len(text: str) -> int:
+    try:
+        return len(text.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:   # a lone surrogate: not a name the engine can hold
+        return _MAX_NAME + 1
+
+
+def _is_package_name(name) -> bool:
+    """A long package name ('/Game/A/B'): not an object path, not a file path."""
+    if not (isinstance(name, str) and name.startswith("/") and name.count("/") >= 2 and "\x00" not in name):
+        return False
+    parts = name.split("/")[1:]
+    return all(parts) and _tchar_len(name) <= _MAX_NAME and not _INVALID_PACKAGE_CHARS & set(name)
+
+
+def _package_of_path(path: str):
+    """'/Game/A/B', '/Game/A/B.B' or '/Game/A/B.B:Sub.Sub' -> ('/Game/A/B', subobject path or None); None when
+    the text is not one of those forms (checked here, so a malformed path never reaches an engine lookup)."""
+    package, sep, objects = path.partition(".")
+    if not _is_package_name(package):
+        return None
+    if not sep:
+        return package, None
+    top, colon, sub = objects.partition(":")
+    names = [top] + ([n for n in sub.split(".")] if colon else [])
+    # The whole suffix is bounded, not only each name: an unresolved subobject path can leave the rest of it to be
+    # made into one FName (UObjectGlobals.cpp ResolveName2 / StaticFindObject), which asserts past NAME_SIZE.
+    if "\x00" in objects or _tchar_len(objects) > _MAX_NAME:
+        return None
+    if not all(n and not _INVALID_OBJECT_CHARS & set(n) for n in names):
+        return None
+    return package, (path if colon else None)
+
+
+def _scope_path(package: str) -> str:
+    """'/Game/__ExternalActors__/Maps/L/0/AB/XYZ' -> '/Game/Maps/L/0/AB/XYZ'; other names unchanged."""
+    parts = package.split("/")
+    if len(parts) > 3 and _fold(parts[2]) in {_fold(f) for f in _EXTERNAL_FOLDERS}:
+        return "/".join(parts[:2] + parts[3:])
+    return package
+
+
+def _in_scope(name: str, owner: str, roots: list) -> bool:
+    """In a root by its own path, or an external package of a level in a root and stored on the level's mount.
+    (External packages on another mount, such as a plugin's Content Bundle or External Data Layer actors, need a
+    root on that mount, e.g. '/MyPlugin/ContentBundle'.)"""
+    if any(_under_root(_scope_path(name), r) for r in roots):
+        return True
+    return bool(owner) and _mount(owner) == _mount(name) and any(_under_root(owner, r) for r in roots)
+
+
+def _resolve_package_name(value) -> str:
+    """A package name from a name, an object path or a loaded object. A loaded subobject path
+    ('/Game/Maps/L.L:PersistentLevel.Actor') resolves to the object's own package, which for an external actor
+    is its external package, not the level. An unresolved subobject path comes back unchanged (and is refused)."""
+    if isinstance(value, unreal.Object):
+        package = value.get_package()
+        if package is None:
+            raise ValueError("object has no package: {!r}".format(value))
+        return package.get_name()
+    if not isinstance(value, str):
+        raise TypeError("not a package name or object: {!r}".format(value))
+    value = value.strip()
+    parsed = _package_of_path(value)
+    if parsed is None:
+        return value                                           # refused: not a package name
+    package_name, subobject = parsed
+    if subobject is None:
+        return package_name
+    obj = unreal.find_object(None, subobject) if unreal.find_package(package_name) is not None else None
+    package = obj.get_package() if obj is not None else None
+    return package.get_name() if package is not None else value
+
+
+def _package_save_info(name: str):
+    """unreal.PythonTools.get_package_save_info(name); one place, so a test can stand in for the engine."""
+    return unreal.PythonTools.get_package_save_info(name)
+
+
+def _would_write(info) -> set:
+    """The other packages the engine writes when it saves this package (FileHelpers.cpp SaveWorld / SaveAsset)."""
+    externals = info.external_packages if info.newly_created else info.dirty_external_packages
+    return {str(p) for p in externals} | {str(p) for p in info.map_data_packages}
+
+
+_NO_FILE = "no file"
+
+
+def _file_stamp(filename: str):
+    """(mtime_ns, size); _NO_FILE when there is no such file. Other errors raise: an unreadable state is not an
+    absent file."""
+    try:
+        stat_result = os.stat(filename)
+    except FileNotFoundError:
+        return _NO_FILE
+    return (stat_result.st_mtime_ns, stat_result.st_size)
+
+
+def safe_save_packages(packages, *, roots, before) -> dict:
+    """Save exactly the packages you name, check each save, and refuse anything that would write other work.
+
+    The engine's batch saves (EditorLoadingAndSavingUtils.save_packages, EditorAssetLibrary.save_loaded_assets)
+    answer ONE bool: when a later package fails, the earlier ones are already on disk and nothing says which.
+    Saving a package also saves its dirty external packages: for a World Partition level, every dirty actor and
+    actor folder, including actors someone else edited; for a never-saved package, all of them, dirty or not. A
+    level's save also rewrites its map build data even when that is clean. And dirty_delta() cannot see a second
+    edit to a package that was already dirty. So:
+
+    1. The WHOLE request is validated before the first write. PackageSaveRefused (nothing written) when a name is
+       not a package, a package is not loaded (or only partly loaded: its save would load the rest first, so
+       what it writes cannot be known), is outside `roots`, was already dirty in `before` (it may hold someone
+       else's unsaved edits), is empty and was never saved (nothing to write: discard it), or a save the request
+       makes would also write a package you did not list, or the request's dependencies form a cycle.
+       What a save writes comes from the engine (unreal.PythonTools.get_package_save_info): external packages,
+       External Data Layer and Content Bundle actors included, and map build data.
+    2. Packages are saved one at a time, each checked, a package before any listed package whose save writes it
+       (otherwise in the order given). Just before each save the package is read again; if it is now partly
+       loaded or would write a package outside the validated plan, the run stops there. A save must return
+       True, leave the package clean and leave its file on disk. A listed package that another listed save
+       writes is saved on its own first, even when it is clean (so map build data you list is written twice).
+       An empty package (a deleted actor's) is saved by deleting its file: "deleted", checked by the file being
+       gone. A listed package that is clean and that no listed save writes is not written: "unchanged", with a
+       warning (already saved, or the edit never marked it dirty: use modify() or set_array_prop()).
+
+    3. The first failure stops the run with PackageSaveFailed. Packages saved before it STAY saved (no rollback,
+       no retry); a later package whose state cannot be told apart from a write is listed in "failed" with the
+       reason in "errors". A save that also saved an unlisted dirty package stops the run the same way
+       ("also_saved"); an unlisted package that was clean cannot be seen this way, which is why step 1 refuses
+       such saves.
+
+    packages: package names ('/Game/Tool/DA_X'), object paths ('/Game/Tool/DA_X.DA_X') or loaded objects; one or
+        a list. For a level with external actors, list the actor and actor folder packages you changed too
+        (dirty_delta(before)["dirtied"] lists them); they are in scope through their level's folder when they
+        are on the level's mount. External packages on another mount (a plugin's Content Bundle or External Data
+        Layer actors) need a root on that mount, e.g. '/MyPlugin/ContentBundle'.
+    roots: list of folders the save may write in, e.g. ['/Game/Tool']. '/Game/Tool' covers '/Game/Tool/A', not
+        '/Game/ToolKit/A' or '/Game/Tool' itself. A whole mount ('/Game'), /Temp, /Script, /Memory, /Config and
+        __ExternalActors__ / __ExternalObjects__ folders are refused (ValueError).
+    before: the names of the packages that were dirty BEFORE your edits: a set (or list/tuple). Take it with
+        set(unreal.PythonTools.get_dirty_packages(True)), the same enumeration this helper uses (dirty_snapshot()
+        skips packages whose names it cannot read, which would make someone else's package look like yours). After a
+        PackageSaveFailed, retry with the SAME `before`: a fresh snapshot counts your own unsaved packages as
+        someone else's. A package that was already dirty when your work began (for example one the engine
+        dirtied while loading a level) cannot be saved through this helper; save or discard it first.
+
+    Raises PIEActiveError while PIE runs, TypeError / ValueError for malformed arguments (an empty `packages`
+    included), PackageSaveRefused / PackageSaveFailed (both PackageSaveError) otherwise.
+
+    Returns {"ok": True, "saved": [...], "deleted": [...], "unchanged": [...], "failed": [], "errors": {},
+    "not_attempted": [], "refused": {}, "also_saved": []}; the exceptions carry the same dict as `.result`.
+    "refused" and "errors" map package names to reasons. Names use the engine's spelling. Each package is its own
+    engine save (and source-control checkout), which is slower than one batch save.
+
+    Example:
+        before = set(unreal.PythonTools.get_dirty_packages(True))
+        # ... create or edit assets under /Game/MyTool ...
+        out = vibeue.safe_save_packages(vibeue.dirty_delta(before)["dirtied"], roots=["/Game/MyTool"],
+                                        before=before)
+    """
+    require_no_pie("safe_save_packages")
+    if not isinstance(before, (set, frozenset, list, tuple)):
+        raise TypeError("before must be the set of dirty package names from before your edits "
+                        "(set(unreal.PythonTools.get_dirty_packages(True))), got {}".format(type(before).__name__))
+    bad = [p for p in before if not _is_package_name(p)]
+    if bad:
+        raise ValueError("before holds entries that are not package names: {!r}".format(bad[:5]))
+    if isinstance(roots, (str, bytes, dict)):
+        raise ValueError("roots must be a list of folders such as ['/Game/MyTool'], got {}".format(
+            type(roots).__name__))
+    clean_roots = [_clean_root(r) for r in roots]
+    if not clean_roots:
+        raise ValueError("roots is empty")
+    if isinstance(packages, (str, unreal.Object)):
+        packages = [packages]
+    if isinstance(packages, (bytes, dict)):
+        raise TypeError("packages must be a list of package names or objects, got {} (for dirty_delta() pass its "
+                        "['dirtied'] list)".format(type(packages).__name__))
+    requested = [_resolve_package_name(p) for p in packages]
+    if not requested:
+        raise ValueError("packages is empty")
+    pre_dirty = {_fold(p) for p in before}
+    utils = unreal.EditorLoadingAndSavingUtils
+
+    # Enumerate first: listing dirty world packages can itself mark a never-saved world dirty
+    # (FileHelpers.cpp EnumerateDirtyWorldPackages), so every package's state is read after it.
+    dirty_now = set(unreal.PythonTools.get_dirty_packages(True))
+    result = {"ok": False, "saved": [], "deleted": [], "unchanged": [], "failed": [], "errors": {},
+              "not_attempted": [], "refused": {}, "also_saved": []}
+    names, info, seen = [], {}, set()
+    for value in requested:
+        if not _is_package_name(value):
+            if _fold(value) not in seen:
+                seen.add(_fold(value))
+                names.append(value)
+                result["refused"][value] = "not loaded, or not a package name"
+            continue
+        i = _package_save_info(value)
+        name = str(i.package_name)
+        if _fold(name) not in seen:
+            seen.add(_fold(name))
+            names.append(name)
+            info[name] = i
+
+    for name in names:
+        i = info.get(name)
+        if name in result["refused"]:
+            continue
+        if not i.loaded:
+            result["refused"][name] = "not loaded (no such package in memory)"
+        elif not i.fully_loaded:
+            result["refused"][name] = ("only partly loaded: its save would load the rest first, so what it writes "
+                                       "cannot be checked (load it fully, e.g. EditorAssetLibrary.load_asset)")
+        elif not str(i.filename):
+            result["refused"][name] = "no file path for this package"
+        elif i.empty and not i.file_exists:
+            result["refused"][name] = "empty and no file on disk: nothing to write or delete (discard it instead)"
+        elif not _in_scope(name, str(i.owner_package), clean_roots):
+            result["refused"][name] = "outside roots {}".format(clean_roots)
+        elif _fold(name) in pre_dirty:
+            result["refused"][name] = ("already dirty in `before`: it may hold unsaved edits that are not yours "
+                                       "(after a failed save, retry with the original `before`)")
+
+    # The write plan: the dirty listed packages, plus every listed package one of their saves writes (which is
+    # then saved too, so its own writes count), to a fixed point.
+    by_fold = {_fold(n): n for n in names}
+    valid = [n for n in names if n not in result["refused"]]
+    to_save = {n for n in valid if info[n].dirty}
+    pending = list(to_save)
+    while pending:
+        for w in _would_write(info[pending.pop()]):
+            listed = by_fold.get(_fold(w))
+            if listed in info and listed not in to_save and listed not in result["refused"]:
+                to_save.add(listed)
+                pending.append(listed)
+    for name in [n for n in valid if n in to_save]:
+        i = info[name]
+        unlisted = [w for w in sorted(_would_write(i)) if _fold(w) not in seen]
+        if unlisted:
+            why = []
+            if set(unlisted) & {str(d) for d in i.map_data_packages}:
+                why.append("a level's save rewrites its map build data even when it is clean")
+            if i.newly_created and set(unlisted) & {str(e) for e in i.external_packages}:
+                why.append("a never-saved package's save writes all its external packages")
+            result["refused"][name] = "saving it would also write {} package(s) you did not list{}: {}".format(
+                len(unlisted), " ({})".format("; ".join(why)) if why else "", unlisted)
+    if result["refused"]:
+        result["not_attempted"] = [n for n in names if n not in result["refused"]]
+        raise PackageSaveRefused("safe_save_packages refused, nothing was written: {}".format(
+            "; ".join("{}: {}".format(k, v) for k, v in result["refused"].items())), result)
+
+    # Dependencies first: a package before every listed save that writes it; otherwise the caller's order.
+    position = {n: k for k, n in enumerate(names)}
+    deps = {n: sorted({by_fold[_fold(w)] for w in _would_write(info[n]) if _fold(w) in by_fold},
+                      key=position.get) if n in to_save else [] for n in names}
+    order, placed, visiting, cycle = [], set(), [], []
+
+    def _place(name):
+        if name in placed or cycle:
+            return
+        if name in visiting:
+            cycle.extend(visiting[visiting.index(name):] + [name])
+            return
+        visiting.append(name)
+        for dep in deps[name]:
+            _place(dep)
+        visiting.pop()
+        placed.add(name)
+        order.append(name)
+    for name in names:
+        _place(name)
+    if cycle:
+        result["refused"] = {n: "each of these saves writes the next, in a cycle: {}".format(" -> ".join(cycle))
+                             for n in dict.fromkeys(cycle)}
+        result["not_attempted"] = [n for n in names if n not in result["refused"]]
+        raise PackageSaveRefused("safe_save_packages refused, nothing was written: dependency cycle {}".format(
+            " -> ".join(cycle)), result)
+
+    unlisted_dirty = sorted(p for p in dirty_now if _fold(p) not in seen)
+    stamps = {}
+    for n in order:
+        try:
+            stamps[n] = _file_stamp(str(info[n].filename))
+        except OSError as exc:
+            result["refused"][n] = "cannot read its file: {!r}".format(exc)
+            continue
+        if info[n].empty and stamps[n] == _NO_FILE:   # the baseline every later "deleted" is judged against
+            result["refused"][n] = "empty and no file on disk: nothing to write or delete"
+    if result["refused"]:
+        result["not_attempted"] = [n for n in order if n not in result["refused"]]
+        raise PackageSaveRefused("safe_save_packages refused, nothing was written: {}".format(
+            "; ".join("{}: {}".format(k, v) for k, v in result["refused"].items())), result)
+
+    def _swept():
+        out = []
+        for p in unlisted_dirty:
+            package = unreal.find_package(p)
+            if package is None or not utils.is_package_dirty(package):
+                out.append(p)
+        return out
+
+    def _sort_rest(index):
+        """Sort order[index + 1:] by what is on disk and in memory now: written, deleted, not attempted, or (when
+        the two disagree) failed with the reason."""
+        for later in order[index + 1:]:
+            i = info[later]
+            try:
+                now = _file_stamp(str(i.filename))
+                package = unreal.find_package(later)
+                dirty = package is not None and bool(utils.is_package_dirty(package))
+            except Exception as exc:   # noqa: BLE001 - report it as unknown
+                result["failed"].append(later)
+                result["errors"][later] = "outcome unknown: {!r}".format(exc)
+                continue
+            changed = now != stamps[later]
+            if i.empty and stamps[later] != _NO_FILE and now == _NO_FILE:
+                result["deleted"].append(later)
+            elif package is None:
+                result["failed"].append(later)
+                result["errors"][later] = "outcome unknown: no longer loaded (file {})".format(
+                    "changed" if changed else "unchanged")
+            elif changed and not dirty and now != _NO_FILE:
+                result["saved"].append(later)
+            elif not changed and (dirty or not i.dirty):
+                result["not_attempted"].append(later)
+            else:
+                result["failed"].append(later)
+                result["errors"][later] = "outcome unknown: file {}, package {}".format(
+                    "changed" if changed else "unchanged", "dirty" if dirty else "clean")
+
+    def _stop(index, message):
+        _sort_rest(index)
+        if not result["also_saved"] and "also_saved" not in result["errors"]:
+            try:
+                result["also_saved"] = _swept()
+            except Exception as exc:   # noqa: BLE001 - keep the outcome
+                result["errors"]["also_saved"] = "could not check: {!r}".format(exc)
+        return PackageSaveFailed("{}; already saved: {}; not attempted: {}; unlisted packages also saved: {}".format(
+            message, result["saved"] + result["deleted"] or "none", result["not_attempted"] or "none",
+            result["also_saved"] or "none"), result)
+
+    index, name = -1, None
+    try:
+        for index, name in enumerate(order):
+            i = info[name]
+            if name not in to_save:
+                result["unchanged"].append(name)
+                continue
+            filename = str(i.filename)
+            package = unreal.find_package(name)
+            fresh = _package_save_info(name)
+            planned = {_fold(w) for w in _would_write(i)}
+            new_writes = [w for w in sorted(_would_write(fresh)) if _fold(w) not in planned]
+            problem = ("no longer loaded" if package is None or not fresh.loaded else
+                       "now only partly loaded" if not fresh.fully_loaded else
+                       "its save would now also write package(s) outside the validated plan: {}".format(new_writes)
+                       if new_writes else None)
+            if problem:
+                result["failed"].append(name)
+                result["errors"][name] = problem
+                raise _stop(index, "{} not saved: {}".format(name, problem))
+            returned = bool(utils.save_packages([package], False))
+            after = unreal.find_package(name)
+            now = _file_stamp(filename)
+            if i.empty:
+                ok = returned and now == _NO_FILE
+                error = "save returned {}; file {}".format(returned, "gone" if now == _NO_FILE else "still on disk")
+            else:
+                still_dirty = after is None or bool(utils.is_package_dirty(after))
+                ok = returned and not still_dirty and now != _NO_FILE
+                error = "save returned {}; package {}; file {}".format(
+                    returned, "still dirty" if still_dirty else "clean", "missing" if now == _NO_FILE else "on disk")
+            if not ok:
+                result["failed"].append(name)
+                result["errors"][name] = error
+                raise _stop(index, "saving {} failed ({})".format(name, error))
+            result["deleted" if i.empty else "saved"].append(name)
+            swept = _swept()
+            if swept:
+                result["also_saved"] = swept
+                raise _stop(index, "saving {} also saved package(s) that were not listed: {}; stopped".format(
+                    name, swept))
+    except PackageSaveFailed:
+        raise
+    except Exception as exc:   # noqa: BLE001 - an engine call raised mid-run: report what is known
+        recorded = result["saved"] + result["deleted"] + result["unchanged"] + result["failed"]
+        if name not in recorded:
+            result["failed"].append(name)
+            result["errors"][name] = "raised {!r}".format(exc)
+            raise _stop(index, "saving {} raised {!r}".format(name, exc)) from exc
+        result["errors"]["also_saved"] = "checking after saving {} raised {!r}".format(name, exc)
+        raise _stop(index, "checking for unlisted writes after saving {} raised {!r}".format(name, exc)) from exc
+
+    try:
+        result["also_saved"] = sorted(p for p in dirty_now - set(unreal.PythonTools.get_dirty_packages(True))
+                                      if _fold(p) not in seen)
+    except Exception as exc:   # noqa: BLE001 - every save is done; the final check could not run
+        result["errors"]["also_saved"] = "final check raised {!r}".format(exc)
+        raise PackageSaveFailed("every listed save succeeded, but the final check for unlisted writes raised {!r}"
+                                .format(exc), result) from exc
+    if result["also_saved"]:
+        raise PackageSaveFailed("the engine also saved package(s) that were not listed: {}".format(
+            result["also_saved"]), result)
+    if result["unchanged"]:
+        try:
+            unreal.log_warning("vibeue.safe_save_packages: not dirty, not written (already saved, or the edit did "
+                               "not mark them dirty): {}".format(result["unchanged"]))
+        except Exception:   # noqa: BLE001 - logging is best effort
+            pass
+    result["ok"] = True
+    return result
+
+
 # --- Editor-state brackets -------------------------------------------------------------------
 
 @contextlib.contextmanager
@@ -2885,6 +3362,97 @@ def _pie_running() -> bool:
         return game_world() is not None
 
 
+# A measured game viewport smaller than the window asked for by more than this (pixels) is reported.
+_VIEWPORT_SLACK_PX = 8
+# Room around a floating PIE window for its frame and title bar (about 6 x 40 px in UE 5.9), with spare.
+_WINDOW_FRAME_PX = 64
+
+
+def _game_viewport_size(world):
+    """(width, height) of world's game viewport in pixels, or None when unknown. The engine answers 1x1 for
+    a world without a game viewport (a dedicated server), so 1 or less counts as unknown. One place for
+    the read, so a test can stand in a fake."""
+    try:
+        size = unreal.WidgetLayoutLibrary.get_viewport_size(world)
+        width, height = int(round(size.x)), int(round(size.y))
+    except Exception:
+        return None
+    return (width, height) if width > 1 and height > 1 else None
+
+
+def _viewport_short(asked, got) -> bool:
+    """Whether the measured viewport got is smaller than the window asked for, beyond a few pixels."""
+    return got[0] < asked[0] - _VIEWPORT_SLACK_PX or got[1] < asked[1] - _VIEWPORT_SLACK_PX
+
+
+def _viewport_meets(got, minimum) -> bool:
+    """Whether got is at least minimum in both dimensions (0 in minimum: any size)."""
+    return got[0] >= minimum[0] and got[1] >= minimum[1]
+
+
+def _min_viewport(value):
+    """min_viewport as a (width, height) tuple of non-negative ints, or None; ValueError otherwise."""
+    if value is None:
+        return None
+    try:
+        width, height = value
+        if isinstance(width, bool) or isinstance(height, bool) or int(width) != width or int(height) != height:
+            raise ValueError
+        width, height = int(width), int(height)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("vibeue.pie_session: min_viewport must be (width, height) in whole pixels, got {!r}".format(
+            value)) from None
+    if width < 0 or height < 0:
+        raise ValueError("vibeue.pie_session: min_viewport must not be negative, got {!r}".format(value))
+    return (width, height)
+
+
+def _rendering_offscreen() -> bool:
+    """Whether this editor runs with -RenderOffscreen (Slate's null application, no real display)."""
+    try:
+        line = unreal.SystemLibrary.get_command_line() or ""
+    except Exception:
+        return False
+    return re.search(r"(^|\s)-renderoffscreen(\s|$)", line, re.IGNORECASE) is not None
+
+
+def _parse_setres(text):
+    """(width, height) from an r.SetRes value of the form WIDTHxHEIGHT plus mode letters ("1280x720wf",
+    "3840X2160w"), or None for anything else (such a value is left alone, never written back)."""
+    match = re.fullmatch(r"(\d+)x(\d+)[a-z]*", (text or "").strip(), re.IGNORECASE)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _fit_offscreen_display(width: int, height: int):
+    """With -RenderOffscreen, make the editor's virtual display hold the PIE window about to open.
+
+    There, the display Slate places windows on is r.SetRes in size (NullApplication.cpp) and a new PIE
+    window larger than it is clamped to it (SWindow SaneWindowPlacement). A newly started editor holds the
+    ini's 1280x720, so a larger first PIE window came out 1280x720 (a 1274x682 viewport); the engine then
+    sets r.SetRes to each window's size from the play settings, so a later, larger window was clamped again.
+    r.SetRes is only raised (never lowered), to the window plus its frame, at the priority the ini value
+    has (SystemSettingsIni), as the engine's own write keeps it. Returns (value before, value written,
+    note): nothing written when the display is already large enough or the editor renders on screen."""
+    if not _rendering_offscreen() or width <= 0 or height <= 0:
+        return None, None, None
+    need = (int(width) + _WINDOW_FRAME_PX, int(height) + _WINDOW_FRAME_PX)
+    before = unreal.SystemLibrary.get_console_variable_string_value("r.SetRes")
+    have = _parse_setres(before)
+    if have is None:
+        return None, None, ("r.SetRes is {!r}, not WIDTHxHEIGHT: left alone, so with -RenderOffscreen the PIE "
+                            "window may be clamped to it".format(before))
+    if have[0] >= need[0] and have[1] >= need[1]:
+        return None, None, None
+    need = (max(need[0], have[0]), max(need[1], have[1]))
+    want = "{}x{}w".format(need[0], need[1])
+    unreal.SystemLibrary.execute_console_command(None, "SetCVar r.SetRes {} -setby=SystemSettingsIni".format(want))
+    now = unreal.SystemLibrary.get_console_variable_string_value("r.SetRes")
+    if now.lower() == want:
+        return before.strip(), want, None
+    return None, None, ("r.SetRes stays {} (set at a higher priority than the ini): with -RenderOffscreen the PIE "
+                        "window is clamped to that size".format(now))
+
+
 async def _await_until(predicate, timeout_s: float, step_s: float = 0.1):
     """Poll predicate() with await asyncio.sleep(step_s) until it is truthy or the wall-clock deadline
     passes; returns the truthy value or None. The editor ticks during each await."""
@@ -2909,7 +3477,8 @@ class PieSession(object):
                  position=(0, 0), play_mode: str = "PlayMode_InEditorFloating",
                  warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None,
                  net_mode: Optional[str] = None, stop_on_exit: bool = True,
-                 game_mode: Optional[str] = None):
+                 game_mode: Optional[str] = None, min_viewport=None):
+        self.min_viewport = _min_viewport(min_viewport)
         self.width = int(width)
         self.height = int(height)
         self.hide_screen_messages = bool(hide_screen_messages)
@@ -2920,10 +3489,13 @@ class PieSession(object):
         self.stop_on_exit = bool(stop_on_exit)
         self.game_mode = game_mode or None
         self.state = {"world": None, "player_controller": None, "started_pie": False,
-                      "window": (self.width, self.height), "gate": None, "game_mode": None, "notes": []}
+                      "window": (self.width, self.height), "viewport": None, "gate": None, "game_mode": None,
+                      "notes": []}
         self._gate = GateSession(clients=clients, net_mode=net_mode, throttle=False)
         self._window_before = []      # [(settings object, {field: value}), ...]
         self._hid_messages = False
+        self._setres_before = None    # r.SetRes before _fit_offscreen_display raised it, and the value written
+        self._setres_written = None
         self._requested_pie = False   # StartPIE was sent (it may have raised after PIE came up)
         self._started = False
         self._stopped = False
@@ -2948,6 +3520,72 @@ class PieSession(object):
             settings.set_editor_property("new_window_height", self.height)
             if position is not None:
                 settings.set_editor_property("new_window_position", position)
+        if self._floating():
+            self._setres_before, self._setres_written, note = _fit_offscreen_display(self.width, self.height)
+            if note:
+                self.state["notes"].append(note)
+
+    def _restore_offscreen_display(self):
+        """Put r.SetRes back while it still holds the value written here: no PIE window opened (one that opens
+        sets r.SetRes to its window size from the play settings, which never equals the window plus its frame)."""
+        written, self._setres_written = self._setres_written, None
+        if written is None:
+            return
+        try:
+            if unreal.SystemLibrary.get_console_variable_string_value("r.SetRes").lower() == written:
+                unreal.SystemLibrary.execute_console_command(
+                    None, "SetCVar r.SetRes {} -setby=SystemSettingsIni".format(self._setres_before))
+        except Exception as exc:
+            unreal.log_warning("vibeue.pie_session: could not restore r.SetRes: {}".format(exc))
+
+    def _floating(self) -> bool:
+        """Whether this session opens new PIE windows (the ones sized from the play settings)."""
+        return bool(self.game_mode) or self.play_mode == "PlayMode_InEditorFloating"
+
+    async def _measure_viewport(self, world):
+        """Record the game viewport's size; note a smaller one than asked for; enforce min_viewport."""
+        server = False
+        try:
+            server = bool(unreal.SystemLibrary.is_dedicated_server(world))
+        except Exception:
+            pass
+
+        def _read():
+            if not server:
+                return _game_viewport_size(world)
+            # A dedicated server has no viewport: the first client world that has one (any mount, not only /Game).
+            try:
+                others = list(unreal.EditorLevelLibrary.get_pie_worlds(False))
+            except Exception:
+                return None
+            for other in others:
+                if other is None:
+                    continue
+                size = _game_viewport_size(other)
+                if size is not None:
+                    return size
+            return None
+
+        size = await _await_until(_read, 5.0)
+        self.state["viewport"] = size
+        if size is None:
+            self.state["notes"].append("the game viewport size could not be read")
+        else:
+            if server:
+                self.state["notes"].append("viewport {}x{} is a client's (a dedicated server has none); not "
+                                           "compared with the window asked for".format(size[0], size[1]))
+            elif self._floating() and _viewport_short((self.width, self.height), size):
+                self.state["notes"].append(
+                    "the game viewport is {}x{}, smaller than the {}x{} window asked for (a window larger than "
+                    "the screen?): shots keep their size, but detail that follows the screen size, such as "
+                    "texture streaming, follows the viewport".format(size[0], size[1], self.width, self.height))
+        if self.min_viewport is not None:
+            if size is None:
+                raise RuntimeError("vibeue.pie_session: min_viewport={}x{} is set and the game viewport size could "
+                                   "not be read".format(*self.min_viewport))
+            if not _viewport_meets(size, self.min_viewport):
+                raise RuntimeError("vibeue.pie_session: the game viewport is {}x{}, smaller than min_viewport="
+                                   "{}x{}".format(size[0], size[1], *self.min_viewport))
 
     def _restore_window(self):
         for settings, before in reversed(self._window_before):
@@ -2989,6 +3627,7 @@ class PieSession(object):
                 raise TimeoutError("vibeue.pie_session: no player controller after {:.0f} s".format(
                     self.timeout_s))
             world = game_world()
+            await self._measure_viewport(world)
             if self.hide_screen_messages:
                 unreal.SystemLibrary.execute_console_command(world, "DisableAllScreenMessages")
                 self._hid_messages = True
@@ -3019,6 +3658,7 @@ class PieSession(object):
                     self.state["notes"].append("the PIE world was still alive 10 s after StopPIE")
         finally:
             self._restore_window()
+            self._restore_offscreen_display()
             self._gate.exit()
         return self.state
 
@@ -3034,7 +3674,7 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
                 position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0,
                 timeout_s: float = 30.0, clients: Optional[int] = None,
                 net_mode: Optional[str] = None, stop_on_exit: bool = True,
-                game_mode: Optional[str] = None) -> PieSession:
+                game_mode: Optional[str] = None, min_viewport=None) -> PieSession:
     """Start a PIE session set up for an agent, and put the editor back afterwards.
 
     An async context manager, for an execute_python script with top-level await:
@@ -3052,7 +3692,18 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     play_mode (floating window by default, so the size applies) and warmup_s; a wait, with awaits
     (never time.sleep), for player 0's controller up to timeout_s (TimeoutError after); then
     DisableAllScreenMessages when hide_screen_messages. Yields a dict {"world", "player_controller",
-    "started_pie", "window", "gate", "notes"}.
+    "started_pie", "window", "viewport", "gate", "notes"}: "window" is the size asked for, "viewport" the
+    game viewport's measured (width, height) (None if unreadable).
+
+    The viewport is about the window's size; it can be smaller where the window does not fit the screen,
+    and then it is named in "notes". With -RenderOffscreen (as in scripts/run_isolated_editor.py) the
+    screen is virtual and r.SetRes in size, and the engine clamps a new PIE window that exceeds it: a
+    newly started editor's first 2560x1440 window came out 1280x720 (a 1274x682 viewport). There, for a
+    floating window, r.SetRes is raised first to hold the window and its frame (never lowered; put back
+    if no PIE window opened; otherwise left as the engine leaves it, at the last window's size).
+    min_viewport=(width, height) (0: any) makes a smaller or unreadable viewport raise RuntimeError, after
+    the session is undone; use it when the shots are judged for detail. With a dedicated server the
+    viewport is the first client's that has one, and is not compared with the window (untested).
 
     On exit, on every path (exceptions included): EnableAllScreenMessages, StopPIE and a wait until
     the PIE world is gone (skipped with stop_on_exit=False), the window settings and the throttling /
@@ -3076,7 +3727,7 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     """
     return PieSession(width, height, hide_screen_messages, position=position, play_mode=play_mode,
                       warmup_s=warmup_s, timeout_s=timeout_s, clients=clients, net_mode=net_mode,
-                      stop_on_exit=stop_on_exit, game_mode=game_mode)
+                      stop_on_exit=stop_on_exit, game_mode=game_mode, min_viewport=min_viewport)
 
 
 async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> str:
@@ -3236,32 +3887,93 @@ def _format_cvar(value) -> str:
     return repr(value) if isinstance(value, float) else str(value)
 
 
-class _CvarBracket(object):
-    """Set console variables and put the values read before back, in reverse order.
+def _same_cvar_value(a, b) -> bool:
+    """Equal as the engine stores them: a float console variable holds a 32-bit float (99.999 reads back as
+    99.9990005...), so both sides are rounded to that before comparing."""
+    if a is None or b is None:
+        return False
+    try:
+        return struct.pack("<f", float(a)) == struct.pack("<f", float(b))
+    except OverflowError:
+        return float(a) == float(b)
 
-    Restoring through the console leaves the variable at the console's set-by priority with its old
-    value (Python cannot restore a lower priority); later scalability changes then no longer move it.
+
+class _CvarBracket(object):
+    """Set console variables for a while, then take those settings back.
+
+    A console variable remembers who set it (its priority: Constructor < Scalability < ... < Temp < Console) and
+    a lower priority cannot override a higher one. A plain console set, and putting the old value back the same
+    way, would leave the variable at Console priority, so later scalability changes would no longer move it.
+    Instead each value is set at Temp priority with this bracket's own tag (SetCVar <name> <value> -setby=Temp
+    -tag=<tag>), and restore() removes the tag (UnsetCVarTag), so each variable falls back to the highest setting
+    left without it: one that followed the scalability settings still does, a Console setting someone made
+    meanwhile stays, and brackets may end in any order.
+
+    A variable already held at Console priority (someone's own setting, or one an older VibeUE pinned) ignores
+    Temp; the engine logs a warning and the value stays. The bracket then writes it through the console, and
+    restore() puts back the value it held before, unless someone has changed it since. Brackets overlapping on
+    such a variable do not coordinate: the value left at the end may be another bracket's (capture_poses and
+    measure_ab set each variable once per bracket).
+    Python cannot read a variable's priority, so a variable whose setter clamps or rejects the value looks held
+    and may be left at Console priority. Scalability groups (sg.*) are refused: their member variables follow
+    only a console set of the group. SetCVar does not check the read-only and cheat flags that a plain console
+    set checks; delegated variables cannot be unset.
     """
 
     def __init__(self, world):
-        self.world = world
-        self.before = []          # [(name, value), ...] in the order they were changed
+        self.world = world        # kept for callers; console variable commands need no world
+        self.tag = "VibeUECvarBracket_" + os.urandom(6).hex()
+        # [[name, value before, read, value before the first console write or None, last console write], ...]
+        self.before = []
 
     def set(self, name, value, read=_cvar_float):
+        if name.lower().startswith("sg."):
+            raise PoseCaptureError("console variable {}: scalability groups cannot be bracketed".format(name))
         old = read(name)
         if old is None:
             raise PoseCaptureError("console variable {} does not exist".format(name))
-        if all(n != name for n, _ in self.before):
-            self.before.append((name, old))
-        unreal.SystemLibrary.execute_console_command(self.world, "{} {}".format(name, _format_cvar(value)))
+        entry = next((e for e in self.before if e[0].lower() == name.lower()), None)
+        if entry is None:
+            entry = [name, old, read, None, None]
+            self.before.append(entry)
+        text = _format_cvar(value)
+        unreal.SystemLibrary.execute_console_command(
+            None, "SetCVar {} {} -setby=Temp -tag={}".format(name, text, self.tag))
+        now = read(name)
+        if now is None:
+            raise PoseCaptureError("console variable {}: could not read it back after setting it".format(name))
+        if not _same_cvar_value(now, old) and _same_cvar_value(now, value):
+            entry[3] = entry[4] = None    # Temp took effect: no console write of ours is left to take back
+        elif _same_cvar_value(now, old) and not _same_cvar_value(value, old):
+            # Unchanged: a Console-priority setting outranks Temp. Write it the way that setting was made.
+            if entry[3] is None or not _same_cvar_value(now, entry[4]):
+                entry[3] = now        # first console write, or someone changed it since ours
+            unreal.SystemLibrary.execute_console_command(None, "{} {}".format(name, text))
+            applied = read(name)
+            entry[4] = applied if applied is not None else value
+            if applied is None:
+                raise PoseCaptureError("console variable {}: could not read it back after setting it".format(name))
+            if not _same_cvar_value(applied, value):
+                raise PoseCaptureError("console variable {}: {} was not applied (it is {})".format(
+                    name, text, _format_cvar(applied)))
         return old
 
     def restore(self, world=None) -> list:
+        """Take this bracket's settings back. world is accepted for callers and not used."""
         notes = []
-        for name, value in reversed(self.before):
+        try:
+            unreal.SystemLibrary.execute_console_command(None, "UnsetCVarTag {}".format(self.tag))
+        except Exception as exc:
+            notes.append("could not remove the Temp settings ({}): {}".format(self.tag, exc))
+        for name, _, read, held, written in reversed(self.before):
+            if held is None:
+                continue
             try:
-                unreal.SystemLibrary.execute_console_command(
-                    world if world is not None else self.world, "{} {}".format(name, _format_cvar(value)))
+                now = read(name)
+                if now is None:
+                    notes.append("could not read {} back; left at {}".format(name, _format_cvar(written)))
+                elif _same_cvar_value(now, written):        # nobody else changed it since
+                    unreal.SystemLibrary.execute_console_command(None, "{} {}".format(name, _format_cvar(held)))
             except Exception as exc:
                 notes.append("could not restore {}: {}".format(name, exc))
         self.before = []
@@ -3505,7 +4217,9 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     a pose may also be a dict with location / yaw / pitch / roll / fov). For each pose, in order: the
     camera moves there, the game runs `settle` seconds (streaming, exposure, temporal history), then
     HighResShot writes <folder>/<name>.png at exactly size (from any window size: the engine renders
-    a dummy viewport of that size) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
+    a dummy viewport of that size; detail that follows the screen size, such as texture streaming,
+    follows the PIE viewport, so for shots judged on detail open pie_session at the output size, with
+    min_viewport) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
     writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
     ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
     "SceneDepth", ...). Returns the paths in that order.
@@ -3525,8 +4239,9 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     run_up_frames sets r.HighResScreenshotDelay (engine default 4) for the run.
 
     Restored on every path, exceptions included: the player's view target, the HUD, the on-screen
-    messages, r.ScreenPercentage and r.HighResScreenshotDelay (written back through the console,
-    so they keep their old values at console priority), the background-throttling setting
+    messages, r.ScreenPercentage and r.HighResScreenshotDelay (set at Temp priority and taken back
+    afterwards, so each falls back to the highest setting left: a value that followed the scalability
+    settings still does), the background-throttling setting
     (turned off for the run so an unfocused editor does not drop to 3 fps), and the spawned camera
     is destroyed. Raises PoseCaptureError (a RuntimeError) at once when PIE is not running.
 

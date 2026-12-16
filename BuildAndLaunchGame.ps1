@@ -87,6 +87,8 @@ param(
     # editor's lifetime. Windows remembers the mute per executable: the next launch WITHOUT -Muted through this
     # script un-mutes it again (see the README).
     [switch]$Muted,
+    # Restore sound once for each new Windows audio session of this editor, even without a remembered -Muted run.
+    [switch]$Unmute,
     # Leave Saved/Logs as it is (by default its files move to Saved/Logs/Previous/<timestamp>).
     [switch]$KeepLogs,
     # How many generations of old logs to keep in Saved/Logs/Previous.
@@ -159,7 +161,7 @@ namespace VibeUELaunch
         [PreserveSig] int RegisterAudioSessionNotification(IntPtr client);
         [PreserveSig] int UnregisterAudioSessionNotification(IntPtr client);
         [PreserveSig] int GetSessionIdentifier(out IntPtr id);
-        [PreserveSig] int GetSessionInstanceIdentifier(out IntPtr id);
+        [PreserveSig] int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
         [PreserveSig] int GetProcessId(out uint pid);
         [PreserveSig] int IsSystemSoundsSession();
         [PreserveSig] int SetDuckingPreference([MarshalAs(UnmanagedType.Bool)] bool optOut);
@@ -176,9 +178,12 @@ namespace VibeUELaunch
 
     public static class AudioSessions
     {
-        // For every session of process `pid` on every active render endpoint: when `apply` is true, set the mute
-        // state to `mute`; always read it back. Returns one entry per session, "<device index>:<muted true|false>"
-        // (empty: the process has no audio session yet).
+        // One watcher process per editor. Endpoint indexes can change as devices come and go.
+        // A session instance ID stays unique even when PIE opens a second session on the same endpoint.
+        private static readonly HashSet<string> Restored = new HashSet<string>(StringComparer.Ordinal);
+        public static bool HasRestoredSession { get { return Restored.Count > 0; } }
+
+        // Returns "<device index>:<muted true|false>" for each session belonging to this PID.
         public static string[] MuteProcess(uint pid, bool mute, bool apply)
         {
             List<string> result = new List<string>();
@@ -215,13 +220,21 @@ namespace VibeUELaunch
                                 if (session.GetProcessId(out sessionPid) != 0 || sessionPid != pid) { continue; }
                                 ISimpleAudioVolume volume = (ISimpleAudioVolume)session;
                                 bool current;
-                                volume.GetMute(out current);
-                                if (apply && current != mute)
+                                if (volume.GetMute(out current) != 0) { continue; }
+                                string instance = null;
+                                if (apply && !mute)
+                                {
+                                    if (session.GetSessionInstanceIdentifier(out instance) != 0 ||
+                                        String.IsNullOrEmpty(instance)) { continue; }
+                                }
+                                if (apply && current != mute && (mute || !Restored.Contains(instance)))
                                 {
                                     Guid context = Guid.Empty;
                                     volume.SetMute(mute, ref context);
-                                    volume.GetMute(out current);
+                                    if (volume.GetMute(out current) != 0) { continue; }
                                 }
+                                // Retry failed restores. Once unmuted, respect later changes in Volume Mixer.
+                                if (instance != null && !current) { Restored.Add(instance); }
                                 result.Add(d + ":" + (current ? "true" : "false"));
                             }
                             finally
@@ -254,6 +267,11 @@ namespace VibeUELaunch
 # script muted; a later launch without -Muted un-mutes the new editor's session and removes the entry.
 $MutedExeListPath = Join-Path $env:LOCALAPPDATA "VibeUE\muted-editor-executables.txt"
 
+function Test-MutedExe([string]$ExePath) {
+    return (Test-Path -LiteralPath $MutedExeListPath) -and
+        (@(Get-Content -LiteralPath $MutedExeListPath) -contains $ExePath)
+}
+
 function Update-MutedExeList([string]$ExePath, [bool]$Add) {
     $dir = Split-Path $MutedExeListPath -Parent
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -266,14 +284,14 @@ function Update-MutedExeList([string]$ExePath, [bool]$Add) {
 
 # The hidden watcher: this same script, started with -AudioWatchPid. "mute" keeps every session of that process muted
 # until it exits (a session appears once the engine opens its audio device, a few seconds into startup, and a new one
-# after an audio device change). "unmute" waits for the first session, un-mutes it once and exits.
+# after an audio device change). "unmute" restores each session once, including those opened later by PIE.
 if ($AudioWatchPid -gt 0) {
     (Get-Process -Id $PID).PriorityClass = 'Idle'
     function Write-WatchLog([string]$Text) {
         if ($AudioWatchLog) { Add-Content -LiteralPath $AudioWatchLog -Value ("{0} {1}" -f (Get-Date -Format s), $Text) }
     }
     $env:LIB = $null   # a stale LIB (Visual Studio developer shells) makes Add-Type's compiler fail
-    try { Add-Type -TypeDefinition $AudioSessionSource -ErrorAction Stop }
+    try { Add-Type -TypeDefinition $AudioSessionSource -ReferencedAssemblies System.Core.dll -ErrorAction Stop }
     catch { Write-WatchLog "audio watcher: could not compile the Core Audio helper: $($_.Exception.Message)"; exit 1 }
 
     $target = Get-Process -Id $AudioWatchPid -ErrorAction SilentlyContinue
@@ -282,7 +300,7 @@ if ($AudioWatchPid -gt 0) {
     try { $exePath = $target.MainModule.FileName } catch {}
     Write-WatchLog "audio watcher ($AudioWatchMode) started for pid $AudioWatchPid ($exePath)"
     $wantMute = ($AudioWatchMode -eq "mute")
-    $deadline = (Get-Date).AddMinutes(15)
+    $clearMarker = -not $wantMute -and $exePath -and (Test-MutedExe $exePath)
     $lastReport = ""
     $seenFirst = $false
     while (-not $target.HasExited) {
@@ -301,17 +319,13 @@ if ($AudioWatchPid -gt 0) {
                 Write-WatchLog "pid $AudioWatchPid sessions (device:muted) $report"
                 $lastReport = $report
             }
-            if (-not $wantMute -and $states.Count -gt 0) {
-                if ($exePath) { Update-MutedExeList $exePath $false }
-                Write-WatchLog "audio watcher: un-muted; done"
-                exit 0
+            if ($clearMarker -and [VibeUELaunch.AudioSessions]::HasRestoredSession) {
+                Update-MutedExeList $exePath $false
+                $clearMarker = $false
+                Write-WatchLog "Cleared the remembered mute. Watching for new editor audio sessions."
             }
         } catch {
             Write-WatchLog "audio watcher: $($_.Exception.Message)"
-        }
-        if (-not $wantMute -and (Get-Date) -gt $deadline) {
-            Write-WatchLog "audio watcher: no audio session appeared within 15 minutes; giving up"
-            exit 1
         }
         Start-Sleep -Milliseconds 1000
         $target.Refresh()
@@ -358,6 +372,7 @@ if ($NoLaunch) {
     if ($WaitForReady -or $WaitForIdle) { $ignored += "-WaitForReady / -WaitForIdle" }
     if ($Map) { $ignored += "-Map" }
     if ($Muted) { $ignored += "-Muted" }
+    if ($Unmute) { $ignored += "-Unmute" }
     if ($ignored.Count -gt 0) {
         Write-Host "NOTE: -NoLaunch launches no editor; ignoring $($ignored -join ', ')." -ForegroundColor Gray
     }
@@ -365,6 +380,11 @@ if ($NoLaunch) {
     $WaitForIdle = $false
     $Map = ""
     $Muted = $false
+    $Unmute = $false
+}
+if ($Muted -and $Unmute) {
+    Write-Host "ERROR: Choose either -Muted or -Unmute." -ForegroundColor Red
+    exit 1
 }
 if ($WaitForIdle) { $WaitForReady = $true }
 if ($Port -lt 0 -or $Port -gt 65535) {
@@ -1410,13 +1430,12 @@ if (Test-Path $signalsDir) {
 
 Write-Output "Editor-PID=$($editorProcess.Id)"
 
-# Audio: a hidden watcher mutes the new editor's session(s) (-Muted), or un-mutes it when an earlier -Muted run left
-# this executable's remembered state muted.
+# Restore on request or after a previous -Muted launch. Otherwise leave the user's mixer settings alone.
 $audioMode = $null
 if ($Muted) {
     $audioMode = "mute"
     Update-MutedExeList $editorExe $true
-} elseif ((Test-Path $MutedExeListPath) -and (@(Get-Content -LiteralPath $MutedExeListPath) -contains $editorExe)) {
+} elseif ($Unmute -or (Test-MutedExe $editorExe)) {
     $audioMode = "unmute"
 }
 if ($audioMode) {
@@ -1427,7 +1446,7 @@ if ($audioMode) {
     if ($audioMode -eq "mute") {
         Write-Host "Muting the editor's Windows audio session (watcher PID $($watcher.Id), log $audioLog)." -ForegroundColor Yellow
     } else {
-        Write-Host "An earlier -Muted launch left $([IO.Path]::GetFileName($editorExe)) muted in Windows: un-muting this editor's session (watcher PID $($watcher.Id))." -ForegroundColor Yellow
+        Write-Host "Unmuting each new Windows audio session for this editor once (watcher PID $($watcher.Id), log $audioLog)." -ForegroundColor Yellow
     }
 }
 
