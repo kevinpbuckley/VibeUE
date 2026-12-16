@@ -37,7 +37,7 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | [NiagaraScratchPadService](NiagaraScratchPadService.md) | `VibeUE.NiagaraScratchPadService` | 19 | 18 | Niagara Scratch Pad Service - the inside of a scratch-pad module's node graph. |
 | [PIEActorService](PIEActorService.md) | `VibeUE.PIEActorService` | 7 | 7 | Spawn and destroy transient actors inside a running Play-In-Editor (PIE) world. |
 | [PerformanceService](PerformanceService.md) | `VibeUE.PerformanceService` | 7 | 7 | Performance & tracing service — frame-timing triage, Unreal Insights trace capture, trace+log analysis, and trace-attached standalone play. |
-| [PythonTools](PythonTools.md) | none | 6 | 0 | Editor-safety helpers for scripts run through the engine's execute_python. |
+| [PythonTools](PythonTools.md) | none | 7 | 0 | Editor-safety helpers for scripts run through the engine's execute_python. |
 | [RuntimeVirtualTextureService](RuntimeVirtualTextureService.md) | `VibeUE.RuntimeVirtualTextureService` | 3 | 3 | Service for managing Runtime Virtual Textures (RVT). |
 | [SkeletonService](SkeletonService.md) | `VibeUE.SkeletonService` | 26 | 25 | Skeleton Service - writing the bone hierarchy, and the skeleton-side data nothing else owns. |
 | [SoundCueService](SoundCueService.md) | `VibeUE.SoundCueService` | 26 | 26 | SoundCue authoring service exposed directly to Python. |

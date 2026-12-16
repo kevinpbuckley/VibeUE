@@ -18,6 +18,10 @@
 #include "Utils/VibeUEPIEGuard.h"
 #include "ShaderCompiler.h"          // GShaderCompilingManager, for GetEditorBusyState
 #include "AssetCompilingManager.h"   // FAssetCompilingManager, for GetEditorBusyState
+#include "Engine/MapBuildDataRegistry.h" // UMapBuildDataRegistry, for GetPackageSaveInfo
+#include "Misc/PackageName.h"
+#include "Misc/Paths.h"
+#include "UObject/UObjectHash.h" // ForEachObjectWithPackage
 
 DEFINE_LOG_CATEGORY_STATIC(LogPythonTools, Log, All);
 
@@ -206,4 +210,88 @@ bool UPythonTools::IsPlaySessionRunning()
 FString UPythonTools::GetPIEWriteRefusal(const FString& Operation)
 {
 	return VibeUE::MakePIEWriteRefusal(Operation);
+}
+
+FVibeUEPackageSaveInfo UPythonTools::GetPackageSaveInfo(const FString& PackageName)
+{
+	FVibeUEPackageSaveInfo Info;
+	Info.PackageName = PackageName;
+	// A pure in-memory lookup: FindPackage() would resolve dotted names by loading or creating packages, and logs
+	// Fatal for 'None'.
+	if (!FPackageName::IsValidLongPackageName(PackageName, /*bIncludeReadOnlyRoots*/ true))
+	{
+		return Info;
+	}
+	const FName Name(*PackageName, FNAME_Find);
+	UPackage* Package = Name.IsNone() ? nullptr : FindObjectFast<UPackage>(nullptr, Name);
+	if (!IsValid(Package) || Package == GetTransientPackage() || Package->HasAnyPackageFlags(PKG_CompiledIn))
+	{
+		return Info;
+	}
+	Info.bLoaded = true;
+	Info.PackageName = Package->GetName();
+	// IsEmptyPackage() fully loads a partly loaded package; only ask when that cannot happen. A partly loaded
+	// package has exports on disk, so it is not empty.
+	Info.bFullyLoaded = Package->IsFullyLoaded();
+	Info.bEmpty = Info.bFullyLoaded && UPackage::IsEmptyPackage(Package);
+	Info.bDirty = Package->IsDirty();
+	Info.bNewlyCreated = Package->HasAnyPackageFlags(PKG_NewlyCreated);
+
+	// The same rules as FileHelpers.cpp: InternalSavePackage saves a level through SaveWorld, which also rewrites the
+	// level's map build data (InternalGetMapDataPackages, not dirty-checked there), and both SaveWorld and SaveAsset
+	// save GetExternalPackages() (SaveExternalPackages: the dirty ones, or all of them for a never-saved package).
+	UWorld* World = UWorld::FindWorldInPackage(Package);
+	Info.bIsMap = World != nullptr || UWorld::FollowWorldRedirectorInPackage(Package) != nullptr;
+	if (World && !Package->HasAnyFlags(RF_Transient) && !Package->HasAnyPackageFlags(PKG_PlayInEditor)
+		&& World->PersistentLevel && World->PersistentLevel->MapBuildData)
+	{
+		const UPackage* DataPackage = World->PersistentLevel->MapBuildData->GetPackage();
+		if (DataPackage && DataPackage != Package && DataPackage != GetTransientPackage())
+		{
+			Info.MapDataPackages.Add(DataPackage->GetName());
+		}
+	}
+	for (const UPackage* External : Package->GetExternalPackages())
+	{
+		if (External && External != GetTransientPackage() && !External->HasAnyPackageFlags(PKG_CompiledIn))
+		{
+			Info.ExternalPackages.Add(External->GetName());
+			if (External->IsDirty())
+			{
+				Info.DirtyExternalPackages.Add(External->GetName());
+			}
+		}
+	}
+	Info.ExternalPackages.Sort();
+	Info.DirtyExternalPackages.Sort();
+
+	// An external package's objects keep their level as outer. GetPackage()/GetOutermost() stop at the external
+	// package, so walk the outer chain itself: the outermost object's outer is the package that owns it. Destroyed
+	// (garbage) actors are included, as UPackage::GetExternalPackages() includes them.
+	ForEachObjectWithPackage(Package, [Package, &Info](UObject* Object)
+	{
+		const UObject* Top = Object->GetOutermostObject();
+		const UPackage* Owner = Top ? Cast<UPackage>(Top->GetOuter()) : nullptr;
+		if (Owner && Owner != Package && Owner != GetTransientPackage())
+		{
+			Info.OwnerPackage = Owner->GetName();
+			return false;
+		}
+		return true;
+	}, EGetObjectsFlags::None, RF_ClassDefaultObject, EInternalObjectFlags::None);
+
+	// Where InternalSavePackage writes: the existing file when there is one, else the name with the map or asset
+	// extension.
+	FString Filename;
+	if (!FPackageName::IsMemoryPackage(Info.PackageName) && FPackageName::DoesPackageExist(Info.PackageName, &Filename))
+	{
+		Info.bFileExists = true;
+	}
+	else if (!FPackageName::TryConvertLongPackageNameToFilename(Info.PackageName, Filename, Info.bIsMap
+		? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension()))
+	{
+		Filename.Reset();
+	}
+	Info.Filename = Filename.IsEmpty() ? FString() : FPaths::ConvertRelativePathToFull(Filename);
+	return Info;
 }

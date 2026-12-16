@@ -71,6 +71,10 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
 - set_prop_pie() / get_prop() / set_array_prop() — property writes that do not rebuild a live PIE
   actor's components, reads that do not raise, and array writes that really mark the package dirty.
 - dirty_snapshot() / dirty_delta() — bracket an audit to see which packages it dirtied.
+- safe_save_packages(packages, roots=..., before=...) — save exactly the listed packages, one at a time and
+  checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
+  save would also write a package not listed (external actors, map build data; asked of the engine through
+  PythonTools.get_package_save_info); names what was saved when a later save fails.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -2588,6 +2592,477 @@ def set_array_prop(obj, name: str, values, *, force_dirty: bool = True) -> dict:
     if package:
         out["dirty"] = package in dirty_snapshot()
     return out
+
+
+# --- Checked, scoped package saves --------------------------------------------------------------
+
+class PackageSaveError(RuntimeError):
+    """Base of the safe_save_packages() errors. `.result` is the per-package outcome dict."""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = result
+
+
+class PackageSaveRefused(PackageSaveError):
+    """safe_save_packages() refused the request before writing anything."""
+
+
+class PackageSaveFailed(PackageSaveError):
+    """A save in safe_save_packages() failed, or the engine also saved a package that was not listed. Packages
+    saved before the failure stay saved (there is no rollback)."""
+
+
+_EXTERNAL_FOLDERS = ("__ExternalActors__", "__ExternalObjects__")
+_UNSCOPABLE_MOUNTS = ("/Temp", "/Script", "/Memory", "/Config")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _fold(name: str) -> str:
+    """Package names compare case-insensitively, ASCII letters only (as FName does)."""
+    return name.translate(_ASCII_LOWER)
+
+
+def _clean_root(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("root must be a folder path string such as '/Game/MyTool': {!r}".format(value))
+    root = value.strip().rstrip("/")
+    if not root.startswith("/") or "//" in root or "." in root or ":" in root or root.count("/") < 2:
+        raise ValueError("root must be a folder inside a mount point, such as '/Game/MyTool' (a whole mount "
+                         "like '/Game' is too wide to scope a save): {!r}".format(value))
+    if _fold(root).startswith(tuple(_fold(m) + "/" for m in _UNSCOPABLE_MOUNTS)):
+        raise ValueError("{} hold no saveable content: {!r}".format(", ".join(_UNSCOPABLE_MOUNTS), value))
+    if any("/{}/".format(_fold(f)) in _fold(root) + "/" for f in _EXTERNAL_FOLDERS):
+        raise ValueError("give the level's folder as the root, not its {} folder: {!r}".format(
+            " / ".join(_EXTERNAL_FOLDERS), value))
+    return root
+
+
+def _under_root(path: str, root: str) -> bool:
+    """A package inside the folder `root` ('/Game/Tool' covers '/Game/Tool/A', not '/Game/ToolKit/A')."""
+    return _fold(path).startswith(_fold(root) + "/")
+
+
+def _mount(name: str) -> str:
+    parts = name.split("/", 2)
+    return _fold(parts[1]) if name.startswith("/") and len(parts) > 1 else ""
+
+
+_INVALID_PACKAGE_CHARS = set("\\:*?\"<>|' ,.&!~\n\r\t@#")   # INVALID_LONGPACKAGE_CHARACTERS (NameTypes.h)
+_INVALID_OBJECT_CHARS = set("\"' ,/.:|&!~\n\r\t@#(){}[]=;^%$`")   # INVALID_OBJECTNAME_CHARACTERS
+_MAX_NAME = 1023                                              # NAME_SIZE - 1, in UTF-16 units (TCHAR)
+
+
+def _tchar_len(text: str) -> int:
+    try:
+        return len(text.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:   # a lone surrogate: not a name the engine can hold
+        return _MAX_NAME + 1
+
+
+def _is_package_name(name) -> bool:
+    """A long package name ('/Game/A/B'): not an object path, not a file path."""
+    if not (isinstance(name, str) and name.startswith("/") and name.count("/") >= 2 and "\x00" not in name):
+        return False
+    parts = name.split("/")[1:]
+    return all(parts) and _tchar_len(name) <= _MAX_NAME and not _INVALID_PACKAGE_CHARS & set(name)
+
+
+def _package_of_path(path: str):
+    """'/Game/A/B', '/Game/A/B.B' or '/Game/A/B.B:Sub.Sub' -> ('/Game/A/B', subobject path or None); None when
+    the text is not one of those forms (checked here, so a malformed path never reaches an engine lookup)."""
+    package, sep, objects = path.partition(".")
+    if not _is_package_name(package):
+        return None
+    if not sep:
+        return package, None
+    top, colon, sub = objects.partition(":")
+    names = [top] + ([n for n in sub.split(".")] if colon else [])
+    # The whole suffix is bounded, not only each name: an unresolved subobject path can leave the rest of it to be
+    # made into one FName (UObjectGlobals.cpp ResolveName2 / StaticFindObject), which asserts past NAME_SIZE.
+    if "\x00" in objects or _tchar_len(objects) > _MAX_NAME:
+        return None
+    if not all(n and not _INVALID_OBJECT_CHARS & set(n) for n in names):
+        return None
+    return package, (path if colon else None)
+
+
+def _scope_path(package: str) -> str:
+    """'/Game/__ExternalActors__/Maps/L/0/AB/XYZ' -> '/Game/Maps/L/0/AB/XYZ'; other names unchanged."""
+    parts = package.split("/")
+    if len(parts) > 3 and _fold(parts[2]) in {_fold(f) for f in _EXTERNAL_FOLDERS}:
+        return "/".join(parts[:2] + parts[3:])
+    return package
+
+
+def _in_scope(name: str, owner: str, roots: list) -> bool:
+    """In a root by its own path, or an external package of a level in a root and stored on the level's mount.
+    (External packages on another mount, such as a plugin's Content Bundle or External Data Layer actors, need a
+    root on that mount, e.g. '/MyPlugin/ContentBundle'.)"""
+    if any(_under_root(_scope_path(name), r) for r in roots):
+        return True
+    return bool(owner) and _mount(owner) == _mount(name) and any(_under_root(owner, r) for r in roots)
+
+
+def _resolve_package_name(value) -> str:
+    """A package name from a name, an object path or a loaded object. A loaded subobject path
+    ('/Game/Maps/L.L:PersistentLevel.Actor') resolves to the object's own package, which for an external actor
+    is its external package, not the level. An unresolved subobject path comes back unchanged (and is refused)."""
+    if isinstance(value, unreal.Object):
+        package = value.get_package()
+        if package is None:
+            raise ValueError("object has no package: {!r}".format(value))
+        return package.get_name()
+    if not isinstance(value, str):
+        raise TypeError("not a package name or object: {!r}".format(value))
+    value = value.strip()
+    parsed = _package_of_path(value)
+    if parsed is None:
+        return value                                           # refused: not a package name
+    package_name, subobject = parsed
+    if subobject is None:
+        return package_name
+    obj = unreal.find_object(None, subobject) if unreal.find_package(package_name) is not None else None
+    package = obj.get_package() if obj is not None else None
+    return package.get_name() if package is not None else value
+
+
+def _package_save_info(name: str):
+    """unreal.PythonTools.get_package_save_info(name); one place, so a test can stand in for the engine."""
+    return unreal.PythonTools.get_package_save_info(name)
+
+
+def _would_write(info) -> set:
+    """The other packages the engine writes when it saves this package (FileHelpers.cpp SaveWorld / SaveAsset)."""
+    externals = info.external_packages if info.newly_created else info.dirty_external_packages
+    return {str(p) for p in externals} | {str(p) for p in info.map_data_packages}
+
+
+_NO_FILE = "no file"
+
+
+def _file_stamp(filename: str):
+    """(mtime_ns, size); _NO_FILE when there is no such file. Other errors raise: an unreadable state is not an
+    absent file."""
+    try:
+        stat_result = os.stat(filename)
+    except FileNotFoundError:
+        return _NO_FILE
+    return (stat_result.st_mtime_ns, stat_result.st_size)
+
+
+def safe_save_packages(packages, *, roots, before) -> dict:
+    """Save exactly the packages you name, check each save, and refuse anything that would write other work.
+
+    The engine's batch saves (EditorLoadingAndSavingUtils.save_packages, EditorAssetLibrary.save_loaded_assets)
+    answer ONE bool: when a later package fails, the earlier ones are already on disk and nothing says which.
+    Saving a package also saves its dirty external packages: for a World Partition level, every dirty actor and
+    actor folder, including actors someone else edited; for a never-saved package, all of them, dirty or not. A
+    level's save also rewrites its map build data even when that is clean. And dirty_delta() cannot see a second
+    edit to a package that was already dirty. So:
+
+    1. The WHOLE request is validated before the first write. PackageSaveRefused (nothing written) when a name is
+       not a package, a package is not loaded (or only partly loaded: its save would load the rest first, so
+       what it writes cannot be known), is outside `roots`, was already dirty in `before` (it may hold someone
+       else's unsaved edits), is empty and was never saved (nothing to write: discard it), or a save the request
+       makes would also write a package you did not list, or the request's dependencies form a cycle.
+       What a save writes comes from the engine (unreal.PythonTools.get_package_save_info): external packages,
+       External Data Layer and Content Bundle actors included, and map build data.
+    2. Packages are saved one at a time, each checked, a package before any listed package whose save writes it
+       (otherwise in the order given). Just before each save the package is read again; if it is now partly
+       loaded or would write a package outside the validated plan, the run stops there. A save must return
+       True, leave the package clean and leave its file on disk. A listed package that another listed save
+       writes is saved on its own first, even when it is clean (so map build data you list is written twice).
+       An empty package (a deleted actor's) is saved by deleting its file: "deleted", checked by the file being
+       gone. A listed package that is clean and that no listed save writes is not written: "unchanged", with a
+       warning (already saved, or the edit never marked it dirty: use modify() or set_array_prop()).
+
+    3. The first failure stops the run with PackageSaveFailed. Packages saved before it STAY saved (no rollback,
+       no retry); a later package whose state cannot be told apart from a write is listed in "failed" with the
+       reason in "errors". A save that also saved an unlisted dirty package stops the run the same way
+       ("also_saved"); an unlisted package that was clean cannot be seen this way, which is why step 1 refuses
+       such saves.
+
+    packages: package names ('/Game/Tool/DA_X'), object paths ('/Game/Tool/DA_X.DA_X') or loaded objects; one or
+        a list. For a level with external actors, list the actor and actor folder packages you changed too
+        (dirty_delta(before)["dirtied"] lists them); they are in scope through their level's folder when they
+        are on the level's mount. External packages on another mount (a plugin's Content Bundle or External Data
+        Layer actors) need a root on that mount, e.g. '/MyPlugin/ContentBundle'.
+    roots: list of folders the save may write in, e.g. ['/Game/Tool']. '/Game/Tool' covers '/Game/Tool/A', not
+        '/Game/ToolKit/A' or '/Game/Tool' itself. A whole mount ('/Game'), /Temp, /Script, /Memory, /Config and
+        __ExternalActors__ / __ExternalObjects__ folders are refused (ValueError).
+    before: the names of the packages that were dirty BEFORE your edits: a set (or list/tuple). Take it with
+        set(unreal.PythonTools.get_dirty_packages(True)), the same enumeration this helper uses (dirty_snapshot()
+        skips packages whose names it cannot read, which would make someone else's package look like yours). After a
+        PackageSaveFailed, retry with the SAME `before`: a fresh snapshot counts your own unsaved packages as
+        someone else's. A package that was already dirty when your work began (for example one the engine
+        dirtied while loading a level) cannot be saved through this helper; save or discard it first.
+
+    Raises PIEActiveError while PIE runs, TypeError / ValueError for malformed arguments (an empty `packages`
+    included), PackageSaveRefused / PackageSaveFailed (both PackageSaveError) otherwise.
+
+    Returns {"ok": True, "saved": [...], "deleted": [...], "unchanged": [...], "failed": [], "errors": {},
+    "not_attempted": [], "refused": {}, "also_saved": []}; the exceptions carry the same dict as `.result`.
+    "refused" and "errors" map package names to reasons. Names use the engine's spelling. Each package is its own
+    engine save (and source-control checkout), which is slower than one batch save.
+
+    Example:
+        before = set(unreal.PythonTools.get_dirty_packages(True))
+        # ... create or edit assets under /Game/MyTool ...
+        out = vibeue.safe_save_packages(vibeue.dirty_delta(before)["dirtied"], roots=["/Game/MyTool"],
+                                        before=before)
+    """
+    require_no_pie("safe_save_packages")
+    if not isinstance(before, (set, frozenset, list, tuple)):
+        raise TypeError("before must be the set of dirty package names from before your edits "
+                        "(set(unreal.PythonTools.get_dirty_packages(True))), got {}".format(type(before).__name__))
+    bad = [p for p in before if not _is_package_name(p)]
+    if bad:
+        raise ValueError("before holds entries that are not package names: {!r}".format(bad[:5]))
+    if isinstance(roots, (str, bytes, dict)):
+        raise ValueError("roots must be a list of folders such as ['/Game/MyTool'], got {}".format(
+            type(roots).__name__))
+    clean_roots = [_clean_root(r) for r in roots]
+    if not clean_roots:
+        raise ValueError("roots is empty")
+    if isinstance(packages, (str, unreal.Object)):
+        packages = [packages]
+    if isinstance(packages, (bytes, dict)):
+        raise TypeError("packages must be a list of package names or objects, got {} (for dirty_delta() pass its "
+                        "['dirtied'] list)".format(type(packages).__name__))
+    requested = [_resolve_package_name(p) for p in packages]
+    if not requested:
+        raise ValueError("packages is empty")
+    pre_dirty = {_fold(p) for p in before}
+    utils = unreal.EditorLoadingAndSavingUtils
+
+    # Enumerate first: listing dirty world packages can itself mark a never-saved world dirty
+    # (FileHelpers.cpp EnumerateDirtyWorldPackages), so every package's state is read after it.
+    dirty_now = set(unreal.PythonTools.get_dirty_packages(True))
+    result = {"ok": False, "saved": [], "deleted": [], "unchanged": [], "failed": [], "errors": {},
+              "not_attempted": [], "refused": {}, "also_saved": []}
+    names, info, seen = [], {}, set()
+    for value in requested:
+        if not _is_package_name(value):
+            if _fold(value) not in seen:
+                seen.add(_fold(value))
+                names.append(value)
+                result["refused"][value] = "not loaded, or not a package name"
+            continue
+        i = _package_save_info(value)
+        name = str(i.package_name)
+        if _fold(name) not in seen:
+            seen.add(_fold(name))
+            names.append(name)
+            info[name] = i
+
+    for name in names:
+        i = info.get(name)
+        if name in result["refused"]:
+            continue
+        if not i.loaded:
+            result["refused"][name] = "not loaded (no such package in memory)"
+        elif not i.fully_loaded:
+            result["refused"][name] = ("only partly loaded: its save would load the rest first, so what it writes "
+                                       "cannot be checked (load it fully, e.g. EditorAssetLibrary.load_asset)")
+        elif not str(i.filename):
+            result["refused"][name] = "no file path for this package"
+        elif i.empty and not i.file_exists:
+            result["refused"][name] = "empty and no file on disk: nothing to write or delete (discard it instead)"
+        elif not _in_scope(name, str(i.owner_package), clean_roots):
+            result["refused"][name] = "outside roots {}".format(clean_roots)
+        elif _fold(name) in pre_dirty:
+            result["refused"][name] = ("already dirty in `before`: it may hold unsaved edits that are not yours "
+                                       "(after a failed save, retry with the original `before`)")
+
+    # The write plan: the dirty listed packages, plus every listed package one of their saves writes (which is
+    # then saved too, so its own writes count), to a fixed point.
+    by_fold = {_fold(n): n for n in names}
+    valid = [n for n in names if n not in result["refused"]]
+    to_save = {n for n in valid if info[n].dirty}
+    pending = list(to_save)
+    while pending:
+        for w in _would_write(info[pending.pop()]):
+            listed = by_fold.get(_fold(w))
+            if listed in info and listed not in to_save and listed not in result["refused"]:
+                to_save.add(listed)
+                pending.append(listed)
+    for name in [n for n in valid if n in to_save]:
+        i = info[name]
+        unlisted = [w for w in sorted(_would_write(i)) if _fold(w) not in seen]
+        if unlisted:
+            why = []
+            if set(unlisted) & {str(d) for d in i.map_data_packages}:
+                why.append("a level's save rewrites its map build data even when it is clean")
+            if i.newly_created and set(unlisted) & {str(e) for e in i.external_packages}:
+                why.append("a never-saved package's save writes all its external packages")
+            result["refused"][name] = "saving it would also write {} package(s) you did not list{}: {}".format(
+                len(unlisted), " ({})".format("; ".join(why)) if why else "", unlisted)
+    if result["refused"]:
+        result["not_attempted"] = [n for n in names if n not in result["refused"]]
+        raise PackageSaveRefused("safe_save_packages refused, nothing was written: {}".format(
+            "; ".join("{}: {}".format(k, v) for k, v in result["refused"].items())), result)
+
+    # Dependencies first: a package before every listed save that writes it; otherwise the caller's order.
+    position = {n: k for k, n in enumerate(names)}
+    deps = {n: sorted({by_fold[_fold(w)] for w in _would_write(info[n]) if _fold(w) in by_fold},
+                      key=position.get) if n in to_save else [] for n in names}
+    order, placed, visiting, cycle = [], set(), [], []
+
+    def _place(name):
+        if name in placed or cycle:
+            return
+        if name in visiting:
+            cycle.extend(visiting[visiting.index(name):] + [name])
+            return
+        visiting.append(name)
+        for dep in deps[name]:
+            _place(dep)
+        visiting.pop()
+        placed.add(name)
+        order.append(name)
+    for name in names:
+        _place(name)
+    if cycle:
+        result["refused"] = {n: "each of these saves writes the next, in a cycle: {}".format(" -> ".join(cycle))
+                             for n in dict.fromkeys(cycle)}
+        result["not_attempted"] = [n for n in names if n not in result["refused"]]
+        raise PackageSaveRefused("safe_save_packages refused, nothing was written: dependency cycle {}".format(
+            " -> ".join(cycle)), result)
+
+    unlisted_dirty = sorted(p for p in dirty_now if _fold(p) not in seen)
+    stamps = {}
+    for n in order:
+        try:
+            stamps[n] = _file_stamp(str(info[n].filename))
+        except OSError as exc:
+            result["refused"][n] = "cannot read its file: {!r}".format(exc)
+            continue
+        if info[n].empty and stamps[n] == _NO_FILE:   # the baseline every later "deleted" is judged against
+            result["refused"][n] = "empty and no file on disk: nothing to write or delete"
+    if result["refused"]:
+        result["not_attempted"] = [n for n in order if n not in result["refused"]]
+        raise PackageSaveRefused("safe_save_packages refused, nothing was written: {}".format(
+            "; ".join("{}: {}".format(k, v) for k, v in result["refused"].items())), result)
+
+    def _swept():
+        out = []
+        for p in unlisted_dirty:
+            package = unreal.find_package(p)
+            if package is None or not utils.is_package_dirty(package):
+                out.append(p)
+        return out
+
+    def _sort_rest(index):
+        """Sort order[index + 1:] by what is on disk and in memory now: written, deleted, not attempted, or (when
+        the two disagree) failed with the reason."""
+        for later in order[index + 1:]:
+            i = info[later]
+            try:
+                now = _file_stamp(str(i.filename))
+                package = unreal.find_package(later)
+                dirty = package is not None and bool(utils.is_package_dirty(package))
+            except Exception as exc:   # noqa: BLE001 - report it as unknown
+                result["failed"].append(later)
+                result["errors"][later] = "outcome unknown: {!r}".format(exc)
+                continue
+            changed = now != stamps[later]
+            if i.empty and stamps[later] != _NO_FILE and now == _NO_FILE:
+                result["deleted"].append(later)
+            elif package is None:
+                result["failed"].append(later)
+                result["errors"][later] = "outcome unknown: no longer loaded (file {})".format(
+                    "changed" if changed else "unchanged")
+            elif changed and not dirty and now != _NO_FILE:
+                result["saved"].append(later)
+            elif not changed and (dirty or not i.dirty):
+                result["not_attempted"].append(later)
+            else:
+                result["failed"].append(later)
+                result["errors"][later] = "outcome unknown: file {}, package {}".format(
+                    "changed" if changed else "unchanged", "dirty" if dirty else "clean")
+
+    def _stop(index, message):
+        _sort_rest(index)
+        if not result["also_saved"] and "also_saved" not in result["errors"]:
+            try:
+                result["also_saved"] = _swept()
+            except Exception as exc:   # noqa: BLE001 - keep the outcome
+                result["errors"]["also_saved"] = "could not check: {!r}".format(exc)
+        return PackageSaveFailed("{}; already saved: {}; not attempted: {}; unlisted packages also saved: {}".format(
+            message, result["saved"] + result["deleted"] or "none", result["not_attempted"] or "none",
+            result["also_saved"] or "none"), result)
+
+    index, name = -1, None
+    try:
+        for index, name in enumerate(order):
+            i = info[name]
+            if name not in to_save:
+                result["unchanged"].append(name)
+                continue
+            filename = str(i.filename)
+            package = unreal.find_package(name)
+            fresh = _package_save_info(name)
+            planned = {_fold(w) for w in _would_write(i)}
+            new_writes = [w for w in sorted(_would_write(fresh)) if _fold(w) not in planned]
+            problem = ("no longer loaded" if package is None or not fresh.loaded else
+                       "now only partly loaded" if not fresh.fully_loaded else
+                       "its save would now also write package(s) outside the validated plan: {}".format(new_writes)
+                       if new_writes else None)
+            if problem:
+                result["failed"].append(name)
+                result["errors"][name] = problem
+                raise _stop(index, "{} not saved: {}".format(name, problem))
+            returned = bool(utils.save_packages([package], False))
+            after = unreal.find_package(name)
+            now = _file_stamp(filename)
+            if i.empty:
+                ok = returned and now == _NO_FILE
+                error = "save returned {}; file {}".format(returned, "gone" if now == _NO_FILE else "still on disk")
+            else:
+                still_dirty = after is None or bool(utils.is_package_dirty(after))
+                ok = returned and not still_dirty and now != _NO_FILE
+                error = "save returned {}; package {}; file {}".format(
+                    returned, "still dirty" if still_dirty else "clean", "missing" if now == _NO_FILE else "on disk")
+            if not ok:
+                result["failed"].append(name)
+                result["errors"][name] = error
+                raise _stop(index, "saving {} failed ({})".format(name, error))
+            result["deleted" if i.empty else "saved"].append(name)
+            swept = _swept()
+            if swept:
+                result["also_saved"] = swept
+                raise _stop(index, "saving {} also saved package(s) that were not listed: {}; stopped".format(
+                    name, swept))
+    except PackageSaveFailed:
+        raise
+    except Exception as exc:   # noqa: BLE001 - an engine call raised mid-run: report what is known
+        recorded = result["saved"] + result["deleted"] + result["unchanged"] + result["failed"]
+        if name not in recorded:
+            result["failed"].append(name)
+            result["errors"][name] = "raised {!r}".format(exc)
+            raise _stop(index, "saving {} raised {!r}".format(name, exc)) from exc
+        result["errors"]["also_saved"] = "checking after saving {} raised {!r}".format(name, exc)
+        raise _stop(index, "checking for unlisted writes after saving {} raised {!r}".format(name, exc)) from exc
+
+    try:
+        result["also_saved"] = sorted(p for p in dirty_now - set(unreal.PythonTools.get_dirty_packages(True))
+                                      if _fold(p) not in seen)
+    except Exception as exc:   # noqa: BLE001 - every save is done; the final check could not run
+        result["errors"]["also_saved"] = "final check raised {!r}".format(exc)
+        raise PackageSaveFailed("every listed save succeeded, but the final check for unlisted writes raised {!r}"
+                                .format(exc), result) from exc
+    if result["also_saved"]:
+        raise PackageSaveFailed("the engine also saved package(s) that were not listed: {}".format(
+            result["also_saved"]), result)
+    if result["unchanged"]:
+        try:
+            unreal.log_warning("vibeue.safe_save_packages: not dirty, not written (already saved, or the edit did "
+                               "not mark them dirty): {}".format(result["unchanged"]))
+        except Exception:   # noqa: BLE001 - logging is best effort
+            pass
+    result["ok"] = True
+    return result
 
 
 # --- Editor-state brackets -------------------------------------------------------------------
