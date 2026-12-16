@@ -1472,7 +1472,7 @@ everything start() changed, also after a start() that failed half-way.
 #### PieSession.__init__
 
 ```python
-def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None)
+def __init__(self, width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None, min_viewport=None)
 ```
 
 #### PieSession.start
@@ -1498,7 +1498,7 @@ StopPIE (if this session started it), then put back messages, window size and se
 ### pie_session
 
 ```python
-def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None) -> PieSession
+def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool = True, *, position=(0, 0), play_mode: str = "PlayMode_InEditorFloating", warmup_s: float = 2.0, timeout_s: float = 30.0, clients: Optional[int] = None, net_mode: Optional[str] = None, stop_on_exit: bool = True, game_mode: Optional[str] = None, min_viewport=None) -> PieSession
 ```
 
 ```text
@@ -1519,7 +1519,18 @@ BOTH the LevelEditorSubsystem play settings and the LevelEditorPlaySettings CDO;
 play_mode (floating window by default, so the size applies) and warmup_s; a wait, with awaits
 (never time.sleep), for player 0's controller up to timeout_s (TimeoutError after); then
 DisableAllScreenMessages when hide_screen_messages. Yields a dict {"world", "player_controller",
-"started_pie", "window", "gate", "notes"}.
+"started_pie", "window", "viewport", "gate", "notes"}: "window" is the size asked for, "viewport" the
+game viewport's measured (width, height) (None if unreadable).
+
+The viewport is about the window's size; it can be smaller where the window does not fit the screen,
+and then it is named in "notes". With -RenderOffscreen (as in scripts/run_isolated_editor.py) the
+screen is virtual and r.SetRes in size, and the engine clamps a new PIE window that exceeds it: a
+newly started editor's first 2560x1440 window came out 1280x720 (a 1274x682 viewport). There, for a
+floating window, r.SetRes is raised first to hold the window and its frame (never lowered; put back
+if no PIE window opened; otherwise left as the engine leaves it, at the last window's size).
+min_viewport=(width, height) (0: any) makes a smaller or unreadable viewport raise RuntimeError, after
+the session is undone; use it when the shots are judged for detail. With a dedicated server the
+viewport is the first client's that has one, and is not compared with the window (untested).
 
 On exit, on every path (exceptions included): EnableAllScreenMessages, StopPIE and a wait until
 the PIE world is gone (skipped with stop_on_exit=False), the window settings and the throttling /
@@ -1643,7 +1654,9 @@ poses is {name: (location, yaw, pitch[, fov])} (or a list of (name, pose) pairs,
 a pose may also be a dict with location / yaw / pitch / roll / fov). For each pose, in order: the
 camera moves there, the game runs `settle` seconds (streaming, exposure, temporal history), then
 HighResShot writes <folder>/<name>.png at exactly size (from any window size: the engine renders
-a dummy viewport of that size) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
+a dummy viewport of that size; detail that follows the screen size, such as texture streaming,
+follows the PIE viewport, so for shots judged on detail open pie_session at the output size, with
+min_viewport) and, for each mode in `buffers`, Epic's SceneCaptureToolset.Capture
 writes <folder>/<name>_<mode>.png at the same size and camera (mode names as SceneCaptureToolset
 ListModes gives them: "BaseColor", "WorldNormal" / "Normal", "Roughness", "Metallic",
 "SceneDepth", ...). Returns the paths in that order.
