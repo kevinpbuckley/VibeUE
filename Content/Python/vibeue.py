@@ -620,15 +620,20 @@ def _registry_has_map(package):
 
 
 def _unsaved_changes_policy(open_pkg, discard_temp):
-    """(policy or None, reason) for load_level. None = the engine default (FAIL).
+    """(policy or None, reason) for load_level. None = no such enum in this engine (before 5.9).
+
+    FAIL is always passed, never left to the default: the default was FAIL in the 5.9 previews and is DISCARD
+    in the 5.9.0 release (LevelEditorSubsystem.h), where a plain load_level drops a dirty map's changes.
 
     DISCARD only when the open level is a /Temp/ level (a never-saved scratch world, e.g. a
     turnaround or preview render) AND every dirty map package is under /Temp/ too: discarding is
     then losing nothing anyone saved. A dirty real map keeps the engine's refusal (FAIL).
     """
     policy_enum = getattr(unreal, "LevelEditorUnsavedChangesPolicy", None)   # new in 5.9
-    if not discard_temp or policy_enum is None or not open_pkg.startswith("/Temp/"):
+    if policy_enum is None:
         return None, ""
+    if not discard_temp or not open_pkg.startswith("/Temp/"):
+        return policy_enum.FAIL, ""
     real_dirty = [p for p in _dirty_map_package_names() if not p.startswith("/Temp/")]
     if real_dirty:
         raise LevelLoadRefused(
@@ -657,7 +662,7 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
     editor log says why. Without it, release a resident map with
     unreal.EditorLoadingAndSavingUtils.unload_packages once no Python variable holds it.
 
-    Unsaved changes (issue #680): load_level refuses while the open level has unsaved changes
+    Unsaved changes (issue #680): the load is refused (policy FAIL) while the open level has unsaved changes
     ("LoadLevel: There are unsaved level changes in /Temp/... Save them before loading a level, or
     load it with UnsavedChangesPolicy"). With discard_temp=True (default), when the open level is a
     never-saved /Temp/ level (a scratch world from a turnaround, preview or new_level) and no real map
@@ -704,7 +709,8 @@ def safe_load_level(level_path, *, allow_resident_target=False, discard_temp=Tru
     subsystem = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if policy is None:
         return subsystem.load_level(level_path)
-    unreal.log("vibeue.safe_load_level: {}".format(note))
+    if note:
+        unreal.log("vibeue.safe_load_level: {}".format(note))
     return subsystem.load_level(level_path, policy)
 
 

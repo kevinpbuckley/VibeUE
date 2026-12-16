@@ -342,9 +342,10 @@ Change level with **`vibeue.safe_load_level(path)`**:
 - It raises `vibeue.LevelLoadRefused`, loading nothing, while any map other than the open level is resident
   (`unreal.PythonTools.get_resident_maps()`), when the target itself is resident (unless
   `allow_resident_target=True`), or when no map exists at the path.
-- `load_level` refuses while the open level has unsaved changes ("There are unsaved level changes in
-  /Temp/..."). 5.9 added `unreal.LevelEditorUnsavedChangesPolicy` (`FAIL`, `SAVE`, `DISCARD`) as
-  `load_level`'s second argument. `safe_load_level` (with `discard_temp=True`, the default) passes
+- A plain `load_level(path)` silently DISCARDS the open level's unsaved changes in the 5.9.0 release (the 5.9
+  previews refused). `load_level`'s second argument, `unreal.LevelEditorUnsavedChangesPolicy` (`FAIL`, `SAVE`,
+  `DISCARD`), decides. `safe_load_level` passes `FAIL`, which refuses ("There are unsaved level changes in
+  ..."), except that with `discard_temp=True` (the default) it passes
   `DISCARD` when the open level is a never-saved `/Temp/` level (a turnaround, preview or scratch world)
   and no real map is dirty. A dirty real map is never discarded: save it, or pass the policy yourself if
   losing the changes is intended.
