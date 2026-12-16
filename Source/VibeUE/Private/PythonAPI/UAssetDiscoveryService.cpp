@@ -51,6 +51,10 @@
 #include "StaticMeshResources.h"       // MeshSummary: LOD render data
 #include "StaticMeshCompiler.h"        // MeshSummary: finish an async build before reading render data
 #include "PhysicsEngine/BodySetup.h"   // MeshSummary: simple collision and profile
+#include "SkinnedAssetCompiler.h"                   // MeshSummary: finish a skeletal mesh build before reading it
+#include "Engine/SkinnedAssetCommon.h"              // MeshSummary: FSkeletalMeshLODInfo, FSkeletalMaterial
+#include "Rendering/SkeletalMeshRenderData.h"       // MeshSummary: skeletal LOD render data
+#include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Engine/SkeletalMesh.h"
 #include "Animation/Skeleton.h"
 #include "Animation/AnimSequence.h"    // wait out in-flight async compression before force-deleting a clip
@@ -765,18 +769,76 @@ namespace VibeUEMeshSummary
 		}
 		return Changed;
 	}
+
+	/** The skeletal mesh part of MeshSummary: the same fields, read from the skeletal render data. The collision fields
+	 *  stay empty (a skeletal mesh collides through its physics asset) and bAutoComputeLodScreenSize stays false. */
+	FVibeUEMeshSummary SkeletalMeshSummary(USkeletalMesh* Mesh)
+	{
+		FVibeUEMeshSummary Summary;
+
+		// Render data is rebuilt asynchronously after an edit: read it once it is there, as the static path does.
+		// (GetResourceForRendering waits on its own; GetNaniteSettings does not, and GetBounds waits only for a
+		// read lock)
+		FSkinnedAssetCompilingManager::Get().FinishCompilation({ Mesh });
+
+		Summary.Mesh = Mesh->GetPathName();
+		const FBox Box = Mesh->GetBounds().GetBox();
+		Summary.BoundsMin = Round2(Box.Min);
+		Summary.BoundsMax = Round2(Box.Max);
+
+		if (const FSkeletalMeshRenderData* RenderData = Mesh->GetResourceForRendering())
+		{
+			for (int32 LodIndex = 0; LodIndex < RenderData->LODRenderData.Num(); ++LodIndex)
+			{
+				const FSkeletalMeshLODRenderData& Lod = RenderData->LODRenderData[LodIndex];
+				FVibeUEMeshLodSummary LodSummary;
+				LodSummary.Triangles = Lod.GetTotalFaces();
+				LodSummary.Vertices = static_cast<int32>(Lod.GetNumVertices());
+				LodSummary.Sections = Lod.RenderSections.Num();
+				const FSkeletalMeshLODInfo* Info = Mesh->GetLODInfo(LodIndex);
+				LodSummary.ScreenSize = Info
+					? static_cast<float>(Round2(Info->ScreenSize.Default * 10000.0) / 10000.0)
+					: 0.0f;
+				Summary.Lods.Add(LodSummary);
+			}
+		}
+
+		// USkeletalMesh's Nanite counts are not UFUNCTIONs: this is their only script-side reader besides the
+		// NaniteTriangles / NaniteVertices asset registry tags, which the engine fills from the same getters
+		const FMeshNaniteSettings& Nanite = Mesh->GetNaniteSettings();
+		Summary.bNanite = Nanite.bEnabled;
+		Summary.NaniteTriangles = Nanite.bEnabled ? Mesh->GetNumNaniteTriangles() : 0;
+		Summary.NaniteVertices = Nanite.bEnabled ? Mesh->GetNumNaniteVertices() : 0;
+		Summary.NaniteSettings = ChangedNaniteSettings(Nanite);
+
+		for (const FSkeletalMaterial& Material : Mesh->GetMaterials())
+		{
+			FVibeUEMeshSlotSummary Slot;
+			Slot.Slot = Material.MaterialSlotName.ToString();
+			Slot.Material = Material.MaterialInterface
+				? Material.MaterialInterface->GetPathName()
+				: FString(TEXT("None"));
+			Summary.Slots.Add(Slot);
+		}
+		return Summary;
+	}
 }
 
 FVibeUEMeshSummary UAssetDiscoveryService::MeshSummary(const FString& MeshPath)
 {
 	FVibeUEMeshSummary Summary;
 	UObject* Loaded = VibeUE::LoadAssetAnyState(MeshPath);   // PIE-safe (#705)
+	if (USkeletalMesh* SkeletalMesh = Cast<USkeletalMesh>(Loaded))
+	{
+		return VibeUEMeshSummary::SkeletalMeshSummary(SkeletalMesh);
+	}
 	UStaticMesh* Mesh = Cast<UStaticMesh>(Loaded);
 	if (!Mesh)
 	{
 		VibeUE::RaiseToolError(TEXT("MeshSummary"), Loaded
-			? FString::Printf(TEXT("'%s' is a %s, not a StaticMesh"), *MeshPath, *Loaded->GetClass()->GetName())
-			: FString::Printf(TEXT("no StaticMesh at '%s'"), *MeshPath));
+			? FString::Printf(TEXT("'%s' is a %s, not a StaticMesh or SkeletalMesh"), *MeshPath,
+				*Loaded->GetClass()->GetName())
+			: FString::Printf(TEXT("no StaticMesh or SkeletalMesh at '%s'"), *MeshPath));
 		return Summary;
 	}
 
@@ -808,6 +870,7 @@ FVibeUEMeshSummary UAssetDiscoveryService::MeshSummary(const FString& MeshPath)
 	const FMeshNaniteSettings& Nanite = Mesh->GetNaniteSettings();
 	Summary.bNanite = Nanite.bEnabled;
 	Summary.NaniteTriangles = Nanite.bEnabled ? Mesh->GetNumNaniteTriangles() : 0;
+	Summary.NaniteVertices = Nanite.bEnabled ? Mesh->GetNumNaniteVertices() : 0;
 	Summary.NaniteSettings = VibeUEMeshSummary::ChangedNaniteSettings(Nanite);
 
 	for (const FStaticMaterial& Material : Mesh->GetStaticMaterials())

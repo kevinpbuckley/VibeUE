@@ -191,7 +191,7 @@ struct FVibeUEMoveAssetsResult
 	FString ErrorMessage;
 };
 
-/** One LOD of a static mesh's render data (a Nanite mesh: its fallback mesh) */
+/** One LOD of a mesh's render data (a Nanite mesh: its fallback mesh) */
 USTRUCT(BlueprintType)
 struct FVibeUEMeshLodSummary
 {
@@ -203,7 +203,8 @@ struct FVibeUEMeshLodSummary
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	int32 Vertices = 0;
 
-	/** Screen size this LOD starts at (the render data's, i.e. the auto-computed one when auto compute is on) */
+	/** Screen size this LOD starts at (the default, not a per-platform override): a static mesh's render data value
+	 *  (the auto-computed one when auto compute is on), a skeletal mesh's LOD setting */
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	float ScreenSize = 0.0f;
 
@@ -211,7 +212,7 @@ struct FVibeUEMeshLodSummary
 	int32 Sections = 0;
 };
 
-/** One material slot of a static mesh */
+/** One material slot of a static or skeletal mesh */
 USTRUCT(BlueprintType)
 struct FVibeUEMeshSlotSummary
 {
@@ -225,7 +226,8 @@ struct FVibeUEMeshSlotSummary
 	FString Material;
 };
 
-/** A one-screen summary of a static mesh (#706): what agents ask of a mesh, without reading every property */
+/** A one-screen summary of a static or skeletal mesh (#706): what agents ask of a mesh, without reading every
+ *  property */
 USTRUCT(BlueprintType)
 struct FVibeUEMeshSummary
 {
@@ -241,6 +243,7 @@ struct FVibeUEMeshSummary
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	FVector BoundsMax = FVector::ZeroVector;
 
+	/** Static meshes only (false for a skeletal mesh) */
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	bool bAutoComputeLodScreenSize = false;
 
@@ -250,9 +253,16 @@ struct FVibeUEMeshSummary
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	bool bNanite = false;
 
-	/** Nanite triangles (0 when Nanite is off) */
+	/** Nanite triangles, 0 when Nanite is off. Read from the getter the asset registry's NaniteTriangles tag uses, so
+	 *  equal to the tag once the mesh has finished building. A Nanite Assembly counts every placed copy of each part
+	 *  (a skeletal assembly also its base mesh); its Lods describe the fallback mesh only */
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	int32 NaniteTriangles = 0;
+
+	/** Nanite vertices, 0 when Nanite is off; the getter of the registry's NaniteVertices tag, counted like
+	 *  NaniteTriangles */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	int32 NaniteVertices = 0;
 
 	/** Nanite settings that differ from the defaults, as "Name=Value" (e.g. "KeepPercentTriangles=0.500000") */
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
@@ -261,7 +271,8 @@ struct FVibeUEMeshSummary
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	TArray<FVibeUEMeshSlotSummary> Slots;
 
-	/** UseDefault, SimpleAndComplex, UseSimpleAsComplex or UseComplexAsSimple */
+	/** UseDefault, SimpleAndComplex, UseSimpleAsComplex or UseComplexAsSimple. The collision fields are empty for a
+	 *  skeletal mesh, whose collision is its physics asset */
 	UPROPERTY(BlueprintReadWrite, Category = "Assets")
 	FString CollisionComplexity;
 
@@ -450,10 +461,12 @@ struct FVibeUESoftReferenceReplaceResult
  *    SetContentBrowserPath / GetOpenAssets)
  *  - files on disk: `FileSystemToolset` (ReadTextFile / WriteTextFile / ListDirectory / DeleteFile)
  *
- * MeshSummary (an MCP tool) answers what agents ask of a static mesh in one small result; Epic's
+ * MeshSummary (an MCP tool) answers what agents ask of a static or skeletal mesh in one small result; Epic's
  * `EditorToolset.StaticMeshToolset` has the same numbers as one call each (GetBounds, GetLodCount, GetTriangleCount,
  * GetLodThresholds, GetMaterialSlots, IsNaniteMesh, GetCollisionComplexity) and nothing for Nanite settings or
- * simple-collision shapes.
+ * simple-collision shapes. For a skeletal mesh, Epic's `SkeletalMeshEditor.SkeletalMeshEditorSubsystem` ListLODs tool
+ * has the LOD numbers, but its Nanite counts have no direct Python getter (only the NaniteTriangles / NaniteVertices
+ * asset registry tags).
  *
  * What is left besides is four calls. Two are MCP tools: ReimportAsset, because nothing in the engine
  * surface reimports an asset, and ExportTexture, because the engine's export is PNG-only while
@@ -642,16 +655,17 @@ public:
 	static FString ExportTexture(const FString& AssetPath, const FString& ExportFilePath);
 
 	/**
-	 * A compact summary of a static mesh: bounds, every LOD's triangles / vertices / screen size / sections, Nanite
-	 * (on or off, Nanite triangles, the settings that differ from the defaults), material slots, and collision
-	 * (complexity, profile, simple shapes). About 0.5-1 KB for a typical mesh.
+	 * A compact summary of a static or skeletal mesh: bounds, every LOD's triangles / vertices / screen size /
+	 * sections, Nanite (on or off, Nanite triangles and vertices, the settings that differ from the defaults),
+	 * material slots, and for a static mesh collision (complexity, profile, simple shapes). About 0.5-1 KB for a
+	 * typical mesh.
 	 *
-	 * @param MeshPath - StaticMesh asset path
-	 * @return The summary. Raises a script error when the path is not a StaticMesh.
+	 * @param MeshPath - StaticMesh or SkeletalMesh asset path
+	 * @return The summary. Raises a script error when the path is neither a StaticMesh nor a SkeletalMesh.
 	 *
 	 * Example:
 	 *   s = unreal.AssetDiscoveryService.mesh_summary("/Game/Foliage/SM_Oak_A")
-	 *   print(s.b_nanite, s.nanite_triangles, [(l.triangles, l.screen_size) for l in s.lods])
+	 *   print(s.nanite, s.nanite_triangles, s.nanite_vertices, [(l.triangles, l.screen_size) for l in s.lods])
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
 	static FVibeUEMeshSummary MeshSummary(const FString& MeshPath);
