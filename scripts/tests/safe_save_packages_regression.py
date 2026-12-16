@@ -102,6 +102,24 @@ def _world():
     return unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
 
 
+def _temp_level():
+    """The package of a new blank level: a loaded, never-saved, non-empty /Temp package whatever the startup map is,
+    or "" when the editor made no /Temp level (the fixture check then fails). The startup level is no fixture: it is
+    a non-empty /Temp level only for the default startup map. Raises RuntimeError before replacing the open level
+    when a map besides it is resident or the engine lists a dirty map outside /Temp, as vibeue.safe_new_level
+    refuses. A safeguard against an accidental run in a live editor, not a guarantee: unsaved /Temp levels are
+    discarded."""
+    resident = [str(m) for m in unreal.PythonTools.get_resident_maps()]
+    dirty = [str(p.get_name()) for p in unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages()]
+    dirty = [p for p in dirty if not p.startswith("/Temp/")]
+    if resident or dirty:
+        raise RuntimeError("refusing to replace the open level: resident maps %s, unsaved maps %s. Run this suite "
+                           "in a disposable editor (scripts/run_isolated_editor.py)." % (resident, dirty))
+    world = unreal.EditorLoadingAndSavingUtils.new_blank_map(False)
+    name = world.get_outermost().get_name() if world else ""
+    return name if name.startswith("/Temp/") else ""
+
+
 def _move(actor, x, y):
     actor.modify(True)      # set_actor_location alone does not mark the external package dirty
     actor.set_actor_location(unreal.Vector(x, y, 0), False, False)
@@ -212,7 +230,7 @@ async def run():
     try:
         vibeue.require_no_pie("safe_save_packages regression")
         await asyncio.sleep(0)
-        temp_level = _world().get_outermost().get_name()     # the editor's startup level, a /Temp package
+        temp_level = _temp_level() if have_helper else None
         if have_helper:
             cb = "/Feature/__ExternalActors__/ContentBundle/0A1B/Maps/L/0/AB/XYZ"   # mount stripped by the engine
             for name, got, want in (
@@ -289,8 +307,14 @@ async def run():
             _check(results, "save info: invalid names answer not loaded, and nothing is loaded or created",
                    not _info("None").loaded and not dotted.loaded and unreal.find_package(maps + "/L_Nope") is None,
                    {"dotted_loaded": dotted.loaded})
-            _check(results, "fixture: the startup level is a loaded /Temp package",
-                   temp_level.startswith("/Temp/") and unreal.find_package(temp_level) is not None, temp_level)
+            temp_info = _info(temp_level)
+            _check(results, "fixture: a never-saved level is a loaded, non-empty /Temp package",
+                   temp_level.startswith("/Temp/") and unreal.find_package(temp_level) is not None
+                   and temp_info.loaded and temp_info.fully_loaded and bool(str(temp_info.filename))
+                   and not temp_info.empty and not temp_info.file_exists,
+                   {"package": temp_level, "loaded": temp_info.loaded, "fully_loaded": temp_info.fully_loaded,
+                    "has_filename": bool(str(temp_info.filename)), "empty": temp_info.empty,
+                    "file_exists": temp_info.file_exists})
             _expect_refused(results, "loaded /Temp package refused as outside roots",
                             lambda: save([temp_level, a], roots=[base], before=before), [a], [temp_level], [a],
                             "outside roots")
@@ -664,12 +688,33 @@ def verify_reload(base, expect):
     return results
 
 
+def _release(folders):
+    """Unload the packages under `folders` that are still in memory. On Windows a loaded package keeps its file
+    open, so a file that verify_reload() loaded cannot be deleted in the same process until it is unloaded."""
+    content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
+    loaded = {}
+    for folder in folders:
+        for dirpath, _, files in os.walk(_disk(folder)):
+            for f in files:
+                stem, ext = os.path.splitext(os.path.relpath(os.path.join(dirpath, f), content))
+                name = "/Game/" + stem.replace(os.sep, "/")
+                package = unreal.find_package(name) if ext.lower() in (".uasset", ".umap") else None
+                if package is not None:
+                    loaded[name.lower()] = package
+    if loaded:
+        unreal.EditorLoadingAndSavingUtils.unload_packages(list(loaded.values()))
+
+
 def cleanup(base):
-    """Delete what run() wrote for `base` (a /Game/VibeUETests/Save_<id> folder, nothing wider)."""
+    """Delete what run() wrote for `base` (a /Game/VibeUETests/Save_<id> folder, nothing wider). Unloads the packages
+    it finds loaded under those folders first, so it also works right after verify_reload() in the same process.
+    The engine's unload clears the editor selection and the undo history, and skips a dirty package (which may then
+    keep its file open, so cleanup() can return False)."""
     if not re.fullmatch(r"/Game/VibeUETests/Save_[0-9a-f]{8}", base):
         raise ValueError("cleanup refuses %r: not a run() folder" % base)
     rest = base[len("/Game/"):]
     folders = [base, base + "_Sibling", "/Game/__ExternalActors__/" + rest, "/Game/__ExternalObjects__/" + rest]
+    _release(folders)
     for folder in folders:
         path = _disk(folder)
         for dirpath, _, files in os.walk(path):
