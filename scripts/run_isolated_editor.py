@@ -30,7 +30,20 @@ What a run does:
    thrown away; save what you need in the script), kills it if it does not go within --quit-wait seconds,
    copies any crash folder into the run folder, and deletes the UserDir unless --keep-userdir.
 6. Prints ONE JSON line on stdout: {"status", "exit_code", "result", "report", "error", "run_dir", "log",
-   "port", "pid", "timings", ...}. Progress goes to stderr.
+   "save_failures", "port", "pid", "timings", ...}. Progress goes to stderr.
+
+Save failures: a failed save does not raise. unreal.EditorAssetLibrary.save_asset and friends return False and
+the engine logs the reason, so a script that ignores the bool returns normally. After the editor exits, the
+runner reads the part of editor.log between the markers it logged around the script ("VibeUE run <id> script
+start" / "end"; to the end of the log when there is no end marker: the script quit the editor, or a timeout or
+interrupt) and lists in "save_failures" each LogSavePackage error there, plus its warnings that report a failed
+write ("Error saving ...", "Failed to move ..."), not its diagnostics. These cover failed writes (read-only or
+locked file, move, serialization); a save the engine refuses before writing (package not allowed to save, only
+partly loaded, asset not found, or failing validation such as an illegal reference) is not logged under
+LogSavePackage and not listed: check the bool for those.
+[] = none listed; null = not checked (markers missing, start marker not logged, log unreadable, editor still
+running; the reason is in "notes"). With --strict-saves an otherwise ok run with save failures, or unchecked,
+is a script_error (exit 1). Saves made outside the script (start-up, the discard-quit) are not counted.
 
 --commandlet: the same run without a full editor. Steps 2-5 become: start UnrealEditor-Cmd.exe <project>
 -run=pythonscript -script=commandlet_entry.py -nullrhi (same -UserDir, log, pip and -ini overrides; no MCP port, no
@@ -330,6 +343,39 @@ def _rmtree(path):
     return False
 
 
+LOG_STAMP = r"\[[^\]]*\]\[[^\]]*\]"           # [time][frame]
+LOG_PREFIX = r"(" + LOG_STAMP + r")?"           # absent on some lines (e.g. very early ones)
+SAVE_FAILURE_LINE = re.compile(r"^" + LOG_PREFIX + r"LogSavePackage: (Error|Warning): (.*?)\s*$")
+SAVE_FAILURE_WARNINGS = ("Error saving ", "Failed to move ")
+
+
+def save_failures_in_log(text, marker):
+    """LogSavePackage failure lines between the "<marker> script start" and "... script end" records of a log.
+
+    The markers must be whole LogPython records (what unreal.log writes), so a script printing the marker text
+    inside another message does not move them. Every LogSavePackage error counts; a warning only when it reports a
+    failed write (SAVE_FAILURE_WARNINGS), since the category also warns about recoverable things. When the start
+    record has a [time][frame] prefix, failure lines and the end record need one too, so a line inside a multi-line
+    message does not count. No end record: to the end of the text (the script quit the editor, or the run timed out
+    or was interrupted, so the kill or quit phase is included). No start record: None, as nothing can be said about
+    the script's saves (also when log categories are switched off and no record matches).
+    """
+    record = r"^{}LogPython: " + re.escape(marker) + r" script {}\s*$"
+    start = re.search(record.format(LOG_PREFIX, "start"), text, re.MULTILINE)
+    if start is None:
+        return None
+    stamped = bool(start.group(1))
+    end = re.compile(record.format(LOG_STAMP if stamped else LOG_PREFIX, "end"), re.MULTILINE).search(text, start.end())
+    failures = []
+    for line in text[start.end():end.start() if end else len(text)].split("\n"):   # not splitlines: U+2028 etc.
+        match = SAVE_FAILURE_LINE.match(line)
+        if not match or (stamped and not match.group(1)):
+            continue
+        if match.group(2) == "Error" or match.group(3).startswith(SAVE_FAILURE_WARNINGS):
+            failures.append("LogSavePackage: {}: {}".format(match.group(2), match.group(3)))
+    return failures
+
+
 def _map_package(path):
     path = (path or "").strip()
     if not path:
@@ -426,9 +472,12 @@ class Run(object):
         self.pip_lock = None
         self.timings = {}
         self.result_path = os.path.join(self.run_dir, "script_result.json")
+        self.marker = "VibeUE run {}".format(os.path.basename(self.run_dir))
+        self.unchecked = ""     # why save_failures stayed null, when known
         self.out = {"status": None, "exit_code": None, "result": None, "report": None, "error": "",
                     "mode": "commandlet" if args.commandlet else "editor",
-                    "run_dir": self.run_dir, "log": self.log_path, "report_path": None, "port": None,
+                    "run_dir": self.run_dir, "log": self.log_path, "save_failures": None,
+                    "report_path": None, "port": None,
                     "pid": None, "map": args.map or "", "userdir_kept": bool(args.keep_userdir),
                     "pip_dir": None, "crash_dir": None, "editor_exit_code": None, "notes": []}
 
@@ -502,6 +551,7 @@ class Run(object):
         env["VIBEUE_RUN_ARGS"] = json.dumps(dict(args.args))
         env["VIBEUE_REPORT_PATH"] = self.report_path
         env["VIBEUE_RUN_DIR"] = self.run_dir
+        env["VIBEUE_RUN_MARKER"] = self.marker
         if args.script:
             env["VIBEUE_RUN_SCRIPT"] = os.path.abspath(args.script)
         if args.commandlet:
@@ -601,6 +651,7 @@ class Run(object):
         args = self.args
         url = "http://127.0.0.1:{}/mcp".format(self.out["port"])
         source = self._script_source()
+        self._mark(url, "start")     # before the clock starts: --timeout is the script's own time
         t0 = time.monotonic()
         deadline = t0 + args.timeout
         client = Client(url, timeout=args.timeout, busy_wait=args.timeout, project=self.userdir)
@@ -628,9 +679,10 @@ class Run(object):
                 continue
             break
         self.timings["script_s"] = round(time.monotonic() - t0, 1)
+        if is_error and (text.strip() in ("Canceled", "Cancelled") or not pid_alive(self.proc.pid)):
+            return self._after_lost_editor(text.strip())
+        self._mark(url, "end")
         if is_error:
-            if text.strip() in ("Canceled", "Cancelled") or not pid_alive(self.proc.pid):
-                return self._after_lost_editor(text.strip())
             self.out["error"] = text
             self._collect_report()
             return EXIT_SCRIPT
@@ -641,6 +693,55 @@ class Run(object):
             self.out["result"] = value
         self._collect_report()
         return EXIT_OK
+
+    def _mark(self, url, what):
+        """Log "<marker> script start|end", which bounds the script's part of editor.log for save_failures."""
+        # unreal.log answers at once. A slow task in progress is a "busy" refusal, which the start marker waits out
+        # as long as the script's own call would; an editor that does not answer within 30 s is hung.
+        client = Client(url, timeout=30.0, busy_wait=max(30.0, self.args.timeout) if what == "start" else 30.0,
+                        project=self.userdir)
+        source = "unreal.log({!r})".format("{} script {}".format(self.marker, what))
+        t0 = time.monotonic()
+        while True:
+            try:
+                text, is_error, _ = client.call_exact(vibeue_client.PYTHON_TOOLSET, "execute_python",
+                                                      {"script": {"language": "Python", "content": source}})
+            except ClientError as exc:
+                if what == "start" and exc.code == vibeue_client.EXIT_TIMEOUT:
+                    raise RunError("the editor did not answer within 30 s before the script was sent: {}".format(exc),
+                                   EXIT_TIMEOUT)
+                self._mark_failed(what, str(exc))
+                return
+            # Python toolsets register a moment after the C++ ones (and after the readiness signal).
+            if is_error and text.startswith("Toolset '{}' not found".format(vibeue_client.PYTHON_TOOLSET)) \
+                    and time.monotonic() - t0 < 60.0:
+                time.sleep(1.0)
+                continue
+            if is_error:
+                self._mark_failed(what, text.strip())
+            return
+
+    def _mark_failed(self, what, why):
+        self.out["notes"].append("could not log the script {} marker: {}".format(what, why))
+        if what == "start":
+            self.unchecked = "the script start marker could not be logged ({})".format(why)
+
+    def check_saves(self):
+        """Fill "save_failures" from the script's part of editor.log (read once the editor has exited)."""
+        try:
+            with open(self.log_path, "r", encoding="utf-8-sig", errors="replace") as handle:
+                self.out["save_failures"] = save_failures_in_log(handle.read(), self.marker)
+        except OSError as exc:
+            self.out["notes"].append("could not read {} for save failures: {}".format(self.log_path, exc))
+            self.unchecked = "{} could not be read ({})".format(self.log_path, exc)
+        if self.out["save_failures"] is None and not self.unchecked:
+            self.unchecked = "this run's script markers are not in {} (log categories switched off?)".format(
+                self.log_path)
+            self.out["notes"].append("save failures not checked: " + self.unchecked)
+        failures = self.out["save_failures"]
+        if failures:
+            self.out["notes"].append("{} save-failure log line(s) during the script; see save_failures".format(
+                len(failures)))
 
     def _after_lost_editor(self, what):
         """The call ended because the editor went away: a quit in the script (ok) or a crash."""
@@ -746,6 +847,9 @@ def parse_args(argv):
                         help="one more editor argument, e.g. --extra=-ExecCmds=stat unit (repeatable)")
     parser.add_argument("--gc", type=float, metavar="HOURS",
                         help="delete finished run folders older than HOURS (alone: only that)")
+    parser.add_argument("--strict-saves", action="store_true",
+                        help="a run whose script logged a save failure (LogSavePackage), or whose saves could not "
+                             "be checked, is a script_error, even when the script returned")
     parser.add_argument("--commandlet", action="store_true",
                         help="run the script in UnrealEditor-Cmd -run=pythonscript instead of a full editor: no MCP "
                              "server, no rendering, no editor tick; same script contract and output")
@@ -820,6 +924,18 @@ def main(argv=None):
             code = EXIT_TIMEOUT
             run.out["error"] = "interrupted"
             run.shutdown(kill_now=True)
+        if run.proc is not None and run.proc.poll() is not None:
+            run.check_saves()      # only once the editor is gone: before that the log may not be flushed
+        elif run.proc is not None:
+            run.unchecked = "the editor was still running at the end, so its log was not read"
+            run.out["notes"].append(run.unchecked)
+        failures = run.out["save_failures"]
+        if args.strict_saves and code == EXIT_OK and failures != []:
+            code = EXIT_SCRIPT
+            run.out["error"] = ("the script returned, but {} save-failure log line(s) were written (--strict-saves):"
+                                "\n{}".format(len(failures), "\n".join(failures)) if failures else
+                                "--strict-saves: the script's saves are unchecked: {}".format(
+                                    run.unchecked or "this run's script markers are not in " + run.log_path))
     finally:
         run.out["exit_code"] = code
         run.out["status"] = STATUS.get(code, "error")
