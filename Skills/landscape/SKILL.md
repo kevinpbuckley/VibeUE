@@ -166,8 +166,16 @@ result = unreal.LandscapeService.create_landscape(
 - The call **fails with an error if the level is not World Partition** — the engine's grid split is
   a silent no-op there, so VibeUE refuses instead of pretending.
 - `import_heightmap`, sculpting, painting, and region edits are proxy-transparent: they resolve the
-  parent `ALandscape` and fan updates out to every proxy sharing its landscape GUID. Nothing else
-  in your workflow changes.
+  parent `ALandscape` and fan updates out to every loaded proxy sharing its landscape GUID. Apart
+  from the file I/O rule below, nothing else in your workflow changes.
+- **Whole-landscape file I/O needs every proxy loaded** (landscapes in the persistent level; one inside a
+  level instance or sublevel is not checked). `import_heightmap`, `export_heightmap`,
+  `diff_heightmap`, `import_weight_map` and `export_weight_map` refuse while any proxy of the landscape
+  is unloaded (the engine's extent covers loaded proxies only, so they used to read or write the loaded
+  part and report success); `import_heightmap_region` needs only the proxies its rectangle touches,
+  unless you pass `expected_baseline` (a whole-landscape file: then every proxy). Load them first:
+  `unreal.WorldPartitionBlueprintLibrary.load_actors(guids)`, with the guids of the `get_actor_descs()`
+  entries whose `native_class` is `LandscapeStreamingProxy`.
 
 ### 🚨 Save semantics: the dirty list lies — audit with `get_last_landscape_write()` + `git status`
 
