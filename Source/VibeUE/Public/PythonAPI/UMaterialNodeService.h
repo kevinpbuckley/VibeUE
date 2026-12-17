@@ -97,6 +97,63 @@ struct FVibeUEMaterialParameterOverride
 };
 
 /**
+ * Whether a material or material instance compiled for this editor's shader platform, and whether meshes using it
+ * draw the engine default material instead (for a surface material, the grey WorldGridMaterial checker)
+ */
+USTRUCT(BlueprintType)
+struct FVibeUEMaterialCompileStatus
+{
+	GENERATED_BODY()
+
+	/** Object path of the material or material instance asked about */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	FString Material;
+
+	/** Object path of the base material at the root of the chain; empty when the chain is broken (NoParent) */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	FString BaseMaterial;
+
+	/** Object path of the material or instance whose shader map this one draws with: the first instance up the chain
+	 *  with its own static permutation (e.g. a static switch override), else the base material. Empty for NoParent */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	FString ShaderMapOwner;
+
+	/** The shader platform checked: the editor's maximum (GMaxRHIShaderPlatform, e.g. PCD3D_SM6); a viewport
+	 *  previewing another feature level draws with that level's platform instead */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	FString ShaderPlatform;
+
+	/** Compiled: a complete shader map with no errors for the checked platform. Failed: compile errors, or no
+	 *  shader map after compiling. NoParent: an instance anywhere up the chain has no parent, or the chain loops.
+	 *  NoRenderer: this editor has no renderer (-nullrhi), so nothing is compiled. NoResource: no material resource
+	 *  for this shader platform. Incomplete: the shader map is still incomplete after waiting. Only Compiled is a
+	 *  pass */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	FString Status;
+
+	/** True for Failed and NoParent: meshes using it draw the engine default material of its domain. False for
+	 *  Compiled, and also for the states that cannot tell (NoRenderer, NoResource, Incomplete): there false means
+	 *  unknown, not a pass */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	bool bFallsBackToDefaultMaterial = false;
+
+	/** The compiler's error messages (Failed only) */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	TArray<FString> CompileErrors;
+
+	/** Object path of the node each error belongs to, index-aligned with CompileErrors (empty for an error that has no
+	 *  node). For an instance's own permutation these are nodes of the base material (or the function call node, for
+	 *  an error inside a material function). Left empty when the engine's error and node lists differ in length:
+	 *  errors from the shader compiler (e.g. Custom HLSL), rather than the graph translator, have no node */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	TArray<FString> ErrorExpressions;
+
+	/** One line on what the status means */
+	UPROPERTY(BlueprintReadWrite, Category = "MaterialNode")
+	FString Note;
+};
+
+/**
  * The overrides of a material instance: only what it changes, not every inherited default
  */
 USTRUCT(BlueprintType)
@@ -206,6 +263,34 @@ public:
 	// =================================================================
 	// Information Actions
 	// =================================================================
+
+	/**
+	 * Whether a material or material instance compiled for this editor's shader platform, and whether meshes using it
+	 * draw the engine default material instead.
+	 *
+	 * It does not edit the asset, call Recompile or mark any package dirty. It does finish the compile work the
+	 * engine has already started or scheduled for the material (as MaterialToolset.GetStatistics does): after a cold
+	 * load or an edit that can mean translating the graph and compiling its shaders, and the call blocks the editor
+	 * until that is done (seconds, or minutes for a large material with nothing cached). So a material that is still
+	 * compiling is reported with its final result, never as compiled early.
+	 *
+	 * An instance is judged by the shader map it draws with, which the parent's Recompile does not check: an
+	 * instance that turns on a static switch has its own permutation, and that permutation can fail to compile while
+	 * the parent compiles cleanly. An instance with no parent anywhere up its chain draws the default material
+	 * without any compile error.
+	 *
+	 * @param MaterialPath - Path of a Material or a material instance ("/Game/M_Rock" or "/Game/M_Rock.M_Rock")
+	 * @return Status (only "Compiled" is a pass), bFallsBackToDefaultMaterial, the compile errors with their nodes,
+	 *         and the shader map owner. Raises a script error (Python exception, MCP tool error) when the path is
+	 *         not a material or material instance.
+	 *
+	 * Example:
+	 *   s = unreal.MaterialNodeService.get_compile_status("/Game/Rocks/MI_Rock_Moss")
+	 *   if s.status != "Compiled":
+	 *       print(s.status, s.falls_back_to_default_material, list(s.compile_errors), s.note)
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "MaterialNode")
+	static FVibeUEMaterialCompileStatus GetCompileStatus(const FString& MaterialPath);
 
 
 

@@ -53,10 +53,148 @@
 #include "Engine/Texture2D.h"
 #include "MaterialShared.h"
 #include "RHIDefinitions.h"
+#include "RHIStrings.h"
+#include "Misc/App.h"
 
 // =================================================================
 // Diagnostics
 // =================================================================
+
+namespace VibeUEMaterialCompileStatus
+{
+	/**
+	 * The material or instance whose shader map Material draws with, chosen as FMaterialInstanceRenderProxy::
+	 * GetMaterialNoFallback does (the first instance up the chain with its own static permutation, else the base
+	 * material), and the base material at the root (OutBase). The whole chain is checked, above the owner too: an
+	 * instance without a parent draws the default material, and a permutation is compiled against GetMaterial(),
+	 * which is the default material when any ancestor has no parent. Returns null and sets OutBroken to the instance
+	 * where the chain has no parent or loops.
+	 */
+	static UMaterialInterface* ShaderMapOwner(
+		UMaterialInterface* Material, UMaterial*& OutBase, UMaterialInstance*& OutBroken)
+	{
+		TSet<const UMaterialInterface*> Visited;
+		UMaterialInterface* Owner = nullptr;
+		UMaterialInterface* Current = Material;
+		while (UMaterialInstance* Instance = Cast<UMaterialInstance>(Current))
+		{
+			bool bAlreadyVisited = false;
+			Visited.Add(Instance, &bAlreadyVisited);
+			if (bAlreadyVisited || !Instance->Parent)
+			{
+				OutBroken = Instance;
+				return nullptr;
+			}
+			if (!Owner && Instance->bHasStaticPermutationResource)
+			{
+				Owner = Instance;
+			}
+			Current = Instance->Parent;
+		}
+		OutBase = Cast<UMaterial>(Current);
+		return Owner ? Owner : Current;
+	}
+}
+
+FVibeUEMaterialCompileStatus UMaterialNodeService::GetCompileStatus(const FString& MaterialPath)
+{
+	using namespace VibeUEMaterialCompileStatus;
+	FVibeUEMaterialCompileStatus Result;
+
+	UObject* Loaded = VibeUE::LoadAssetAnyState(MaterialPath);
+	UMaterialInterface* Material = Cast<UMaterialInterface>(Loaded);
+	if (Material && Material->HasAnyFlags(RF_ClassDefaultObject))
+	{
+		VibeUE::RaiseToolError(TEXT("GetCompileStatus"),
+			FString::Printf(TEXT("'%s' is a class default object, not a material asset"), *MaterialPath));
+		return Result;
+	}
+	if (!Material)
+	{
+		VibeUE::RaiseToolError(TEXT("GetCompileStatus"), Loaded
+			? FString::Printf(TEXT("'%s' is a %s, not a material or material instance"),
+				*MaterialPath, *Loaded->GetClass()->GetName())
+			: FString::Printf(TEXT("no material or material instance at '%s'"), *MaterialPath));
+		return Result;
+	}
+	Result.Material = Material->GetPathName();
+	Result.ShaderPlatform = LexToString(GMaxRHIShaderPlatform, false);
+
+	UMaterial* Base = nullptr;
+	UMaterialInstance* Broken = nullptr;
+	UMaterialInterface* Owner = ShaderMapOwner(Material, Base, Broken);
+	if (!Owner)
+	{
+		Result.Status = TEXT("NoParent");
+		Result.bFallsBackToDefaultMaterial = true;
+		Result.Note = Broken && Broken->Parent
+			? FString::Printf(TEXT("The parent chain loops at %s: meshes using it draw the engine default material."),
+				*Broken->GetPathName())
+			: FString::Printf(TEXT("%s has no parent: meshes using it draw the engine default material."),
+				*GetPathNameSafe(Broken));
+		return Result;
+	}
+	Result.ShaderMapOwner = Owner->GetPathName();
+	Result.BaseMaterial = Base ? Base->GetPathName() : FString();
+
+	if (!FApp::CanEverRender())
+	{
+		Result.Status = TEXT("NoRenderer");
+		Result.Note = TEXT("Not compiled: this editor has no renderer (-nullrhi). Check it in an editor with a renderer "
+			"(-RenderOffscreen), or a commandlet with -AllowCommandletRendering.");
+		return Result;
+	}
+
+	FMaterialResource* Resource = Owner->GetMaterialResource(GMaxRHIShaderPlatform);
+	if (!Resource)
+	{
+		Result.Status = TEXT("NoResource");
+		Result.Note = FString::Printf(TEXT("%s has no material resource for %s."),
+			*Result.ShaderMapOwner, *Result.ShaderPlatform);
+		return Result;
+	}
+
+	// Finish the compile the engine has already started or scheduled, as UMaterialEditingLibrary::GetStatistics does:
+	// submit the shader jobs it left queued (e.g. after a cold load or an edit), then wait. Nothing is recompiled.
+	if (!Resource->IsGameThreadShaderMapComplete())
+	{
+		Resource->SubmitCompileJobs_GameThread(EShaderCompileJobPriority::High);
+	}
+	Resource->FinishCompilation();
+
+	Result.CompileErrors = Resource->GetCompileErrors();
+	const TArray<UMaterialExpression*>& ErrorExpressions = Resource->GetErrorExpressions();
+	if (ErrorExpressions.Num() == Result.CompileErrors.Num())
+	{
+		for (const UMaterialExpression* Expression : ErrorExpressions)
+		{
+			Result.ErrorExpressions.Add(IsValid(Expression) ? Expression->GetPathName() : FString());
+		}
+	}
+
+	if (Result.CompileErrors.Num() > 0 || !Resource->GetGameThreadShaderMap())
+	{
+		Result.Status = TEXT("Failed");
+		Result.bFallsBackToDefaultMaterial = true;
+		Result.Note = Result.CompileErrors.Num() > 0
+			? FString::Printf(TEXT("Fails to compile (%d %s): meshes using it draw the engine default material."),
+				Result.CompileErrors.Num(), Result.CompileErrors.Num() == 1 ? TEXT("error") : TEXT("errors"))
+			: TEXT("No shader map after compiling: meshes using it draw the engine default material.");
+		return Result;
+	}
+	if (!Resource->IsGameThreadShaderMapComplete())
+	{
+		Result.Status = TEXT("Incomplete");
+		Result.Note = TEXT("The shader map is still incomplete after waiting for its compile jobs.");
+		return Result;
+	}
+
+	Result.Status = TEXT("Compiled");
+	Result.Note = Owner == Material
+		? TEXT("Compiled.")
+		: FString::Printf(TEXT("Compiled; it draws with the shader map of %s."), *Result.ShaderMapOwner);
+	return Result;
+}
 
 
 // =================================================================
