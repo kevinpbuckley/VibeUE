@@ -1,4 +1,5 @@
-"""Live checks for scripts/run_isolated_editor.py (#720) against a real project. Starts six private editors.
+"""Live checks for scripts/run_isolated_editor.py (#720) against a real project. Starts eighteen private
+editors and a few commandlets.
 
     python scripts/tests/run_isolated_editor_regression.py --project C:/Host/Host.uproject [--priority idle]
 
@@ -6,7 +7,7 @@ Use a small host project with VibeUE, ModelContextProtocol and ToolsetRegistry e
 working in: the runs start full editors, and the save checks create, block and delete a test asset under
 /Game/VibeUETests (a writable, disposable host; a save run that times out or crashes can leave its RunnerSave_*
 folder there, possibly read-only). Prints one PASS / FAIL line per check, exits 1 on any
-failure. About four minutes on a blank UE 5.9 host.
+failure. About twelve minutes on a blank UE 5.9 host.
 
 Checks: a script with --args returns its result and its vibeue.report() (exit 0, Unicode intact); a second run makes no
 pip install (no Intermediate/PipInstall in its UserDir, the shared pip folder unchanged); a script that raises returns
@@ -19,21 +20,34 @@ Save failures: a script that saves a read-only (or, in --commandlet on Windows, 
 bool still exits 0, and "save_failures" lists the engine's LogSavePackage lines for it, from the script's own part of
 the log; with --strict-saves the same run is a script_error (exit 1); a clean save lists none. The log-scan rules
 (scope markers, which lines count) are checked first on a fixed text, with no editor (alone: --scan-only).
+
+Resource limits (alone: --limits-only, about eight minutes; memory on 64-bit Windows): offline, the stall rule on
+fixed samples, the memory reader on this process, the watcher on fakes (which phase each limit applies in, a
+commandlet past its result, an editor already gone, a phase change racing the kill), the script call on a fake
+client (a limit firing as it returns, a reply cut off by the kill, a retry) and the options' usage errors.
+Live: engine checks that an allocating script raises the editor's private memory and that blocking the game thread
+shows in the health signal (a slow task as slowTask); an editor past --max-private-gb is killed (memory_limit,
+exit 2) during the script, during start-up and in --commandlet; a game thread blocked longer than --max-stall is
+killed (stalled, exit 2); an ordinary script, a slow task and an awaiting script longer than --max-stall are not.
 """
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER = os.path.join(os.path.dirname(HERE), "run_isolated_editor.py")
 sys.path.insert(0, os.path.dirname(HERE))
 import vibeue_client  # noqa: E402
+
+MEMORY = os.name == "nt" and sys.maxsize >= 2 ** 32     # where --max-private-gb works
 
 SCRIPTS = {
     "ok.py": (
@@ -70,6 +84,92 @@ SCRIPTS = {
         "env = vibeue.exec_tool('VibeUE.WorkflowService', 'GetEnvironment')\n"
         "{'args': args, 'vibeue_toolsets': len([n for n in names if n.startswith('VibeUE.')]),\n"
         " 'service': bool(unreal.WorkflowService.get_environment()), 'exec_tool': 'projectFile' in str(env)}\n"),
+    # Allocates gb (--args gb=) in 256 MB steps, letting time pass between them, and holds it 3 s. The report after
+    # each step says how far it got; private memory is read from the editor's own process (Windows).
+    "alloc.py": (
+        "import ctypes, os\n"
+        "import vibeue\n"
+        "class PMC(ctypes.Structure):\n"
+        "    _fields_ = [('cb', ctypes.c_ulong), ('faults', ctypes.c_ulong)] + "
+        "[(n, ctypes.c_size_t) for n in 'a b c d e f g h private'.split()]\n"
+        "def private_gb():\n"
+        "    k = ctypes.WinDLL('kernel32')\n"
+        "    k.GetCurrentProcess.restype = ctypes.c_void_p\n"
+        "    k.K32GetProcessMemoryInfo.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)\n"
+        "    c = PMC(); c.cb = ctypes.sizeof(c)\n"
+        "    k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(c), c.cb)\n"
+        "    return c.private / 2.0 ** 30\n"
+        "gb = float(vibeue.run_args().get('gb', '1.5'))\n"
+        "out = {'pid': os.getpid(), 'start_gb': private_gb(), 'allocated_gb': 0.0}\n"
+        "vibeue.report(out)\n"
+        "held = []\n"
+        "while out['allocated_gb'] < gb:\n"
+        "    held.append(bytearray(256 * 2 ** 20))\n"
+        "    out['allocated_gb'] = len(held) / 4.0\n"
+        "    out['now_gb'] = private_gb()\n"
+        "    vibeue.report(out)\n"
+        "    await asyncio.sleep(0.25)\n"
+        "await asyncio.sleep(3.0)\n"
+        "out['end_gb'] = private_gb()\n"
+        "del held\n"
+        "out\n"),
+    # Blocks the game thread for `sleep` seconds (--args sleep=) with a busy loop.
+    "stall.py": (
+        "import time\n"
+        "import vibeue\n"
+        "def busy(seconds):   # VibeUE refuses time.sleep; a busy loop blocks the game thread too\n"
+        "    end = time.monotonic() + seconds\n"
+        "    while time.monotonic() < end:\n"
+        "        pass\n"
+        "vibeue.report({'step': 'sleeping'})\n"
+        "busy(float(vibeue.run_args().get('sleep', '40')))\n"
+        "vibeue.report({'step': 'woke'})\n"
+        "'woke'\n"),
+    # What the health signal says during 16 s of blocking game-thread work and during a 16 s slow task (read right
+    # after each, before the editor ticks again).
+    "stallprobe.py": (
+        "import json, os, time\n"
+        "path = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()),\n"
+        "                    'VibeUE', 'Signals', 'editor-{}-health.json'.format(os.getpid()))\n"
+        "def health():\n"
+        "    d = {}\n"
+        "    for _ in range(20):   # it is replaced every ~5 s\n"
+        "        try:\n"
+        "            with open(path, encoding='utf-8') as f:\n"
+        "                d = json.load(f)\n"
+        "            break\n"
+        "        except (OSError, ValueError):\n"
+        "            busy(0.1)\n"
+        "    return {'stall': d.get('gameThreadStallSeconds'), 'slowTask': d.get('slowTask')}\n"
+        "def busy(seconds):   # VibeUE refuses time.sleep; a busy loop blocks the game thread too\n"
+        "    end = time.monotonic() + seconds\n"
+        "    while time.monotonic() < end:\n"
+        "        pass\n"
+        "busy(16)\n"
+        "out = {'sleep': health()}\n"
+        "with unreal.ScopedSlowTask(16, 'Working') as task:\n"
+        "    for _ in range(16):\n"
+        "        busy(1)\n"
+        "        task.enter_progress_frame(1)\n"
+        "    out['slow_task'] = health()\n"
+        "out\n"),
+    # 25 s of game-thread work inside a slow task that makes progress every second.
+    "slowtask.py": (
+        "import time\n"
+        "def busy(seconds):   # VibeUE refuses time.sleep; a busy loop blocks the game thread too\n"
+        "    end = time.monotonic() + seconds\n"
+        "    while time.monotonic() < end:\n"
+        "        pass\n"
+        "with unreal.ScopedSlowTask(25, 'Working') as task:\n"
+        "    for _ in range(25):\n"
+        "        busy(1)\n"
+        "        task.enter_progress_frame(1)\n"
+        "'done'\n"),
+    # 25 s that let frames pass.
+    "awaitlong.py": (
+        "for _ in range(25):\n"
+        "    await asyncio.sleep(1)\n"
+        "'done'\n"),
     # Saves an asset, blocks its file (block=readonly|lock|none), edits and saves it again WITHOUT checking the
     # bool, as an unchecked script would, then removes it. The script itself returns normally.
     "savefail.py": (
@@ -192,6 +292,445 @@ def scan_checks():
           scan(fake_end, "VibeUE run RUNID"))
 
 
+def limit_unit_checks():
+    """The --max-stall rule and the memory reader on fixed input, and the options' usage errors: no editor."""
+    try:
+        import run_isolated_editor as runner
+        stall, memory = runner.stall_seconds, runner.ProcessMemory
+    except (ImportError, AttributeError) as exc:
+        check("limits: runner has stall_seconds and ProcessMemory", "present", repr(exc))
+        stall = memory = None
+    if stall is not None:
+        sample = {"pid": 7, "gameThreadStallSeconds": 12.5, "slowTask": False, "modal": False}
+        cases = [
+            ("a stall at the limit", dict(sample, gameThreadStallSeconds=10.0), 4.0, 30.0, 10.0),
+            ("a stall above the limit", sample, 4.0, 30.0, 12.5),
+            ("a stall below the limit", dict(sample, gameThreadStallSeconds=9.9), 4.0, 30.0, None),
+            ("a slow task is open", dict(sample, slowTask=True), 4.0, 30.0, None),
+            ("a modal dialog is open", dict(sample, modal=True), 4.0, 30.0, None),
+            ("another pid's sample", dict(sample, pid=8), 4.0, 30.0, None),
+            ("a sample 20 s old", sample, 20.0, 30.0, None),
+            ("a sample from before the script", sample, 4.0, -1.0, None),
+            ("stall time from before the script", dict(sample, gameThreadStallSeconds=60.0), 4.0, 8.0, None),
+            ("only the script's part counts", dict(sample, gameThreadStallSeconds=60.0), 4.0, 11.0, 11.0),
+            ("no stall field (an older VibeUE)", {"pid": 7}, 4.0, 30.0, None),
+            ("no slowTask / modal flags (an older VibeUE)", {"pid": 7, "gameThreadStallSeconds": 12.5}, 4.0, 30.0,
+             None),
+            ("an infinite stall", dict(sample, gameThreadStallSeconds=float("inf")), 4.0, 30.0, None),
+            ("not a JSON object", ["pid", 7], 4.0, 30.0, None),
+        ]
+        for label, given, age, since, expected in cases:
+            check("limits: stall rule: " + label, expected, stall(given, 10.0, 7, age, since))
+    if memory is not None and MEMORY:
+        own = memory(os.getpid())
+        reading = own.read()
+        own.close()
+        check("limits: memory reader: this process's private and peak bytes", True,
+              bool(reading) and 0 < reading[0] <= reading[1])
+        gone = memory(0x7FFFFFF0)
+        check("limits: memory reader: no such process reads None", None, gone.read())
+        gone.close()
+    for label, extra in (("--max-stall with --commandlet", ["--max-stall", "10", "--commandlet"]),
+                         ("--max-stall 0", ["--max-stall", "0"]),
+                         ("--max-private-gb -1", ["--max-private-gb", "-1"]),
+                         ("--max-private-gb nan", ["--max-private-gb", "nan"]),
+                         ("--max-stall inf", ["--max-stall", "inf"]),
+                         ("--max-private-gb inf", ["--max-private-gb", "inf"])) + (
+                            () if MEMORY else (("--max-private-gb off 64-bit Windows", ["--max-private-gb", "8"]),)):
+        proc = subprocess.run([sys.executable, "-I", RUNNER, "--project", HERE, "--exec", "1"] + extra,
+                              capture_output=True, timeout=120)
+        check("limits: usage error: " + label, (64, True),
+              (proc.returncode, b"error: --max-" in proc.stderr))
+    if stall is not None and hasattr(runner, "Run"):
+        watch_checks(runner)
+        script_call_checks(runner)
+        shutdown_checks(runner)
+
+
+def script_call_checks(runner):
+    """Run.run_script on a fake MCP client: what a limit kill does to the call's outcome (no editor)."""
+    import http.client
+
+    calls = []
+
+    class Client(object):
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def call_exact(self, toolset, tool, arguments):
+            calls.append(run.phase)
+            return step.pop(0)()
+
+    def limit_then(value):
+        def act():
+            run.limit = ("stalled", "the game thread did not tick")
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return act
+
+    folder = tempfile.mkdtemp(prefix="call-")
+    real_client, real_sleep = runner.Client, runner.time.sleep
+    sleeps = []
+    runner.Client = Client
+    runner.time.sleep = lambda seconds: sleeps.append(run.phase)
+    try:
+        def call(steps):
+            fresh = runner.Run.__new__(runner.Run)
+            fresh.args = argparse.Namespace(timeout=60.0, start_timeout=60.0, max_private_gb=None, max_stall=None,
+                                            commandlet=False)
+            fresh.out = {"port": 1, "result": None, "report": None, "error": None, "notes": []}
+            fresh.timings, fresh.limit, fresh.phase = {}, None, "start"
+            fresh.watch_lock, fresh.userdir = threading.Lock(), folder
+            fresh.report_path = os.path.join(folder, "report.json")
+            with open(fresh.report_path, "w") as handle:
+                json.dump({"step": "reported"}, handle)
+            marks = []
+            fresh._script_source = lambda: "1"
+            fresh._mark = lambda url, what: marks.append(what)
+            del calls[:], sleeps[:]
+            step[:] = steps
+            return fresh, marks
+
+        step = []
+        run, marks = call([limit_then(("1", False, None))])
+        code = run.run_script()
+        check("limits: script call: a limit firing as the call returns: exit 2, no result, report kept, no end marker",
+              (runner.EXIT_TIMEOUT, None, {"step": "reported"}, ["start"]),
+              (code, run.out["result"], run.out["report"], marks))
+        run, marks = call([limit_then(http.client.IncompleteRead(b""))])
+        try:
+            run.run_script()
+            raised = None
+        except http.client.IncompleteRead:
+            raised = "IncompleteRead"
+        check("limits: script call: a reply cut off by the kill: raised to main, phase after, script_s kept",
+              ("IncompleteRead", "after", True), (raised, run.phase, "script_s" in run.timings))
+        run, marks = call([lambda: ("Toolset 'PythonTools' not found".replace("PythonTools",
+                                    runner.vibeue_client.PYTHON_TOOLSET), True, None),
+                           lambda: ("1", False, None)])
+        code = run.run_script()
+        check("limits: script call: the toolset retry waits in phase start, each call in phase script",
+              (runner.EXIT_OK, ["start"], ["script", "script"]), (code, sleeps, calls))
+
+        class Exited(object):
+            returncode = 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        run, _ = call([])
+        run.proc, run.t_launch, run.limit = Exited(), time.monotonic(), ("memory_limit", "above the limit")
+        run.result_path = os.path.join(folder, "script_result.json")
+        with open(run.result_path, "w") as handle:
+            json.dump({"ok": True, "result": 5}, handle)
+        check("limits: commandlet outcome: a limit kill as the result appeared: exit 2, no result, report kept",
+              (runner.EXIT_TIMEOUT, None, {"step": "reported"}),
+              (run.run_commandlet(), run.out["result"], run.out["report"]))
+    finally:
+        runner.Client, runner.time.sleep = real_client, real_sleep
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def shutdown_checks(runner):
+    """Run.shutdown and main() once a limit killed the editor, on fakes (no editor)."""
+    import contextlib
+    import http.client
+    import io
+
+    quits = []
+
+    class Proc(object):
+        pid = 1
+        returncode = None
+
+        def __init__(self, alive):
+            self.alive = alive
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def wait(self, timeout=None):
+            self.alive = False
+            return 0
+
+    class Client(object):
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def quit_editor(self, **kwargs):
+            quits.append(state["run"].phase)
+            state["run"].proc.alive = False
+
+    class Cut(runner.Run):
+        """main() with a script whose reply the kill cut off mid-read."""
+
+        def launch(self):
+            os.makedirs(self.userdir)
+            self.proc = Proc(False)
+
+        def wait_ready(self):
+            pass
+
+        def run_script(self):
+            with open(self.report_path, "w") as handle:
+                json.dump({"step": "reported"}, handle)
+            self.limit = ("memory_limit", "reached 9 GB, above --max-private-gb 8")
+            raise http.client.IncompleteRead(b"")
+
+        def check_saves(self):
+            pass
+
+    def killed(pid):
+        state["run"].proc.alive = False
+
+    state = {}
+    folder = tempfile.mkdtemp(prefix="cut-")
+    real = runner.Client, runner.kill_tree, runner.Run, runner.find_engine
+    runner.Client, runner.kill_tree = Client, killed
+    try:
+        results = []
+        for limit in (None, ("stalled", "the game thread did not tick")):
+            run = state["run"] = runner.Run.__new__(runner.Run)
+            run.args = argparse.Namespace(commandlet=False, quit_wait=5.0)
+            run.out = {"port": 1, "notes": []}
+            run.timings, run.limit, run.phase = {}, limit, "script"
+            run.watch_lock, run.userdir, run.proc = threading.Lock(), folder, Proc(True)
+            del quits[:]
+            run.shutdown()
+            results.append((list(quits), run.phase))
+        check("limits: shutdown: a graceful quit in phase after; none once a limit killed the editor",
+              [(["after"], "after"), ([], "after")], results)
+
+        with open(os.path.join(folder, "Host.uproject"), "w") as handle:
+            handle.write("{}")
+        runner.Run, runner.find_engine = Cut, lambda *args, **kwargs: folder
+        printed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(printed):
+                code = runner.main(["--project", folder, "--exec", "1", "--runs-dir", os.path.join(folder, "runs")])
+            out = json.loads(printed.getvalue().strip().splitlines()[-1])
+            got = (code, out["status"], out["error"], out["report"],
+                   any(n.startswith("after the kill: IncompleteRead") for n in out["notes"]))
+        except Exception as exc:
+            got = "raised {}".format(type(exc).__name__)
+        check("limits: main: a reply cut off by the kill reports the limit and keeps the report",
+              (runner.EXIT_TIMEOUT, "memory_limit", "reached 9 GB, above --max-private-gb 8", {"step": "reported"},
+               True), got)
+    finally:
+        runner.Client, runner.kill_tree, runner.Run, runner.find_engine = real
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def watch_checks(runner):
+    """Run._watch on fakes, a few tenths of a second each: what it kills, when, and what it records (no editor)."""
+    gb = 2 ** 30
+
+    class Proc(object):
+        pid = 4242
+
+        def __init__(self, alive):
+            self.alive = alive
+
+        def poll(self):
+            return None if self.alive else 0
+
+    class Memory(object):
+        def __init__(self, private, stop=None):
+            self.private = private
+            self.stop = stop         # set: reads fail once the watch ends (the process is gone)
+            self.closed = False
+
+        def read(self):
+            if self.private is None or (self.stop is not None and self.stop.is_set()):
+                return None
+            return self.private, self.private + 256 * 2 ** 20
+
+        def close(self):
+            self.closed = True
+
+    killed = []
+    real_kill, real_stall = runner.kill_tree, runner.stall_seconds
+    runner.kill_tree = killed.append
+    userdir = tempfile.mkdtemp(prefix="watch-")
+    signals = os.path.join(userdir, "Saved", "VibeUE", "Signals")
+    os.makedirs(signals)
+    health = os.path.join(signals, "editor-4242-health.json")
+
+    def watch(phase, private=None, max_gb=None, max_stall=None, stall=None, commandlet=False, result=False,
+              alive=True, race=None, interval=0.05, last_read_fails=False):
+        run = runner.Run.__new__(runner.Run)
+        run.args = argparse.Namespace(max_private_gb=max_gb, max_stall=max_stall, commandlet=commandlet)
+        run.userdir, run.proc, run.phase, run.limit = userdir, Proc(alive), phase, None
+        run.out = {"peak_private_gb": None, "notes": []}
+        run.script_wall = time.time() - 30.0
+        run.watch_lock, run.watch_stop, run.watch_interval = threading.Lock(), threading.Event(), interval
+        run.result_path = os.path.join(userdir, "script_result.json")
+        if result:
+            with open(run.result_path, "w") as handle:
+                handle.write("{}")
+        elif os.path.exists(run.result_path):
+            os.remove(run.result_path)
+        if stall is None:
+            if os.path.exists(health):
+                os.remove(health)
+        else:
+            with open(health, "w") as handle:
+                json.dump({"pid": 4242, "gameThreadStallSeconds": stall, "slowTask": False, "modal": False}, handle)
+        if race:     # between the watcher's reading and its kill: the script returns / the result appears
+            def raced(*args):
+                if race == "phase":
+                    run.phase = "after"
+                else:
+                    with open(run.result_path, "w") as handle:
+                        handle.write("{}")
+                return real_stall(*args)
+            runner.stall_seconds = raced
+        del killed[:]
+        timer = threading.Timer(0.6, run.watch_stop.set)
+        timer.start()
+        memory = Memory(private, run.watch_stop if last_read_fails else None)
+        try:
+            run._watch(memory)
+        finally:
+            timer.cancel()
+            runner.stall_seconds = real_stall
+        return (run.limit or (None,))[0], list(killed), run, memory
+
+    try:
+        for label, kwargs, expected in (
+                ("memory past the limit during start-up", dict(phase="start", private=9 * gb, max_gb=8),
+                 ("memory_limit", [4242])),
+                ("memory past the limit during the script", dict(phase="script", private=9 * gb, max_gb=8),
+                 ("memory_limit", [4242])),
+                ("memory below the limit", dict(phase="script", private=7 * gb, max_gb=8), (None, [])),
+                ("memory past the limit after the script", dict(phase="after", private=9 * gb, max_gb=8),
+                 (None, [])),
+                ("memory past the limit, the editor already gone",
+                 dict(phase="script", private=9 * gb, max_gb=8, alive=False), (None, [])),
+                ("a commandlet past the limit once it wrote its result",
+                 dict(phase="start", private=9 * gb, max_gb=8, commandlet=True, result=True), (None, [])),
+                ("a commandlet past the limit before its result",
+                 dict(phase="start", private=9 * gb, max_gb=8, commandlet=True), ("memory_limit", [4242])),
+                ("a stall during the script", dict(phase="script", max_stall=10, stall=12.0), ("stalled", [4242])),
+                ("a stall during start-up", dict(phase="start", max_stall=10, stall=12.0), (None, [])),
+                ("a stall as the script returns (phase changes before the kill)",
+                 dict(phase="script", max_stall=10, stall=12.0, race="phase"), (None, [])),
+                ("a commandlet's result appearing as the kill is decided",
+                 dict(phase="script", max_stall=10, stall=12.0, commandlet=True, race="result"), (None, [])),
+                ("no limits", dict(phase="script", private=9 * gb, stall=60.0), (None, []))):
+            limit, kills, _, _ = watch(**kwargs)
+            check("limits: watcher: " + label, expected, (limit, kills))
+        limit, kills, run, memory = watch("start", private=None, max_gb=8)
+        check("limits: watcher: memory unreadable with --max-private-gb: noted, nothing killed", (True, None, []),
+              (any("--max-private-gb was not enforced" in n for n in run.out["notes"]), limit, kills))
+        for label, kwargs in (("while running (the last read fails)", dict(last_read_fails=True)),
+                              ("at the end (a run shorter than one interval)", dict(interval=30.0))):
+            _, _, run, memory = watch("start", private=3 * gb, **kwargs)
+            check("limits: watcher: peak_private_gb recorded " + label + ", handle closed", (3.25, True),
+                  (run.out["peak_private_gb"], memory.closed))
+    finally:
+        runner.kill_tree, runner.stall_seconds = real_kill, real_stall
+        shutil.rmtree(userdir, ignore_errors=True)
+
+
+def limit_checks(project, common, folder):
+    """--max-private-gb (Windows) and --max-stall against real editors (and commandlets)."""
+    if MEMORY:
+        memory_limit_checks(project, common, folder)
+    stall_limit_checks(project, common, folder)
+
+
+def memory_limit_checks(project, common, folder):
+    # Engine: an allocating script raises the editor's private memory (no limit set).
+    code, base = run(project, "alloc.py", common + ["--args", "gb=1.5", "--timeout", "300"], folder)
+    result = base.get("result") or {}
+    start_gb = result.get("start_gb")
+    highest = max(result.get("now_gb") or 0, result.get("end_gb") or 0)
+    check("limits engine: allocating 1.5 GB raises the editor's private memory by 1 GB or more", (0, True),
+          (code, isinstance(start_gb, float) and highest - start_gb >= 1.0))
+    peak = base.get("peak_private_gb")
+    check("limits: peak_private_gb at least the script's own highest reading", True,
+          isinstance(peak, float) and peak >= (highest or math.inf) - 0.01)
+    print("     editor private memory {} GB at the script's start, peak {} GB".format(start_gb, peak))
+    limit = math.ceil((start_gb or 0) + 2.0)
+
+    # An ordinary script with both limits set: untouched.
+    code, ok = run(project, "ok.py", common + ["--max-private-gb", str(limit), "--max-stall", "10",
+                                               "--timeout", "300"], folder)
+    check("limits: an ordinary script with both limits is ok", (0, "ok"), (code, ok.get("status")))
+    check("limits: ... and its peak is below the limit", True,
+          isinstance(ok.get("peak_private_gb"), float) and ok["peak_private_gb"] < limit)
+
+    # Past --max-private-gb: killed during the script.
+    t0 = time.monotonic()
+    code, mem = run(project, "alloc.py", common + ["--args", "gb=6", "--max-private-gb", str(limit),
+                                                   "--timeout", "300"], folder)
+    report = mem.get("report") or {}
+    check("limits: past --max-private-gb: memory_limit, exit 2", (2, "memory_limit"), (code, mem.get("status")))
+    check("limits: ... the error names the limit", True, "--max-private-gb" in (mem.get("error") or ""))
+    check("limits: ... killed while the script was allocating (between 1 and 6 GB in)", True,
+          1.0 <= (report.get("allocated_gb") or 0) < 6.0)
+    check("limits: ... peak_private_gb at or above the limit", True, (mem.get("peak_private_gb") or 0) >= limit)
+    check("limits: ... editor gone", False, vibeue_client.pid_alive(mem.get("pid")))
+    check("limits: ... log kept", True, os.path.isfile(mem.get("log", "")) and os.path.getsize(mem.get("log", "")) > 0)
+    print("     memory limit {} GB: killed at {} GB allocated, peak {} GB, {:.0f} s".format(
+        limit, report.get("allocated_gb"), mem.get("peak_private_gb"), time.monotonic() - t0))
+
+    # Past --max-private-gb during start-up (the editor needs more than 1 GB to start): killed before the script.
+    code, boot = run(project, "ok.py", common + ["--max-private-gb", "1", "--timeout", "300"], folder)
+    check("limits: past --max-private-gb during start-up: memory_limit, exit 2", (2, "memory_limit"),
+          (code, boot.get("status")))
+    check("limits: ... the error names the limit, the script never ran", (True, None),
+          ("--max-private-gb" in (boot.get("error") or ""), boot.get("result")))
+    check("limits: ... editor gone", False, vibeue_client.pid_alive(boot.get("pid")))
+
+    # --commandlet: the memory limit works there too.
+    cmd = ["--commandlet", "--priority", common[common.index("--priority") + 1]]
+    code, cbase = run(project, "alloc.py", cmd + ["--args", "gb=0.5", "--timeout", "300"], folder)
+    cstart = (cbase.get("result") or {}).get("start_gb")
+    check("limits commandlet: the allocating script runs (no limit)", (0, True), (code, isinstance(cstart, float)))
+    climit = math.ceil((cstart or 0) + 2.0)
+    code, cmem = run(project, "alloc.py", cmd + ["--args", "gb=6", "--max-private-gb", str(climit),
+                                                 "--timeout", "300"], folder)
+    check("limits commandlet: past --max-private-gb: memory_limit, exit 2", (2, "memory_limit"),
+          (code, cmem.get("status")))
+    check("limits commandlet: ... killed while allocating", True,
+          1.0 <= ((cmem.get("report") or {}).get("allocated_gb") or 0) < 6.0)
+    check("limits commandlet: ... process gone", False, vibeue_client.pid_alive(cmem.get("pid")))
+    print("     commandlet private memory {} GB at the script's start, limit {} GB".format(cstart, climit))
+
+
+def stall_limit_checks(project, common, folder):
+    # Engine: the health signal shows a blocked game thread, and a slow task as slowTask.
+    code, probe = run(project, "stallprobe.py", common + ["--timeout", "300"], folder)
+    result = probe.get("result") or {}
+    sleep = result.get("sleep") or {}
+    slow = result.get("slow_task") or {}
+    check("limits engine: a 16 s game-thread sleep shows gameThreadStallSeconds >= 10, no slow task", (0, True, False),
+          (code, (sleep.get("stall") or 0) >= 10, bool(sleep.get("slowTask"))))
+    check("limits engine: a slow task with progress shows slowTask", True, slow.get("slowTask"))
+
+    # A game-thread sleep past --max-stall: killed soon after the limit, long before --timeout.
+    code, hung = run(project, "stall.py", common + ["--args", "sleep=40", "--max-stall", "10", "--timeout", "120"],
+                     folder)
+    script_s = (hung.get("timings") or {}).get("script_s")
+    check("limits: a 40 s game-thread sleep with --max-stall 10: stalled, exit 2", (2, "stalled"),
+          (code, hung.get("status")))
+    check("limits: ... ended within 25 s of the script's start", True, isinstance(script_s, (int, float))
+          and 10 <= script_s < 25)
+    check("limits: ... the error names the limit", True, "--max-stall" in (hung.get("error") or ""))
+    check("limits: ... the script had not woken", {"step": "sleeping"}, hung.get("report"))
+    check("limits: ... editor gone", False, vibeue_client.pid_alive(hung.get("pid")))
+    print("     stall: script_s {}".format(script_s))
+
+    # Longer than --max-stall but not stalled: a slow task with progress, and a script that awaits.
+    for script in ("slowtask.py", "awaitlong.py"):
+        code, out = run(project, script, common + ["--max-stall", "10", "--timeout", "120"], folder)
+        check("limits: 25 s {} with --max-stall 10 is ok".format(script), (0, "ok", "done"),
+              (code, out.get("status"), out.get("result")))
+
+
 def save_checks(project, extra, folder, label, block):
     """An unchecked failed save: exit 0 with the failure listed; --strict-saves fails the run; a clean save lists
     none."""
@@ -260,6 +799,8 @@ def main():
     only.add_argument("--scan-only", action="store_true", help="only the offline log-scan checks (no editor)")
     only.add_argument("--commandlet-only", action="store_true",
                         help="only the --commandlet checks (no editor is started; under a minute when warm)")
+    only.add_argument("--limits-only", action="store_true",
+                      help="only the --max-private-gb / --max-stall checks (offline ones first)")
     args = parser.parse_args()
     if not args.project and not args.scan_only:
         parser.error("--project is required (except with --scan-only)")
@@ -269,6 +810,13 @@ def main():
         with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
             handle.write(text)
     scan_checks()
+    limit_unit_checks()
+    if args.limits_only:
+        limit_checks(args.project, common, folder)
+        shutil.rmtree(folder, ignore_errors=True)
+        failed = RESULTS.count(False)
+        print("{} passed, {} failed".format(RESULTS.count(True), failed))
+        return 1 if failed else 0
     if args.scan_only or args.commandlet_only:
         if args.commandlet_only:
             commandlet_checks(args.project, args.priority, folder)
@@ -338,6 +886,9 @@ def main():
 
     # 8. --commandlet: the same script contract with no editor.
     commandlet_checks(args.project, args.priority, folder)
+
+    # 9. --max-private-gb and --max-stall.
+    limit_checks(args.project, common, folder)
 
     shutil.rmtree(folder, ignore_errors=True)
     failed = RESULTS.count(False)

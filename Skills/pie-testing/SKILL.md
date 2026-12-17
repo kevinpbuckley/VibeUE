@@ -227,9 +227,20 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   writes a script forgot to check.
 - In the script: `vibeue.run_args()` is the `--args` dict; `vibeue.report(obj)` writes the run's report
   atomically (temp file, then rename), so the runner never reads half a file; the last report wins.
-- Exit codes: 0 ok, 1 the script raised, 2 timeout (the editor is killed, its log kept), 3 the editor crashed or
-  exited during the script (log and `Crashes/` copied into the run folder), 4 it could not start, 64 usage.
+- Exit codes: 0 ok, 1 the script raised, 2 timeout or a resource limit (the editor is killed, its log kept), 3 the
+  editor crashed or exited during the script (log and `Crashes/` copied into the run folder), 4 it could not start,
+  64 usage.
   A script that calls `quit_editor()` itself counts as ok when the editor exits cleanly.
+- **Resource limits (opt-in).** `--timeout` alone lets a script that leaks memory grow the editor until the machine
+  pages, and a hung script hold it for the whole timeout. `--max-private-gb GB` kills the editor (only its own
+  process tree) when its private memory (commit charge) goes above GB, from launch until the script returns
+  (Windows, 64-bit Python; status `memory_limit`). `--max-stall SECONDS` kills it when, during the script,
+  VibeUE's health signal shows the game thread has not ticked for SECONDS with no slow task or modal dialog open
+  (status `stalled`; not with `--commandlet`). Both exit 2 with the reason in `error`. Long synchronous work must
+  run in an `unreal.ScopedSlowTask` that calls `enter_progress_frame` before each long step, or `await` between
+  steps; a stall later in the same synchronous stretch as a progress frame, and a modal dialog, are not caught
+  (they wait out `--timeout`). `peak_private_gb` in the JSON line (Windows) is the editor's highest private
+  memory, with or without a limit: a blank 5.9 host idles at about 5 GB in the editor, 1.7 GB as a commandlet.
 - Costs, measured on a blank 5.9 host: ready in 11-25 s (89 s once while the machine was loaded), then the
   script, then about 5-11 s of engine shutdown. `--rhi null` uses `-nullrhi` (no GPU, faster, nothing renders).
 - **`--commandlet`: no editor at all.** Runs the script in `UnrealEditor-Cmd <project> -run=pythonscript -nullrhi`
