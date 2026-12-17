@@ -9,6 +9,7 @@ on the 5.9 previews) as well as any Python 3.9+.
     python run_isolated_editor.py --project C:/Proj/Proj.uproject --script check.py
            [--map /Game/Maps/Test] [--args key=value ...] [--timeout 600] [--port auto]
            [--keep-userdir] [--rhi offscreen|null] [--priority normal|below|idle]
+           [--max-private-gb 24] [--max-stall 120]
     python run_isolated_editor.py --project C:/Proj --exec "unreal.SystemLibrary.get_engine_version()"
     python run_isolated_editor.py --project C:/Proj --gc 24       remove finished runs older than 24 hours
 
@@ -54,9 +55,26 @@ the editor loop is not: no PIE, no viewport or scene capture, no MCP, and `await
 Use it for read-only audits and batch asset work; it does not depend on an editor that someone else may close.
 The JSON line carries "mode": "commandlet", "port": null.
 
-Exit codes: 0 ok, 1 the script raised (its traceback is in "error"), 2 timeout (the editor was killed, its log
-kept), 3 the editor crashed or exited during the script (log and crash folder kept), 4 the editor could not
-start (or never became ready, or did not open --map), 64 usage error.
+Resource limits (opt-in; without them a run waits up to --timeout whatever the editor does). Once a second the
+runner reads the editor process and kills it (its process tree, as at --timeout) when:
+- --max-private-gb GB: its private memory (commit charge, Task Manager's "Commit size"; the editor process only,
+  not the shader compile workers it starts) is above GB (2^30 bytes), from launch until the script returns
+  (with --commandlet: until it writes its result). Windows, 64-bit Python. "status": "memory_limit".
+- --max-stall SECONDS: during the script, VibeUE's health signal (<UserDir>/Saved/VibeUE/Signals/
+  editor-<pid>-health.json, rewritten every ~5 s) reports that the game thread has not ticked for SECONDS, with
+  no slow task or modal dialog open. Only stall time after the script was sent counts. A script that works
+  synchronously for longer than SECONDS counts as stalled unless it runs in a slow task (unreal.ScopedSlowTask)
+  and calls enter_progress_frame before each long step; `await` lets frames pass. The signal clears its slow-task
+  flag only when the game thread ticks again, so a stall later in the same synchronous stretch as any progress
+  frame (the script's, or one inside an engine call such as a load or save) is not caught, nor is a modal
+  dialog: those wait out --timeout as before. Editor mode only (a commandlet has no editor loop).
+  "status": "stalled".
+Both end with exit code 2 and the reason in "error"; the log is kept. "peak_private_gb" in the JSON line is the
+editor's highest private memory over the run (Windows, 64-bit Python; else null), with or without a limit.
+
+Exit codes: 0 ok, 1 the script raised (its traceback is in "error"), 2 timeout or a resource limit (the editor
+was killed, its log kept), 3 the editor crashed or exited during the script (log and crash folder kept), 4 the
+editor could not start (or never became ready, or did not open --map), 64 usage error.
 
 Python packages: the engine's PythonScriptPlugin installs plugins' pip requirements into
 <UserDir>/Intermediate/PipInstall at every start of a new UserDir (250-400 MB each, minutes). There is no
@@ -77,6 +95,7 @@ before the shot (vibeue.capture_scene_warm).
 import argparse
 import datetime
 import json
+import math
 import os
 import random
 import re
@@ -84,6 +103,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -295,6 +315,78 @@ def kill_tree(pid):
                 pass
 
 
+class ProcessMemory(object):
+    """Private memory of one process on Windows: its commit charge (Task Manager's "Commit size") and its peak.
+
+    Holds one PROCESS_QUERY_LIMITED_INFORMATION handle from the start, so a pid reused after the process exits is
+    never read. read() is None off Windows, under a 32-bit Python (its counters cannot hold a 64-bit editor's
+    sizes) or when the process cannot be read."""
+
+    def __init__(self, pid):
+        self.handle = None
+        if os.name != "nt" or sys.maxsize < 2 ** 32:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):       # PROCESS_MEMORY_COUNTERS_EX
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t) for name in (
+                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                    "PrivateUsage")]
+
+        self.ctypes = ctypes
+        self.Counters = Counters
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.OpenProcess.restype = wintypes.HANDLE
+        self.kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        self.kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        self.kernel32.K32GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+        self.kernel32.CloseHandle.restype = wintypes.BOOL
+        self.kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.handle = self.kernel32.OpenProcess(0x1000, False, int(pid)) or None
+
+    def read(self):
+        """(private bytes, peak private bytes over the process's life), or None."""
+        if not self.handle:
+            return None
+        counters = self.Counters()
+        counters.cb = self.ctypes.sizeof(counters)
+        if not self.kernel32.K32GetProcessMemoryInfo(self.handle, self.ctypes.byref(counters), counters.cb):
+            return None
+        return counters.PrivateUsage, counters.PeakPagefileUsage
+
+    def close(self):
+        if self.handle:
+            self.kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+def stall_seconds(sample, max_stall, pid, age_s, script_s):
+    """The game-thread stall a health sample shows, when it reaches max_stall; else None.
+
+    `sample` is the parsed editor-<pid>-health.json, `age_s` how long ago it was written, `script_s` how long after
+    the script was sent. Not a stall: a sample of another pid, one older than 20 s (it is rewritten every ~5 s) or
+    written before the script, an open slow task or modal dialog (the game thread does not tick during either), a
+    sample without those flags (an older VibeUE) or with a stall that is not a finite number. Stall time from before
+    the script does not count."""
+    if not isinstance(sample, dict) or age_s >= 20.0:
+        return None
+    if sample.get("slowTask") is not False or sample.get("modal") is not False:
+        return None
+    try:
+        if int(sample.get("pid")) != int(pid):
+            return None
+        stall = float(sample.get("gameThreadStallSeconds"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(stall):
+        return None
+    stall = min(stall, script_s)
+    return stall if stall >= max_stall else None
+
+
 def _priority_flags(priority):
     if os.name != "nt":
         return 0
@@ -474,12 +566,20 @@ class Run(object):
         self.result_path = os.path.join(self.run_dir, "script_result.json")
         self.marker = "VibeUE run {}".format(os.path.basename(self.run_dir))
         self.unchecked = ""     # why save_failures stayed null, when known
+        self.phase = "start"    # "start", "script" (sent, not returned), "after": what the --max-* limits watch
+        self.script_wall = None
+        self.limit = None       # (status, why) once a --max-* limit killed the editor
+        self.watch_stop = threading.Event()
+        self.watch_lock = threading.Lock()     # phase changes vs the watcher's decision to kill
+        self.watch_interval = 1.0
+        self.watcher = None
         self.out = {"status": None, "exit_code": None, "result": None, "report": None, "error": "",
                     "mode": "commandlet" if args.commandlet else "editor",
                     "run_dir": self.run_dir, "log": self.log_path, "save_failures": None,
                     "report_path": None, "port": None,
                     "pid": None, "map": args.map or "", "userdir_kept": bool(args.keep_userdir),
-                    "pip_dir": None, "crash_dir": None, "editor_exit_code": None, "notes": []}
+                    "pip_dir": None, "crash_dir": None, "editor_exit_code": None, "peak_private_gb": None,
+                    "notes": []}
 
     # -- bookkeeping
     def _write_run_json(self, **extra):
@@ -575,6 +675,10 @@ class Run(object):
             except (AttributeError, OSError):
                 pass
         self.out["pid"] = self.proc.pid
+        watcher = threading.Thread(target=self._watch, args=(ProcessMemory(self.proc.pid),),
+                                   name="resource-watch", daemon=True)
+        watcher.start()
+        self.watcher = watcher
         if self.port_lock is not None:
             self.port_lock.note_editor(self.proc.pid)
         self._write_run_json()
@@ -582,6 +686,58 @@ class Run(object):
             _log("commandlet pid {}, run folder {}".format(self.proc.pid, self.run_dir))
         else:
             _log("editor pid {} on port {}, run folder {}".format(self.proc.pid, port, self.run_dir))
+
+    def _set_phase(self, phase):
+        with self.watch_lock:
+            self.phase = phase
+
+    def _watch(self, memory):
+        """Once a second until the run ends: the editor's private memory, and the --max-* limits (see the top)."""
+        args = self.args
+        health = os.path.join(self.userdir, "Saved", "VibeUE", "Signals",
+                              "editor-{}-health.json".format(self.proc.pid))
+        unread = False
+        try:
+            while not self.watch_stop.wait(self.watch_interval):
+                reading = memory.read()
+                if reading:
+                    self.out["peak_private_gb"] = round(reading[1] / 2.0 ** 30, 2)
+                elif args.max_private_gb and not unread and self.phase in ("start", "script") \
+                        and self.proc.poll() is None:
+                    unread = True
+                    _log("the editor's memory cannot be read: --max-private-gb is not enforced while that lasts")
+                    self.out["notes"].append("the editor's memory could not be read at least once, so --max-private-gb "
+                                             "was not enforced then")
+                why = None
+                if args.max_private_gb and reading and reading[0] > args.max_private_gb * 2.0 ** 30:
+                    why = ("memory_limit", "the editor's private memory reached {:.2f} GB, above --max-private-gb {:g}"
+                           .format(reading[0] / 2.0 ** 30, args.max_private_gb))
+                elif args.max_stall and self.phase == "script":
+                    try:
+                        written = os.path.getmtime(health)
+                        sample = _read_json(health)
+                    except OSError:
+                        written = sample = None
+                    if written is not None:
+                        stall = stall_seconds(sample, args.max_stall, self.proc.pid,
+                                              time.time() - written, written - self.script_wall)
+                        if stall is not None:
+                            why = ("stalled", "the game thread did not tick for {:.1f} s with no slow task or modal "
+                                   "dialog open (--max-stall {:g})".format(stall, args.max_stall))
+                if why:
+                    with self.watch_lock:
+                        if self.phase not in ("start", "script") or self.proc.poll() is not None \
+                                or (args.commandlet and os.path.isfile(self.result_path)):
+                            continue     # the script returned, the editor exited, the commandlet reported
+                        self.limit = why
+                        _log(why[1] + ": killing the editor")
+                        kill_tree(self.proc.pid)
+                    return
+        finally:
+            reading = memory.read()
+            if reading:
+                self.out["peak_private_gb"] = round(reading[1] / 2.0 ** 30, 2)
+            memory.close()
 
     def run_commandlet(self):
         """Wait for the commandlet to run the entry script and exit; read the outcome it wrote."""
@@ -594,6 +750,8 @@ class Run(object):
         self.timings["process_s"] = round(time.monotonic() - self.t_launch, 1)
         self.out["editor_exit_code"] = self.proc.returncode
         self._collect_report()
+        if self.limit is not None:
+            return EXIT_TIMEOUT      # a --max-* limit killed it; main reports it
         outcome = _read_json(self.result_path)
         if outcome is None:
             crashed = self._copy_crashes()
@@ -659,10 +817,13 @@ class Run(object):
             remaining = max(1.0, deadline - time.monotonic())
             client.timeout = remaining
             client.busy_wait = remaining
+            self.script_wall = time.time()
+            self._set_phase("script")
             try:
                 text, is_error, _ = client.call_exact(vibeue_client.PYTHON_TOOLSET, "execute_python",
                                                       {"script": {"language": "Python", "content": source}})
             except ClientError as exc:
+                self._set_phase("after")
                 self.timings["script_s"] = round(time.monotonic() - t0, 1)
                 if exc.code in (vibeue_client.EXIT_TIMEOUT, vibeue_client.EXIT_BUSY):
                     raise RunError("the script did not finish within --timeout {:.0f} s".format(args.timeout),
@@ -672,13 +833,22 @@ class Run(object):
                 if exc.code == vibeue_client.EXIT_MODAL:
                     raise RunError("the editor opened a modal dialog: {}".format(exc), EXIT_TIMEOUT)
                 raise RunError(str(exc), EXIT_SCRIPT)
+            except Exception:
+                self._set_phase("after")     # a reply cut off mid-read (the editor was killed): main reports it
+                self.timings["script_s"] = round(time.monotonic() - t0, 1)
+                raise
+            self._set_phase("after")
             # Python toolsets register a moment after the C++ ones (and after the readiness signal).
             if is_error and text.startswith("Toolset '{}' not found".format(vibeue_client.PYTHON_TOOLSET)) \
                     and time.monotonic() - t0 < 60.0:
+                self._set_phase("start")     # not the script yet: the memory limit still applies
                 time.sleep(1.0)
                 continue
             break
         self.timings["script_s"] = round(time.monotonic() - t0, 1)
+        if self.limit is not None:
+            self._collect_report()
+            return EXIT_TIMEOUT      # a --max-* limit killed the editor as the call returned; main reports it
         if is_error and (text.strip() in ("Canceled", "Cancelled") or not pid_alive(self.proc.pid)):
             return self._after_lost_editor(text.strip())
         self._mark(url, "end")
@@ -783,8 +953,9 @@ class Run(object):
     def shutdown(self, kill_now=False):
         if self.proc is None:
             return
+        self._set_phase("after")
         t0 = time.monotonic()
-        if self.proc.poll() is None and not kill_now and not self.args.commandlet:
+        if self.proc.poll() is None and not kill_now and self.limit is None and not self.args.commandlet:
             url = "http://127.0.0.1:{}/mcp".format(self.out["port"])
             client = Client(url, timeout=30.0, busy_wait=30.0, project=self.userdir)
             try:
@@ -801,6 +972,9 @@ class Run(object):
         self.timings["quit_s"] = round(time.monotonic() - t0, 1)
 
     def cleanup(self):
+        self.watch_stop.set()
+        if self.watcher is not None:
+            self.watcher.join(10.0)
         if self.pip_lock is not None:
             self.pip_lock.release()
         if self.port_lock is not None:
@@ -850,10 +1024,23 @@ def parse_args(argv):
     parser.add_argument("--strict-saves", action="store_true",
                         help="a run whose script logged a save failure (LogSavePackage), or whose saves could not "
                              "be checked, is a script_error, even when the script returned")
+    parser.add_argument("--max-private-gb", type=float, metavar="GB",
+                        help="kill the editor when its private memory (commit charge) goes above GB, from launch "
+                             "until the script returns (Windows, 64-bit Python; status memory_limit, exit 2)")
+    parser.add_argument("--max-stall", type=float, metavar="SECONDS",
+                        help="kill the editor when, during the script, its game thread has not ticked for SECONDS "
+                             "with no slow task or modal dialog open (VibeUE health signal; status stalled, exit 2)")
     parser.add_argument("--commandlet", action="store_true",
                         help="run the script in UnrealEditor-Cmd -run=pythonscript instead of a full editor: no MCP "
                              "server, no rendering, no editor tick; same script contract and output")
     args = parser.parse_args(argv)
+    for flag, value in (("--max-private-gb", args.max_private_gb), ("--max-stall", args.max_stall)):
+        if value is not None and not (math.isfinite(value) and value > 0):
+            parser.error("{} takes a number above 0".format(flag))
+    if args.max_private_gb is not None and (os.name != "nt" or sys.maxsize < 2 ** 32):
+        parser.error("--max-private-gb needs Windows and a 64-bit Python")
+    if args.max_stall is not None and args.commandlet:
+        parser.error("--max-stall needs the editor mode: a commandlet has no editor loop or health signal")
     if args.commandlet and args.map:
         parser.error("--map needs the editor mode: a commandlet opens no map (load one in the script if you must)")
     pairs = {}
@@ -914,7 +1101,8 @@ def main(argv=None):
             run.out["error"] = str(exc)
             run._collect_report()
             if code in (EXIT_TIMEOUT, EXIT_START) and run.proc is not None:
-                _log("{}: killing the editor".format(STATUS[code]))
+                if run.limit is None:          # else the watcher already killed it and said why
+                    _log("{}: killing the editor".format(STATUS[code]))
                 run.shutdown(kill_now=True)
                 if run._copy_crashes() and code == EXIT_START:
                     run.out["notes"].append("the editor crashed while starting")
@@ -924,6 +1112,19 @@ def main(argv=None):
             code = EXIT_TIMEOUT
             run.out["error"] = "interrupted"
             run.shutdown(kill_now=True)
+        except Exception as exc:
+            if run.limit is None:
+                raise
+            # The kill broke a call in a way the client does not wrap (a reply cut off mid-read).
+            run.out["error"] = "{}: {}".format(type(exc).__name__, exc)
+            run._collect_report()
+            run.shutdown(kill_now=True)
+        if run.limit is not None:
+            # The kill made the editor's calls fail (lost connection, exit during start-up): report the limit.
+            if run.out["error"] and run.out["error"] != run.limit[1]:
+                run.out["notes"].append("after the kill: " + run.out["error"])
+            run.out["error"] = run.limit[1]
+            code = EXIT_TIMEOUT
         if run.proc is not None and run.proc.poll() is not None:
             run.check_saves()      # only once the editor is gone: before that the log may not be flushed
         elif run.proc is not None:
@@ -938,7 +1139,8 @@ def main(argv=None):
                                     run.unchecked or "this run's script markers are not in " + run.log_path))
     finally:
         run.out["exit_code"] = code
-        run.out["status"] = STATUS.get(code, "error")
+        limited = run.limit is not None and code == EXIT_TIMEOUT
+        run.out["status"] = run.limit[0] if limited else STATUS.get(code, "error")
         run.cleanup()
         run.timings["total_s"] = round(time.monotonic() - t0, 1)
         run.out["timings"] = run.timings
