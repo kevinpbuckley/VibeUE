@@ -4299,6 +4299,13 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
             unreal.log_warning("vibeue.capture_poses: " + note)
 
 
+# contact_sheet's ceiling: the editor's own cap on a render target's side (TextureRenderTarget2D::
+# PostEditChangeProperty MaxSize) and the D3D11, D3D12 and desktop Metal limit; Vulkan takes the driver's, 16384 or
+# more on desktop GPUs. A target over the active RHI's limit fails an assertion when it is created, which can take
+# the editor down (measured on D3D12).
+_SHEET_MAX_SIDE = 16384
+
+
 def _sheet_world():
     try:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -4321,7 +4328,10 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     export_render_target (whose PNG carries junk after IEND in 5.9; it is cut off). Tiles take the
     first image's aspect ratio and every image is fitted inside its tile; columns defaults to
     ceil(sqrt(n)). Needs a rendering editor (not -nullrhi). Raises ValueError for a missing file or
-    a label count that does not match.
+    a label count that does not match, and (after loading only the first image) for a sheet wider or
+    taller than 16384 px, the render target size the editor allows and desktop GPUs support; a sheet
+    near that size needs several GB of memory. The target's gamma is set without editor change notification, so the open
+    map is not marked dirty and a sheet over 2048 px keeps its full size.
     """
     paths = [os.path.abspath(p) for p in paths]
     if not paths:
@@ -4341,13 +4351,13 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     if world is None:
         raise RuntimeError("contact_sheet: no editor world to draw with")
 
-    textures = []
-    for path in paths:
+    def load(path):
         texture = unreal.RenderingLibrary.import_file_as_texture2d(world, path)
         if texture is None:
             raise RuntimeError("contact_sheet: the engine could not load {}".format(path))
-        textures.append(texture)
-    first = textures[0]
+        return texture
+
+    first = load(paths[0])
     aspect = float(first.blueprint_get_size_y()) / max(1, first.blueprint_get_size_x())
     columns = int(columns) if columns else int(math.ceil(math.sqrt(len(paths))))
     rows = int(math.ceil(len(paths) / float(columns)))
@@ -4357,6 +4367,14 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     cell_h = tile_h + int(label_height)
     sheet_w = columns * tile_w + (columns + 1) * gap
     sheet_h = rows * cell_h + (rows + 1) * gap
+    if sheet_w > _SHEET_MAX_SIDE or sheet_h > _SHEET_MAX_SIDE:
+        if sheet_w > _SHEET_MAX_SIDE and sheet_h > _SHEET_MAX_SIDE:
+            hint = "split the images over several sheets"
+        else:
+            hint = "fewer columns" if sheet_w > _SHEET_MAX_SIDE else "more columns"
+        raise ValueError("contact_sheet: a {} x {} px sheet is larger than the render target limit of {} px a side; "
+                         "use a smaller tile_width or {}".format(sheet_w, sheet_h, _SHEET_MAX_SIDE, hint))
+    textures = [first] + [load(path) for path in paths[1:]]
 
     clear = unreal.LinearColor(float(background[0]), float(background[1]), float(background[2]), 1.0)
     target = unreal.RenderingLibrary.create_render_target2d(
@@ -4364,7 +4382,26 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     # Measured: an RGBA8 target at TargetGamma 2.2 reproduces the source pixels (mean RGB 108.7 /
     # 149.2 / 137.3 against 108.7 / 149.2 / 137.2); the defaults (gamma 0, or an sRGB target) came
     # out darker (72.6 ...) or washed out (134.1 ...).
-    target.set_editor_property("target_gamma", 2.2)
+    # Without notification: the target lives in the open map's package, and the editor's change
+    # notification marks that map dirty and, over 2048 px a side, asks "Are you sure?" (unattended:
+    # no), then shrinks the target to 2048, which cut off the columns and rows past it.
+    try:
+        target.set_editor_property("target_gamma", 2.2, unreal.PropertyAccessChangeNotifyMode.NEVER)
+        _draw_sheet(world, target, textures, labels, columns, tile_w, tile_h, cell_h, gap)
+        folder, name = os.path.split(out)
+        os.makedirs(folder, exist_ok=True)
+        if os.path.exists(out):
+            os.remove(out)
+        unreal.RenderingLibrary.export_render_target(world, target, folder, name)
+    finally:
+        unreal.RenderingLibrary.release_render_target2d(target)
+    _png_trim(out)
+    if _png_size(out) is None:
+        raise RuntimeError("contact_sheet: export_render_target wrote no PNG to {}".format(out))
+    return out
+
+
+def _draw_sheet(world, target, textures, labels, columns, tile_w, tile_h, cell_h, gap):
     font = unreal.load_object(None, "/Engine/EngineFonts/Roboto.Roboto")
     canvas, _size, context = unreal.RenderingLibrary.begin_draw_canvas_to_render_target(world, target)
     try:
@@ -4386,16 +4423,6 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
                                  unreal.Vector2D(1.0, 1.0), unreal.LinearColor(0.92, 0.92, 0.92, 1.0))
     finally:
         unreal.RenderingLibrary.end_draw_canvas_to_render_target(world, context)
-    folder, name = os.path.split(out)
-    os.makedirs(folder, exist_ok=True)
-    if os.path.exists(out):
-        os.remove(out)
-    unreal.RenderingLibrary.export_render_target(world, target, folder, name)
-    unreal.RenderingLibrary.release_render_target2d(target)
-    _png_trim(out)
-    if _png_size(out) is None:
-        raise RuntimeError("contact_sheet: export_render_target wrote no PNG to {}".format(out))
-    return out
 
 
 # --- A/B frame-cost measurement in one PIE session (issue #699) -------------------------------
