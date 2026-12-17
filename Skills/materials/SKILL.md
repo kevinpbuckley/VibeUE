@@ -1,7 +1,7 @@
 ---
 name: materials
 display_name: Material System
-description: Create and edit materials and material instances — graph nodes, parameters, functions, custom HLSL, and instance overrides. In UE 5.9 this is Epic's MaterialToolset / MaterialInstanceToolset / ObjectToolset via `call_tool`; VibeUE keeps two graph calls (create_function_call, create_collection_parameter) and one read-back, material_instance_overrides (only what an instance overrides, with the parent's values). Use when the user asks to create or edit a material/material instance, wire material nodes, add material parameters, set blend/shading modes, or recreate a material graph. For landscape materials load landscape-materials.
+description: Create and edit materials and material instances — graph nodes, parameters, functions, custom HLSL, and instance overrides. In UE 5.9 this is Epic's MaterialToolset / MaterialInstanceToolset / ObjectToolset via `call_tool`; VibeUE keeps two graph calls (create_function_call, create_collection_parameter) and two read-backs: material_instance_overrides (only what an instance overrides, with the parent's values) and get_compile_status (does a material or instance compile, or draw the engine default material). Use when the user asks to create or edit a material/material instance, wire material nodes, add material parameters, set blend/shading modes, or recreate a material graph. For landscape materials load landscape-materials.
   Also use for generated organic PBR detail, texture seams, projection coordinates, and surface-normal diagnosis.
 vibeue_classes:
   - MaterialNodeService
@@ -28,8 +28,8 @@ LOD-section mapping helper before changing the shader or buying new textures.
 ## 🚨 Who owns what (read this first — the wrong call style just fails)
 
 `UMaterialService` **no longer exists** (all 16 tools deleted). `UMaterialNodeService` is down to
-two graph calls and one read-back (`material_instance_overrides`). Everything else is Epic's, in `EditorToolset`,
-reached with `call_tool`.
+two graph calls and two read-backs (`material_instance_overrides`, `get_compile_status`). Everything else is Epic's,
+in `EditorToolset`, reached with `call_tool`.
 
 | Call style | What it covers |
 |---|---|
@@ -38,7 +38,7 @@ reached with `call_tool`.
 | **`call_tool`** → `EditorToolset.ObjectToolset` | **any** property on a material, instance or expression — this is how you set `ParameterName`, `DefaultValue`, `Group`, `SortPriority`, `BlendMode`, a Custom node's `Code`/`OutputType`/`Inputs` |
 | **`call_tool`** → `EditorToolset.AssetToolset` | `Exists`, `SaveAsset`, `Duplicate`, `Delete`, `GetReferencers`, `GetDependencies` |
 | **`call_tool`** → `EditorToolset.EditorAppToolset` | `OpenEditorForAsset` |
-| **`execute_python`** → `unreal.MaterialNodeService` | `create_function_call`, `create_collection_parameter`, and the read-back `material_instance_overrides` (also an MCP tool) |
+| **`execute_python`** → `unreal.MaterialNodeService` | `create_function_call`, `create_collection_parameter`, and the read-backs `material_instance_overrides` and `get_compile_status` (also MCP tools) |
 
 ```python
 MT  = "EditorToolset.MaterialToolset"
@@ -162,6 +162,45 @@ call_tool(tool_name="SaveAsset", toolset_name=AT, arguments={"assetPath": path})
 signal that the texture branch never reaches an output. `GetStatistics` also works on a
 MaterialInstance (it takes a `UMaterialInterface`), so an instance's static-switch permutation can be
 measured the same way.
+
+### 🚨 Does it draw, or fall back to the grey checker? `get_compile_status`
+
+A material that fails to compile draws the engine default material (for a surface material, the grey
+`WorldGridMaterial` checker), and a script that never asks does not notice. `Recompile` checks the material you pass,
+not its instances: an instance that turns on a static switch compiles its OWN permutation, which can fail (e.g. the
+switched branch samples a texture whose default does not match the sampler type) while the parent compiles cleanly.
+`GetStatistics` on the instance raises in that case. But an instance with no parent anywhere up its chain draws the
+default material with no compile error at all: `GetStatistics` then returns all zeros without raising, or, for an
+instance with its own static permutation under the broken chain, real-looking counts (it compiled against the default
+material).
+
+`get_compile_status(path)` answers for a material or an instance in one call that edits nothing, does not call
+`Recompile` and dirties no package:
+
+```python
+s = unreal.MaterialNodeService.get_compile_status("/Game/Rocks/MI_Rock_Moss")
+assert s.status == "Compiled", (s.status, s.falls_back_to_default_material, list(s.compile_errors), s.note)
+```
+
+- `status`: `Compiled` (a complete shader map, no errors), `Failed` (compile errors, or no shader map), `NoParent`
+  (an instance anywhere up the chain has no parent, or the chain loops), `NoRenderer`, `NoResource`, `Incomplete`.
+  Only `Compiled` is a pass. Under `-nullrhi` nothing is compiled: everything that is not `NoParent` is `NoRenderer`.
+- `falls_back_to_default_material` is true for `Failed` and `NoParent`. False for `NoRenderer` / `NoResource` /
+  `Incomplete` means unknown, not a pass.
+- `compile_errors` with `error_expressions` (the node of each error, index-aligned; for an instance's permutation
+  they are nodes of the base material; empty when the engine cannot pair them, e.g. Custom HLSL errors).
+- `shader_map_owner`: the instance with its own permutation, or the base material, whose shader map it draws with.
+- It blocks until the material's compile is finished (the compile the engine already started or scheduled, e.g.
+  after a cold load or an edit): seconds, or minutes for a large material with nothing cached. Checking many
+  materials pays that one at a time.
+- Check every instance that sets a static switch or other static parameter, not only its parent. It reports the
+  shader map that is drawn: a graph edited without `Recompile` is still reported by its last compile.
+- It answers for the material only, on the editor's shader platform at the active quality level. A texture override
+  of the wrong type (a normal map in a Color sampler parameter) compiles and draws wrong colours, not the checker,
+  and is reported `Compiled`. Usage flags (skeletal mesh, instanced static mesh, ...) and a non-surface domain on a
+  mesh are not checked.
+- Over MCP: `call_tool("VibeUE.MaterialNodeService", "GetCompileStatus", {"materialPath": ...})`. It raises for a
+  path that is not a material or material instance.
 
 Visual confirmation: `await call_tool("EditorToolset.EditorAppToolset.OpenEditorForAsset", assetPath=path)`,
 then capture with `EditorAppToolset` and `attach_image(...)` the result.
@@ -366,7 +405,7 @@ its own sampler). Feed `TextureSize` from a `Constant3Vector`, or `Multiply(Scal
 | Build a multi-node graph | `workflows.md` → Build a graph | `scripts/material_graph_batch.txt` |
 | Inspect / dump an existing graph | `reference.md` → Reading a graph | `scripts/export_graph.txt` |
 | Clone a material and edit the copy | `reference.md` → Duplicate and retarget | — |
-| Verify wiring / compile | Critical Rules → `Recompile` + `GetStatistics` | — |
+| Verify wiring / compile | Critical Rules → `Recompile` + `GetStatistics`, `get_compile_status` per instance | — |
 
 ## Sub-docs
 
@@ -380,7 +419,9 @@ its own sampler). Feed `TextureSize` from a `Constant3Vector`, or `Multiply(Scal
 
 After non-trivial wiring: `MaterialToolset.Recompile` (it raises with the failing node's path), then
 `MaterialToolset.GetStatistics` and confirm `num_pixel_texture_samples` / `num_samplers` match what
-the graph should sample. `AssetToolset.SaveAsset` to persist.
+the graph should sample. Then `MaterialNodeService.get_compile_status` on every instance that sets static
+parameters (and on any existing material you did not recompile): `status == "Compiled"`. `AssetToolset.SaveAsset`
+to persist.
 
 ## Related skills
 - **landscape-materials** — `LandscapeLayerBlend` nodes.
