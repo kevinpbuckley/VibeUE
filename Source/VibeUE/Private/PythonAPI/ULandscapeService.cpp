@@ -666,6 +666,32 @@ FLandscapeSaveResult ULandscapeService::SaveLandscape(const FString& LandscapeNa
 	return Result;
 }
 
+namespace
+{
+	int32 CountUnloadedLandscapeProxies(const ALandscape* Landscape);  // defined with the World Partition helpers below
+
+	/** Empty when CreateLandscape accepts these sizes; otherwise why not. */
+	FString LandscapeSizeError(
+		int32 QuadsPerSection, int32 SectionsPerComponent, int32 ComponentCountX, int32 ComponentCountY)
+	{
+		const TArray<int32> ValidQuadSizes = { 7, 15, 31, 63, 127, 255 };
+		if (!ValidQuadSizes.Contains(QuadsPerSection))
+		{
+			return FString::Printf(
+				TEXT("Invalid QuadsPerSection: %d. Must be one of: 7, 15, 31, 63, 127, 255"), QuadsPerSection);
+		}
+		if (SectionsPerComponent < 1 || SectionsPerComponent > 2)
+		{
+			return FString::Printf(TEXT("Invalid SectionsPerComponent: %d. Must be 1 or 2"), SectionsPerComponent);
+		}
+		if (ComponentCountX < 1 || ComponentCountY < 1)
+		{
+			return TEXT("ComponentCountX and ComponentCountY must be >= 1");
+		}
+		return FString();
+	}
+}
+
 void ULandscapeService::PopulateLandscapeInfo(ALandscapeProxy* Landscape, FLandscapeInfo_Custom& OutInfo)
 {
 	if (!Landscape)
@@ -683,14 +709,25 @@ void ULandscapeService::PopulateLandscapeInfo(ALandscapeProxy* Landscape, FLands
 	OutInfo.NumSubsections = Landscape->NumSubsections;
 	OutInfo.NumComponents = Landscape->LandscapeComponents.Num();
 
-	// Calculate overall resolution
-	int32 MinX = MAX_int32, MinY = MAX_int32, MaxX = MIN_int32, MaxY = MIN_int32;
 	ULandscapeInfo* Info = Landscape->GetLandscapeInfo();
 	if (Info)
 	{
-		Info->GetLandscapeExtent(MinX, MinY, MaxX, MaxY);
-		OutInfo.ResolutionX = MaxX - MinX + 1;
-		OutInfo.ResolutionY = MaxY - MinY + 1;
+		// Under World Partition the landscape actor owns no components: they live in its streaming proxies.
+		// Count the loaded ones of the whole landscape instead (the landscape info maps each of them once).
+		if (Landscape->IsA<ALandscape>())
+		{
+			OutInfo.NumComponents = Info->XYtoComponentMap.Num();
+		}
+		OutInfo.UnloadedProxyCount = CountUnloadedLandscapeProxies(Info->LandscapeActor.Get());
+
+		// The loaded extent covers loaded proxies only, and nothing (MAX_int32..MIN_int32) when none is loaded;
+		// the complete extent adds the grid cell of each unloaded proxy.
+		const FIntRect Extent = Info->GetCompleteLandscapeExtent();
+		if (Extent.Min.X <= Extent.Max.X && Extent.Min.Y <= Extent.Max.Y)
+		{
+			OutInfo.ResolutionX = Extent.Max.X - Extent.Min.X + 1;
+			OutInfo.ResolutionY = Extent.Max.Y - Extent.Min.Y + 1;
+		}
 	}
 
 	// Material
@@ -794,25 +831,10 @@ FLandscapeCreateResult ULandscapeService::CreateLandscape(
 		return Result;
 	}
 
-	// Validate parameters
-	TArray<int32> ValidQuadSizes = { 7, 15, 31, 63, 127, 255 };
-	if (!ValidQuadSizes.Contains(QuadsPerSection))
+	// Validate parameters (ResizeLandscape runs the same check before it deletes anything)
+	Result.ErrorMessage = LandscapeSizeError(QuadsPerSection, SectionsPerComponent, ComponentCountX, ComponentCountY);
+	if (!Result.ErrorMessage.IsEmpty())
 	{
-		Result.ErrorMessage = FString::Printf(TEXT("Invalid QuadsPerSection: %d. Must be one of: 7, 15, 31, 63, 127, 255"), QuadsPerSection);
-		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::CreateLandscape: %s"), *Result.ErrorMessage);
-		return Result;
-	}
-
-	if (SectionsPerComponent < 1 || SectionsPerComponent > 2)
-	{
-		Result.ErrorMessage = FString::Printf(TEXT("Invalid SectionsPerComponent: %d. Must be 1 or 2"), SectionsPerComponent);
-		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::CreateLandscape: %s"), *Result.ErrorMessage);
-		return Result;
-	}
-
-	if (ComponentCountX < 1 || ComponentCountY < 1)
-	{
-		Result.ErrorMessage = TEXT("ComponentCountX and ComponentCountY must be >= 1");
 		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::CreateLandscape: %s"), *Result.ErrorMessage);
 		return Result;
 	}
@@ -1296,8 +1318,8 @@ namespace
 		FWorldPartitionHelpers::ForEachActorDescInstance<ALandscapeProxy>(WorldPartition, Visit);
 	}
 
-	/** Empty when the whole landscape is loaded; otherwise why a whole-landscape read or write must not run. */
-	FString PartiallyLoadedLandscapeError(const ALandscape* Landscape, const FString& LandscapeNameOrLabel)
+	/** How many of Landscape's proxies are not loaded (the rule above; 0 outside World Partition). */
+	int32 CountUnloadedLandscapeProxies(const ALandscape* Landscape)
 	{
 		int32 Unloaded = 0;
 		ForEachUnloadedLandscapeProxyDesc(Landscape, [&Unloaded](const FLandscapeActorDesc&)
@@ -1305,6 +1327,13 @@ namespace
 			++Unloaded;
 			return true;
 		});
+		return Unloaded;
+	}
+
+	/** Empty when the whole landscape is loaded; otherwise why a whole-landscape read or write must not run. */
+	FString PartiallyLoadedLandscapeError(const ALandscape* Landscape, const FString& LandscapeNameOrLabel)
+	{
+		const int32 Unloaded = CountUnloadedLandscapeProxies(Landscape);
 		if (Unloaded == 0)
 		{
 			return FString();
@@ -5954,6 +5983,15 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 		return FinalResult;
 	}
 
+	// The snapshot below is sized from the loaded extent and the old landscape is deleted after it, so with a
+	// proxy unloaded its terrain would be replaced by made-up values and the proxy left behind on disk.
+	FinalResult.ErrorMessage = PartiallyLoadedLandscapeError(Landscape, LandscapeNameOrLabel);
+	if (!FinalResult.ErrorMessage.IsEmpty())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::ResizeLandscape: %s"), *FinalResult.ErrorMessage);
+		return FinalResult;
+	}
+
 	// --- Snapshot old landscape properties ---
 	FVector OldLocation = Landscape->GetActorLocation();
 	FRotator OldRotation = Landscape->GetActorRotation();
@@ -5986,6 +6024,42 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 	int32 NewSizeX = NewComponentCountX * NewComponentSizeQuads + 1;
 	int32 NewSizeY = NewComponentCountY * NewComponentSizeQuads + 1;
 
+	// CreateLandscape below refuses bad sizes; check them now, before the old landscape is deleted.
+	FinalResult.ErrorMessage = LandscapeSizeError(
+		UsedQuadsPerSection, UsedSectionsPerComponent, NewComponentCountX, NewComponentCountY);
+	if (!FinalResult.ErrorMessage.IsEmpty())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::ResizeLandscape: %s"), *FinalResult.ErrorMessage);
+		return FinalResult;
+	}
+
+	// Keep a landscape that is split into World Partition streaming proxies split, with cells of about the same
+	// size (the grid size is in quads, CreateLandscape takes components). Without this the new landscape is one
+	// actor. Decided by its proxies (all loaded by now), not the grid size: a landscape in a World Partition level
+	// that was never split still has a grid size of 1. IsGridBased is CreateLandscape's own test for a grid, and
+	// rules out the level-streaming proxies of a world without World Partition.
+	int32 NewGridSizeComponents = 0;
+	UWorld* LandscapeWorld = Landscape->GetWorld();
+	ULandscapeSubsystem* LandscapeSubsystem =
+		LandscapeWorld ? LandscapeWorld->GetSubsystem<ULandscapeSubsystem>() : nullptr;
+	if (Info->GetSortedStreamingProxies().Num() > 0 && Landscape->GetGridSize() > 0 && NewComponentSizeQuads > 0
+		&& LandscapeSubsystem && LandscapeSubsystem->IsGridBased())
+	{
+		NewGridSizeComponents = FMath::Max(1, FMath::RoundToInt(
+			static_cast<float>(Landscape->GetGridSize()) / static_cast<float>(NewComponentSizeQuads)));
+
+		// CreateLandscape spawns in the editor's current level; splitting a landscape there needs that level to be
+		// partitioned (the engine asserts otherwise).
+		ULevel* CurrentLevel = LandscapeWorld->GetCurrentLevel();
+		if (!CurrentLevel || !CurrentLevel->GetWorldPartition())
+		{
+			FinalResult.ErrorMessage = TEXT("The landscape is split into World Partition streaming proxies, but the ")
+				TEXT("current level is not partitioned: make the persistent level current first. Nothing was changed.");
+			UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::ResizeLandscape: %s"), *FinalResult.ErrorMessage);
+			return FinalResult;
+		}
+	}
+
 	UE_LOG(LogTemp, Log, TEXT("ULandscapeService::ResizeLandscape: Resizing '%s' from %dx%d to %dx%d vertices"),
 		*LandscapeNameOrLabel, OldSizeX, OldSizeY, NewSizeX, NewSizeY);
 
@@ -6009,6 +6083,12 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 		FString LName = LayerSettings.LayerInfoObj->GetLayerName().ToString();
 		LayerPaths.Add(LayerSettings.LayerInfoObj->GetPathName());
 		TArray<float> Weights = GetWeightsInRegion(LandscapeNameOrLabel, LName, MinX, MinY, OldSizeX, OldSizeY);
+		if (Weights.Num() != OldSizeX * OldSizeY)
+		{
+			// Checked before the delete below: a layer that could not be read would come back empty.
+			FinalResult.ErrorMessage = FString::Printf(TEXT("Failed to read layer '%s' from old landscape"), *LName);
+			return FinalResult;
+		}
 		LayerWeights.Add(TPair<FString, TArray<float>>(LName, MoveTemp(Weights)));
 	}
 
@@ -6024,7 +6104,7 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 		OldLocation, OldRotation, OldScale,
 		UsedSectionsPerComponent, UsedQuadsPerSection,
 		NewComponentCountX, NewComponentCountY,
-		OldLabel);
+		OldLabel, NewGridSizeComponents);
 
 	if (!CreateResult.bSuccess)
 	{
