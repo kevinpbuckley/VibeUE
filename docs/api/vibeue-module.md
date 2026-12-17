@@ -1705,7 +1705,10 @@ at target gamma 2.2 (which keeps the source colours), and the target is written 
 export_render_target (whose PNG carries junk after IEND in 5.9; it is cut off). Tiles take the
 first image's aspect ratio and every image is fitted inside its tile; columns defaults to
 ceil(sqrt(n)). Needs a rendering editor (not -nullrhi). Raises ValueError for a missing file or
-a label count that does not match.
+a label count that does not match, and (after loading only the first image) for a sheet wider or
+taller than 16384 px, the render target size the editor allows and desktop GPUs support; a sheet
+near that size needs several GB of memory. The target's gamma is set without editor change notification, so the open
+map is not marked dirty and a sheet over 2048 px keeps its full size.
 ```
 
 ### MeasureAB
