@@ -337,7 +337,9 @@ public:
 	/**
 	 * Add a typed input or output pin to a node that supports dynamic pins (Custom HLSL, Map Get, Map Set).
 	 *
-	 * For Custom HLSL nodes the pin name becomes the variable name in the HLSL body.
+	 * For Custom HLSL nodes the pin name becomes the variable name in the HLSL body. A name Niagara would
+	 * change is refused, for example an HLSL keyword ("Packed" -> "PACKED_VAR"), a character HLSL does
+	 * not allow, a leading digit or a name the node already has; the message names what Niagara would use.
 	 * For Map Get / Map Set the pin name should be a namespaced parameter (e.g. "Module.TireRadius",
 	 * "Output.SplatLine.Result"); if you pass a bare name the service applies the node's default namespace.
 	 *

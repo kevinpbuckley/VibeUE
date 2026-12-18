@@ -248,6 +248,27 @@ namespace
 		return nullptr;
 	}
 
+	// Reverse AddMapParameterPin after the node's hook has run: the pin goes back to being the node's Add
+	// pin, in its old place, and the Add pin appended after it is removed. The pins' names, types,
+	// directions and order are then as they were before the call.
+	void UndoAddMapParameterPin(UEdGraphNode* Node, UEdGraphPin* Pin)
+	{
+		static const FName AddPinSubCategory(TEXT("DynamicAddPin"));
+		for (int32 Index = Node->Pins.Num() - 1; Index >= 0; --Index)
+		{
+			UEdGraphPin* AddPin = Node->Pins[Index];
+			if (AddPin && AddPin != Pin && AddPin->Direction == Pin->Direction
+				&& AddPin->PinType.PinCategory == UEdGraphSchema_Niagara::PinCategoryMisc
+				&& AddPin->PinType.PinSubCategory == AddPinSubCategory)
+			{
+				Pin->PinType = AddPin->PinType;
+				Pin->PinName = AddPin->PinName;
+				Node->RemovePin(AddPin);
+				return;
+			}
+		}
+	}
+
 	FProperty* FindCustomHlslProperty(UEdGraphNode* Node)
 	{
 		return Node ? Node->GetClass()->FindPropertyByName(TEXT("CustomHlsl")) : nullptr;
@@ -888,7 +909,26 @@ FNiagaraScratchResult UNiagaraScratchPadService::AddPin(
 	}
 	else if (Node->IsA<UNiagaraNodeCustomHlsl>())
 	{
-		NewPin = AddMapParameterPin(Cast<UNiagaraNodeWithDynamicPins>(Node), Dir, PinType, FName(*PinName));
+		UNiagaraNodeCustomHlsl* HlslNode = Cast<UNiagaraNodeCustomHlsl>(Node);
+		const FNiagaraFunctionSignature SignatureBefore = HlslNode->Signature;
+		NewPin = AddMapParameterPin(HlslNode, Dir, PinType, FName(*PinName));
+		// The node's OnNewTypedPinAdded turns the name into a valid, unique HLSL symbol: a keyword becomes
+		// <KEYWORD>_VAR ("Packed" -> "PACKED_VAR"), other characters ASC<code>, a name the node already
+		// has gets a suffix. Connections and HLSL by the requested name would then miss the pin, so take
+		// it back out and refuse. Case is ignored, as FindPinByName does.
+		if (NewPin && !NewPin->PinName.ToString().Equals(PinName, ESearchCase::IgnoreCase))
+		{
+			const FString Renamed = NewPin->PinName.ToString();
+			// The hook also marked the pin for an inline rename in the graph editor; clear that first.
+			StaticCast<UNiagaraNode*>(HlslNode)->CancelEditablePinName(FText::GetEmpty(), NewPin);
+			UndoAddMapParameterPin(Node, NewPin);
+			HlslNode->Signature = SignatureBefore;
+			R.Message = FString::Printf(TEXT("Pin name '%s' cannot be used on a Custom HLSL node: Niagara would ")
+				TEXT("rename it to '%s' to make a valid, unique HLSL symbol (for example an HLSL keyword, a ")
+				TEXT("character HLSL does not allow, or a name the node already has). No pin was added; choose ")
+				TEXT("another name."), *PinName, *Renamed);
+			return R;
+		}
 		// Rebuild the script signature so the new pin participates in compilation.
 		// Must NOT route through PostEditChangeProperty - that calls RefreshFromExternalChanges
 		// which calls ReallocatePins(false) which rebuilds pins from the stale signature
