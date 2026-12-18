@@ -141,7 +141,7 @@ struct FNiagaraScratchConnectionInfo
  * inputs/outputs, and wires pins together -- what MaterialNodeService does for material graphs.
  *
  * Every mutation writes the scratch script asset directly, with no open editor. Call apply_changes()
- * once at the end to notify the editor, recompile and save.
+ * once at the end to notify the editor, recompile and, if the compile has no errors, save.
  *
  * Typical workflow (build a Custom-HLSL splat module):
  *   import unreal
@@ -462,14 +462,20 @@ public:
 	// =================================================================
 
 	/**
-	 * Validate scratch graphs, notify the editor, recompile, and save. Call once after a batch of edits.
+	 * Validate scratch graphs, notify the editor, recompile, and save if the compile succeeded. Call once
+	 * after a batch of edits.
 	 * The editor may reinitialize running instances of the affected system.
 	 *
 	 * Before compiling, the scratch graphs are validated (e.g. duplicate same-named pins on Map Get/Set
 	 * nodes, which would fire a fatal engine assert inside RequestCompile) — a corrupt graph fails fast
 	 * with a clear error instead of crashing the editor. On compile errors, the real per-script Niagara
 	 * compiler messages are logged and False is returned; read them with Epic's
-	 * NiagaraToolsets.NiagaraToolset_System.GetSystemCompileState.
+	 * NiagaraToolsets.NiagaraToolset_System.GetSystemCompileState. A failed call saves nothing: the file
+	 * on disk keeps the last saved version (a never-saved system gets no file), and the edits stay in
+	 * memory with the package dirty. Fix them and call again. To discard them in a system saved before,
+	 * EditorLoadingAndSavingUtils.reload_packages([package], ReloadPackagesInteractionMode.ASSUME_POSITIVE)
+	 * reloads it from disk, dropping every unsaved change in that package; check its result (the default
+	 * mode asks first, or refuses when unattended).
 	 *
 	 * @return True if validation and recompilation succeeded with no errors
 	 *

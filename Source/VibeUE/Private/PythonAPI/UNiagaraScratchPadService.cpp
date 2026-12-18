@@ -1325,10 +1325,10 @@ bool UNiagaraScratchPadService::ApplyChanges(const FString& SystemPath)
 	System->RequestCompile(false);
 	System->WaitForCompilationComplete();
 
-	UEditorAssetLibrary::SaveLoadedAsset(System);
-
 	// Surface the real compiler diagnostics instead of a bare true/false — a compile
-	// with errors is a failure the caller must see (issues #432, #352).
+	// with errors is a failure the caller must see (issues #432, #352). Save only after a
+	// compile without errors: on failure the file on disk keeps the last saved version and
+	// the edits stay in memory (package dirty) to fix and apply again, or to discard by reloading.
 	TArray<FString> CompileErrors;
 	CollectCompileMessages(System, /*bErrorsOnly=*/true, CompileErrors);
 	if (CompileErrors.Num() > 0)
@@ -1339,6 +1339,8 @@ bool UNiagaraScratchPadService::ApplyChanges(const FString& SystemPath)
 		}
 		return false;
 	}
+
+	UEditorAssetLibrary::SaveLoadedAsset(System);
 	return true;
 }
 
