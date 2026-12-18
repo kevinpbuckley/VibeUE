@@ -127,6 +127,16 @@ struct FNiagaraScratchConnectionInfo
  *    GetStackInputData / SetStackInputData / GetStackInputSchema / GetModuleSchema
  *  - emitter and system data, sim target, user variables: GetEmitterData / SetEmitterData /
  *    GetSystemData / SetSystemData / AddUserVariables / GetUserVariables
+ *    UE 5.9: AddUserVariables cannot add a Data Interface user variable (e.g. an ArrayFloat4). Given a
+ *    default value it returns without an error and adds nothing (the log says "We do not support setting
+ *    data interfaces in SetParameter_InternalUseOnly() currently."); without one it fails ("no fixed
+ *    size"). Instead read the variable in a scratch module and let the compile add it. For User.Samples:
+ *    add_pin(MapGet, "Output", "ArrayFloat4", "User.Samples"); a Custom HLSL node "Samples.Length(Count);"
+ *    with an ArrayFloat4 input Samples and an int output Count; add_module_output("Particles.SampleCount",
+ *    "int"); connect User.Samples -> Samples and Count -> Particles.SampleCount; apply_changes().
+ *    GetUserVariables then lists User.Samples. A Map Get pin wired to nothing does not add it. add_pin
+ *    knows these Data Interface types: ArrayFloat, ArrayFloat2/3/4, ArrayPosition, ArrayInt, Grid2D and
+ *    RenderTarget2D.
  *  - compile state, stack issues and their fixes: GetSystemCompileState / GetStackIssues /
  *    ApplyStackIssueFix
  *  - ColorFromCurve KEYFRAMES: GetStackInputData / SetStackInputData on the curve's data-interface
