@@ -247,7 +247,13 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   (same run folder, UserDir, pip and `-ini` overrides, `--args`, `vibeue.report()`, JSON line and exit codes;
   `"mode": "commandlet"`, `"port": null`). The bundled `scripts/commandlet_entry.py` gives the script the
   `execute_python` contract (`unreal` and `asyncio` imported, top-level `await`, final expression = result) and
-  the traceback without its own frames. Every `unreal.<Name>Service`, the asset registry, Blueprint loading and
+  the traceback without its own frames. Like `execute_python`, it refuses a script with an import below the top
+  level or a `from module import *` before running any of it; for a `--script` file the error is the same
+  (`ValueError: line 4: imports must be at the top level of the script.`). Neither mode checks a module-less
+  `from . import *` (it fails when it runs). If the engine's `editor_toolset` module cannot be imported, the
+  script runs unchecked and the log gets a warning naming the import error. `execute_python`'s refusal of
+  blocking calls (`time.sleep`, `subprocess.run`) does not apply, as a commandlet has no editor frames to hold up.
+  Every `unreal.<Name>Service`, the asset registry, Blueprint loading and
   every ToolsetRegistry toolset, VibeUE's own included (`vibeue.exec_tool("VibeUE.WorkflowService",
   "GetEnvironment")`), are there: VibeUE registers its toolsets in any non-cook commandlet, without the MCP bridge,
   signals or journal. Not there: MCP, PIE, viewport or scene captures, `--map` (refused with exit 64; load a level
