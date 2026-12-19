@@ -176,12 +176,14 @@ async with vibeue.pie_session(1280, 720) as s:          # hide_screen_messages=T
   `StopPIE` and a wait until the PIE world is gone, then the window, throttling and net-mode settings
   put back. It raises `RuntimeError` at once if PIE is already running. The world and controller in the
   dict are dropped on exit; do not keep them elsewhere.
-- **`await vibeue.capture_game(path, max_res=None, world=None)`** calls
+- **`await vibeue.capture_game(path, max_res=None, world=None, *, overwrite=True)`** calls
   `SceneCaptureToolset.SceneCaptureToolset.CaptureGameViewport` (scene plus UMG), writes the PNG
   (folders created) and returns `path`. `world` defaults to the PIE world (`vibeue.game_world()`);
   pass a client world from `vibeue.pie_worlds()` for another window. `max_res=None` captures 1:1 at the
   viewport's own size instead of the tool's 1024 default. It raises `RuntimeError` with no game
-  world or an empty image.
+  world, an empty image, image data that is not strict base64, or one that is not a complete PNG; a file
+  already at `path` is then kept ("Old images survive a failed capture" below). A `path` naming a folder (ending in
+  a separator, or a folder is there) raises `IsADirectoryError`. It returns `path` as given.
 - The whole block runs in one `execute_python` call, so keep it well under a minute; split a long run
   into several sessions.
 - When PIE ends, the engine writes the floating window's last size and position to the play
@@ -273,8 +275,10 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   nearly black. `r = await vibeue.capture_scene_warm(location, rotation, path, 1280, 720, warmup_frames=16)`
   captures every frame with a persistent view state for `warmup_frames` rendered frames, writes the last to a PNG
   and reports `mean_luma` (0-255) so a black shot is caught without opening it; `ev100=` fixes the exposure (an
-  EV100 target as in `capture_scene`: lower is brighter, about `-5` for daylight). It leaves the level clean. On
-  the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image (mean luma 89.9). The black
+  EV100 target as in `capture_scene`: lower is brighter, about `-5` for daylight). It leaves the level clean. A
+  failed capture keeps the file already at `path` (a readback that fails or a capture actor that cannot be removed
+  count as failures); `overwrite=False` refuses an existing `path`.
+  On the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image (mean luma 89.9). The black
   case was reproduced later on a Lumen map with a real-time sky light: a one-shot capture WITHOUT a view state
   left every surface outside direct sunlight pure black (0.1 of 255 against 83), whatever the frame count.
   `ViewportService.capture_scene` now renders with a view state as well and lights them; Epic's
@@ -303,7 +307,7 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
 ```
 
 - **`await vibeue.capture_poses(poses, folder, size=(1920, 1080), hide_ui=True, settle=2.0, buffers=(), *,
-  screen_percentage=100.0, run_up_frames=8, world=None)`** returns the PNG paths: `<folder>/<name>.png`
+  screen_percentage=100.0, run_up_frames=8, world=None, overwrite=True)`** returns the PNG paths: `<folder>/<name>.png`
   for each pose, then `<folder>/<name>_<buffer>.png` for each buffer. `poses` is a dict (or a list of
   `(name, pose)` pairs); a pose is `(location, yaw, pitch)`, `(location, yaw, pitch, fov)` or a dict
   with `location` / `yaw` / `pitch` / `roll` / `fov`. Per pose: the camera moves there, the game runs
@@ -314,6 +318,33 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   mode given twice, and names that become one file name (`a b` / `a_b`). Names are compared **without
   regard to case on every platform**, so `Ridge` and `ridge` conflict on Linux too. `buffers` must be a
   list or tuple of mode names (a generator is read once and serves every pose); a bare string is refused.
+- **Old images survive a failed capture** (`capture_poses`, `contact_sheet`, `capture_game`,
+  `capture_scene_warm`). Each call makes a private folder beside its targets (`.vibeue-stage-<random>`, made with
+  `os.mkdir`, so it is new and inherits the folder's permissions) and has the engine write there only, to names
+  ending `.vibeue-tmp` (no importer handles them, so a Content folder's auto-reimport ignores them; the engine still
+  writes PNG). Targets naming a folder are refused with `IsADirectoryError` before anything runs.
+  Each finished image is moved at once to a name the engine was
+  never given and checked there: a complete PNG (signature, IHDR first, image data, IEND at
+  the end) of the expected size (`capture_game`: any size, the tool chooses it). The checked images are moved onto
+  their targets only at the very end, after the camera and settings are put back (`capture_poses`; best effort, as
+  before: what cannot be put back is a logged warning) and after the render target, readback and actor removal
+  succeeded. What holds:
+  - A failure or cancellation before that end writes no target: old files keep their bytes, absent ones stay absent.
+    A failure while the images are being moved raises naming those written, the one that failed and those not
+    attempted; nothing is rolled back.
+  - Outside its private folder a call writes only its targets and deletes nothing. Inside it, it deletes only its
+    own file names, and only while the folder is still the one it made (checked by file id right before every
+    delete and every move, including each retry; a folder moved away, replaced or turned into a link or junction
+    is left alone and logged). The folder is removed with
+    everything in it when the call ends. A `.vibeue-stage-*` folder holding only that call's images is the one
+    thing that can be left behind (a file in it still open, or a HighResShot landing after the call ended).
+  - **`overwrite=False`** (keyword-only) refuses with `FileExistsError`, naming every target that exists, before
+    anything is touched (no camera, console variable, folder or file; a target whose state cannot be read counts as
+    existing); a target present at the final batch recheck, just before the first image is moved, makes it refuse
+    the whole batch, and no file is ever replaced, even one created after that recheck: Windows moves without
+    replacing, other systems use a hard link and refuse when the file system has none. The default `True`
+    replaces existing files on success, as before.
+  - Not covered: other programs writing inside the private folder.
 - **How the fixed size works.** `CaptureGameViewport` only scales the viewport down. The engine's
   `HighResShot WxH` draws the game viewport into a separate viewport of exactly that size, after
   `r.HighResScreenshotDelay` run-up frames: a 1280x688 PIE viewport (what a 1280x720 floating window
@@ -341,7 +372,8 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   running. Start it first ...").
 - **Budget:** about settle + 1 s per pose plus about 1 s per buffer. Eight poses with `settle=1` and
   three buffers took 19 s including PIE start and stop. Keep a call under ~45 s.
-- **`vibeue.contact_sheet(paths, out, labels=None, *, columns=None, tile_width=640)`** tiles images
+- **`vibeue.contact_sheet(paths, out, labels=None, *, columns=None, tile_width=640, overwrite=True)`** tiles
+  images
   into one labelled PNG with the engine (texture import, a Canvas into a render target, export): no
   Python package is needed, and the editor's Python has no imaging library. Labels default to the
   file names; each image is fitted into its tile. The colours match the source (mean RGB 108.7 /
