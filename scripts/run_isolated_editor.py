@@ -26,7 +26,9 @@ What a run does:
    mcpListening, and the requested map open), then sends the script through execute_python over MCP, so
    it runs under the usual contract: top-level imports, top-level `await`, the final expression is the
    result. In the script, `vibeue.run_args()` is the --args dict and `vibeue.report(obj)` writes the run's
-   report (atomically: temp file, then rename).
+   report (atomically: temp file, then rename). --args values arrive as given, and the engine makes its own
+   Binaries folder (e.g. Engine/Binaries/Win64) the working directory at start-up, so a relative path in them
+   resolves there, not in your folder: pass absolute paths (--script itself is made absolute for you).
 5. Asks the editor to quit (vibeue.quit_editor(discard=True): a private editor's unsaved packages are
    thrown away; save what you need in the script), kills it if it does not go within --quit-wait seconds,
    copies any crash folder into the run folder, and deletes the UserDir unless --keep-userdir.
@@ -657,7 +659,8 @@ class Run(object):
         if args.commandlet:
             env["VIBEUE_RUN_SCRIPT"] = self.script_file
             env["VIBEUE_RUN_RESULT"] = self.result_path
-        # The run folder is the editor's working directory, so files a plugin writes there stay in the run.
+        # Started in the run folder (unreal.Paths.launch_dir()); the engine then makes its Binaries folder the
+        # working directory (FPlatformProcess::SetCurrentWorkingDirectoryToBaseDir): relative paths resolve there.
         kwargs = {"env": env, "cwd": self.run_dir, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                   "stderr": subprocess.DEVNULL}
         if os.name == "nt":
@@ -997,7 +1000,8 @@ def parse_args(argv):
     source.add_argument("--exec", dest="exec_code", help="inline Python to run instead of --script")
     parser.add_argument("--map", default="", help="map to open, e.g. /Game/Maps/Test (default: the project's)")
     parser.add_argument("--args", nargs="*", default=[], metavar="KEY=VALUE",
-                        help="values for the script: vibeue.run_args() returns them as a dict")
+                        help="values for the script: vibeue.run_args() returns them as a dict, as given. Make "
+                             "paths absolute: the editor's working directory is the engine's Binaries folder")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds the script may run (default 600)")
     parser.add_argument("--start-timeout", type=float, default=900.0,
                         help="seconds the editor may take to become ready (default 900: a first start "

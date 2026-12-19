@@ -29,6 +29,10 @@ Live: engine checks that an allocating script raises the editor's private memory
 shows in the health signal (a slow task as slowTask); an editor past --max-private-gb is killed (memory_limit,
 exit 2) during the script, during start-up and in --commandlet; a game thread blocked longer than --max-stall is
 killed (stalled, exit 2); an ordinary script, a slow task and an awaiting script longer than --max-stall are not.
+
+Paths in --args (in the --commandlet checks): run from another folder (with a relative --project), a relative path
+resolves in the engine's Binaries folder (the working directory) and an absolute one with spaces arrives intact; the
+--args help and relative --project handling are checked with no editor (in --scan-only).
 """
 
 import argparse
@@ -74,6 +78,13 @@ SCRIPTS = {
         "import vibeue\n"
         "vibeue.report({'step': 'quitting'})\n"
         "unreal.SystemLibrary.quit_editor()\n"),
+    # Where paths in --args resolve: the working directory, the launch folder, and which of the given paths exist.
+    "paths.py": (
+        "import os\n"
+        "import vibeue\n"
+        "a = vibeue.run_args()\n"
+        "{'cwd': os.getcwd(), 'launch_dir': unreal.Paths.launch_dir(), 'args': a,\n"
+        " 'exists': {k: os.path.isfile(v) for k, v in a.items()}}\n"),
     "cmdlet_ok.py": (
         "import os\n"
         "import vibeue\n"
@@ -235,9 +246,10 @@ def check(name, expected, actual):
     sys.stdout.flush()
 
 
-def run(project, script, extra, folder):
-    cmd = [sys.executable, "-I", RUNNER, "--project", project, "--script", os.path.join(folder, script)] + extra
-    proc = subprocess.run(cmd, capture_output=True, timeout=1800)
+def run(project, script, extra, folder, cwd=None):
+    cmd = [sys.executable, "-I", RUNNER, "--project", os.path.abspath(project),
+           "--script", os.path.join(folder, script)] + extra
+    proc = subprocess.run(cmd, capture_output=True, timeout=1800, cwd=cwd)
     lines = [line for line in proc.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
     try:
         result = json.loads(lines[-1])
@@ -777,6 +789,8 @@ def commandlet_checks(project, priority, folder):
           ("ValueError" in error and "inner" in error, "commandlet_entry" in error))
     check("commandlet raise: report kept", {"step": "before the error"}, raised.get("report"))
 
+    args_path_checks(project, common, folder)
+
     code, hung = run(project, "hang.py", common + ["--start-timeout", "120", "--timeout", "20"], folder)
     check("commandlet hang: exit code", 2, code)
     check("commandlet hang: process killed", False, vibeue_client.pid_alive(hung.get("pid")))
@@ -787,6 +801,82 @@ def commandlet_checks(project, priority, folder):
     save_checks(project, common, folder, "commandlet save (read-only)", "readonly")
     if os.name == "nt":
         save_checks(project, common, folder, "commandlet save (file held open without sharing)", "lock")
+
+
+def args_relative_project_check():
+    """run() resolves a relative --project before launching the child with another cwd (no editor)."""
+    parent = tempfile.mkdtemp(prefix="relproj-")
+    other = tempfile.mkdtemp(prefix="relcwd-")
+    old_cwd = os.getcwd()
+    real_run = subprocess.run
+    seen = []
+
+    class FakeProc(object):
+        returncode = 0
+        stdout = b'{"status": "ok"}\n'
+        stderr = b""
+
+    def fake_run(cmd, **kwargs):
+        seen.append((cmd, kwargs.get("cwd")))
+        return FakeProc()
+
+    try:
+        with open(os.path.join(parent, "Host.uproject"), "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        os.chdir(parent)
+        expected = os.path.abspath("Host.uproject")
+        subprocess.run = fake_run
+        run("Host.uproject", "paths.py", [], parent, cwd=other)
+        cmd, cwd = seen[0]
+        got_project = cmd[cmd.index("--project") + 1]
+        check("args paths: run() resolves a relative --project before launching with another cwd",
+              (True, expected, other), (os.path.isabs(got_project), got_project, cwd))
+    finally:
+        subprocess.run = real_run
+        os.chdir(old_cwd)
+        shutil.rmtree(parent, ignore_errors=True)
+        shutil.rmtree(other, ignore_errors=True)
+
+
+def args_help_checks():
+    """The --args help says paths must be absolute and why (no editor)."""
+    proc = subprocess.run([sys.executable, "-I", RUNNER, "--help"], capture_output=True, timeout=120)
+    text = " ".join(proc.stdout.decode("utf-8", "replace").split())
+    check("args help: --args tells to pass absolute paths and names the working directory", (0, True, True),
+          (proc.returncode, "Make paths absolute" in text, "working directory is the engine's Binaries folder" in text))
+    args_relative_project_check()
+
+
+def args_path_checks(project, common, folder):
+    """Relative vs absolute paths in --args (and a relative --project), run from another folder, with spaces."""
+    caller = tempfile.mkdtemp(prefix="args caller ")
+    abs_project = os.path.abspath(project)
+    old_cwd = os.getcwd()
+    try:
+        os.makedirs(os.path.join(caller, "sub dir"))
+        data = os.path.join(caller, "sub dir", "data file.txt")
+        with open(data, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        os.chdir(os.path.dirname(abs_project))
+        rel_project = os.path.basename(abs_project)
+        code, out = run(rel_project, "paths.py", common + ["--timeout", "300", "--args", "rel=sub dir/data file.txt",
+                                                           "abs=" + data], folder, cwd=caller)
+        result = out.get("result") or {}
+        cwd = os.path.normcase(os.path.normpath(result.get("cwd") or ""))
+        launch = os.path.normcase(os.path.normpath(result.get("launch_dir") or ""))
+        check("args paths: the values arrive as given (spaces kept)", {"rel": "sub dir/data file.txt", "abs": data},
+              result.get("args"))
+        check("args paths engine: the working directory is the engine's Binaries folder, not the caller's or the run's",
+              (0, True, False), (code, cwd.endswith(os.path.normcase(os.path.join("Engine", "Binaries", "Win64")))
+                                 if os.name == "nt" else "binaries" in cwd.lower(),
+                                 cwd == os.path.normcase(os.path.normpath(caller))))
+        check("args paths engine: Paths.launch_dir() is the run folder",
+              os.path.normcase(os.path.normpath(out.get("run_dir") or "?")), launch)
+        check("args paths engine: the relative path is not found there, the absolute one is",
+              {"rel": False, "abs": True}, result.get("exists"))
+    finally:
+        os.chdir(old_cwd)
+        shutil.rmtree(caller, ignore_errors=True)
 
 
 def main():
@@ -805,6 +895,7 @@ def main():
     if not args.project and not args.scan_only:
         parser.error("--project is required (except with --scan-only)")
     common = ["--priority", args.priority, "--rhi", args.rhi]
+    args_help_checks()
     folder = tempfile.mkdtemp(prefix="isolated_runner_test_")
     for name, text in SCRIPTS.items():
         with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:

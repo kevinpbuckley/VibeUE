@@ -231,6 +231,10 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   editor crashed or exited during the script (log and `Crashes/` copied into the run folder), 4 it could not start,
   64 usage.
   A script that calls `quit_editor()` itself counts as ok when the editor exits cleanly.
+- **Pass absolute paths in `--args`.** The values arrive as given, and the engine makes its own Binaries folder
+  (`Engine/Binaries/Win64`) the working directory at start-up, so `--args data=in/x.json` looks for
+  `Engine/Binaries/Win64/in/x.json`, not in your folder. `--script` is made absolute by the runner;
+  `unreal.Paths.launch_dir()` is the run folder.
 - **Resource limits (opt-in).** `--timeout` alone lets a script that leaks memory grow the editor until the machine
   pages, and a hung script hold it for the whole timeout. `--max-private-gb GB` kills the editor (only its own
   process tree) when its private memory (commit charge) goes above GB, from launch until the script returns
