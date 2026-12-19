@@ -255,6 +255,14 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   exits by itself; a hang is killed at `--start-timeout + --timeout`. Measured on a 11k-asset game project beside
   its open GUI editor: 16-19 s for a whole run (warm), 134 s on the first cold start. Use it for read-only audits
   and batch asset work: it does not depend on a shared editor that another agent may close mid-run.
+  `--commandlet --rhi offscreen` passes `-AllowCommandletRendering -RenderOffscreen` instead of `-nullrhi`: the
+  commandlet gets a renderer, so a check that refuses without one (compiling a material:
+  `MaterialEditingLibrary.recompile_material`, `get_statistics`, which otherwise raise "this editor has no
+  renderer") runs there; still no editor loop, PIE, viewport or MCP, and it uses the GPU. `rhi` in the JSON line
+  is the selected RHI mode (a `-nullrhi` or similar switch in `--extra` overrides it). Before this, `--rhi` was
+  ignored with `--commandlet` (always `-nullrhi`): a caller that passed `--commandlet --rhi offscreen` now gets
+  the GPU and a slower run. On a blank 5.9 host such a run took 367 s on its first, cold start and 25-73 s after
+  that, against 9-21 s for a `-nullrhi` commandlet run.
 - **No pip install per run.** A new UserDir used to re-run the engine's pip install (250-400 MB each; 28.5 GB
   after a day of agents). UE 5.9 has no `-NoPipInstall` switch: the runner passes
   `-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup=False` and points

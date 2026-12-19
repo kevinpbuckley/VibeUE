@@ -14,7 +14,9 @@ pip install (no Intermediate/PipInstall in its UserDir, the shared pip folder un
 its traceback (exit 1); a hung editor is killed at --timeout with its log kept (exit 2); two runs at once get
 different ports; a script that quits the editor itself counts as ok. Then --commandlet (also alone with
 --commandlet-only): the result, --args and report come back with VibeUE's toolsets registered and exec_tool working,
-a raise returns only the script's traceback, a hang is killed, --map is a usage error.
+a raise returns only the script's traceback, a hang is killed, --map is a usage error; a renderer check (a material's
+statistics) is refused under the default -nullrhi and works with --rhi offscreen (-AllowCommandletRendering), and the
+--rhi defaults and switches are checked first on fakes, with no editor (in --scan-only).
 
 Save failures: a script that saves a read-only (or, in --commandlet on Windows, locked) asset without checking the
 bool still exits 0, and "save_failures" lists the engine's LogSavePackage lines for it, from the script's own part of
@@ -152,6 +154,16 @@ SCRIPTS = {
         "        busy(1)\n"
         "        task.enter_progress_frame(1)\n"
         "    out['slow_task'] = health()\n"
+        "out\n"),
+    # Whether this process can render: a material's statistics need a renderer (they raise without one).
+    "rhi_probe.py": (
+        "out = {}\n"
+        "try:\n"
+        "    stats = unreal.MaterialEditingLibrary.get_statistics(\n"
+        "        unreal.load_asset('/Engine/EngineMaterials/WorldGridMaterial'))\n"
+        "    out['instructions'] = stats.num_pixel_shader_instructions\n"
+        "except Exception as exc:\n"
+        "    out['error'] = str(exc)\n"
         "out\n"),
     # 25 s of game-thread work inside a slow task that makes progress every second.
     "slowtask.py": (
@@ -731,6 +743,89 @@ def stall_limit_checks(project, common, folder):
               (code, out.get("status"), out.get("result")))
 
 
+def rhi_unit_checks():
+    """--rhi: the default per mode and the switches launch() passes, on a fake process (no editor)."""
+    import run_isolated_editor as runner
+    project = os.path.join(HERE, "Host.uproject")
+    cases = ((["--commandlet"], "null", ["-nullrhi"]),
+             (["--commandlet", "--rhi", "null"], "null", ["-nullrhi"]),
+             (["--commandlet", "--rhi", "offscreen"], "offscreen", ["-AllowCommandletRendering", "-RenderOffscreen"]),
+             ([], "offscreen", ["-RenderOffscreen"]),
+             (["--rhi", "null"], "null", ["-nullrhi"]))
+    launched = []
+
+    class Proc(object):
+        pid = 0x7FFFFFF0
+
+        def __init__(self, command, **kwargs):
+            launched.append(command)
+
+        def poll(self):
+            return 0
+
+    class Lock(object):
+        port = 1
+
+        def note_editor(self, pid):
+            pass
+
+        def release(self):
+            pass
+
+    folder = tempfile.mkdtemp(prefix="rhi-")
+    real = runner.subprocess.Popen, runner.choose_port
+    runner.subprocess.Popen, runner.choose_port = Proc, lambda *args: Lock()
+    try:
+        for extra, mode, switches in cases:
+            label = " ".join(extra) or "editor default"
+            try:
+                runs = os.path.join(folder, str(len(os.listdir(folder))))
+                args = runner.parse_args(["--project", project, "--exec", "1", "--runs-dir", runs] + extra)
+                run = runner.Run(args, project, folder)
+                del launched[:]
+                try:
+                    run.launch()
+                finally:
+                    run.cleanup()          # stops the watcher, releases the pip and port locks
+                command = launched[0] if isinstance(launched[0], list) else launched[0].split()
+                renderer = [a for a in command if a.lower() in ("-nullrhi", "-renderoffscreen",
+                                                                "-allowcommandletrendering")]
+                got = (args.rhi, run.out.get("rhi"), renderer)
+            except Exception as exc:
+                got = "raised {}: {}".format(type(exc).__name__, exc)
+            check("rhi: {}: mode and renderer switches".format(label), (mode, mode, switches), got)
+    finally:
+        runner.subprocess.Popen, runner.choose_port = real
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def commandlet_rhi_checks(project, common, folder):
+    """A check that needs a renderer: refused in the default commandlet (-nullrhi), run with --rhi offscreen."""
+    def switches(out):
+        try:
+            with open(os.path.join(out.get("run_dir", ""), "command.txt"), encoding="utf-8") as handle:
+                words = handle.read().split()
+        except OSError:
+            return None
+        return [w for w in words if w.lower() in ("-nullrhi", "-renderoffscreen", "-allowcommandletrendering")]
+
+    code, plain = run(project, "rhi_probe.py", common + ["--timeout", "300"], folder)
+    result = plain.get("result") or {}
+    check("commandlet rhi engine: by default (-nullrhi) a material's statistics raise 'no renderer'",
+          (0, True, None), (code, "no renderer" in (result.get("error") or ""), result.get("instructions")))
+    check("commandlet rhi: the default passes -nullrhi only", ["-nullrhi"], switches(plain))
+    code, lit = run(project, "rhi_probe.py", common + ["--rhi", "offscreen", "--timeout", "300"], folder)
+    result = lit.get("result") or {}
+    check("commandlet rhi: with --rhi offscreen the statistics come back (instructions > 0), no error",
+          (0, True, None), (code, (result.get("instructions") or 0) > 0, result.get("error")))
+    check("commandlet rhi: --rhi offscreen passes -AllowCommandletRendering -RenderOffscreen, no -nullrhi",
+          ["-AllowCommandletRendering", "-RenderOffscreen"], switches(lit))
+    check("commandlet rhi: the JSON line names the selected RHI mode", ("null", "offscreen"),
+          (plain.get("rhi"), lit.get("rhi")))
+    print("     offscreen commandlet: {} pixel shader instructions, {} s".format(
+        result.get("instructions"), (lit.get("timings") or {}).get("total_s")))
+
+
 def save_checks(project, extra, folder, label, block):
     """An unchecked failed save: exit 0 with the failure listed; --strict-saves fails the run; a clean save lists
     none."""
@@ -784,6 +879,8 @@ def commandlet_checks(project, priority, folder):
     code, _ = run(project, "ok.py", common + ["--map", "/Game/Nothing"], folder)
     check("commandlet --map: usage error", 64, code)
 
+    commandlet_rhi_checks(project, common, folder)
+
     save_checks(project, common, folder, "commandlet save (read-only)", "readonly")
     if os.name == "nt":
         save_checks(project, common, folder, "commandlet save (file held open without sharing)", "lock")
@@ -817,6 +914,7 @@ def main():
         failed = RESULTS.count(False)
         print("{} passed, {} failed".format(RESULTS.count(True), failed))
         return 1 if failed else 0
+    rhi_unit_checks()
     if args.scan_only or args.commandlet_only:
         if args.commandlet_only:
             commandlet_checks(args.project, args.priority, folder)

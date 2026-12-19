@@ -54,6 +54,11 @@ expression is the result, vibeue.run_args() / vibeue.report()) and exits by itse
 the editor loop is not: no PIE, no viewport or scene capture, no MCP, and `await` does not let frames pass.
 Use it for read-only audits and batch asset work; it does not depend on an editor that someone else may close.
 The JSON line carries "mode": "commandlet", "port": null.
+--commandlet --rhi offscreen passes -AllowCommandletRendering -RenderOffscreen instead of -nullrhi: the commandlet
+then has a renderer (FApp::CanEverRender), so calls that refuse to run without one, such as compiling a material
+(MaterialEditingLibrary.recompile_material, get_statistics), work there. It is still a commandlet: no editor loop,
+PIE, viewport or MCP. It uses the GPU, as an offscreen editor does. "rhi" in the JSON line is the selected RHI mode
+(a -nullrhi or similar switch in --extra overrides it).
 
 Resource limits (opt-in; without them a run waits up to --timeout whatever the editor does). Once a second the
 runner reads the editor process and kills it (its process tree, as at --timeout) when:
@@ -387,6 +392,14 @@ def stall_seconds(sample, max_stall, pid, age_s, script_s):
     return stall if stall >= max_stall else None
 
 
+def rhi_flags(rhi, commandlet):
+    """The editor's renderer switches for --rhi. A commandlet renders only with -AllowCommandletRendering
+    (LaunchEngineLoop.cpp reads it into GAllowCommandletRendering; FApp::CanEverRender needs it in a commandlet)."""
+    if rhi == "null":
+        return ["-nullrhi"]
+    return ["-AllowCommandletRendering", "-RenderOffscreen"] if commandlet else ["-RenderOffscreen"]
+
+
 def _priority_flags(priority):
     if os.name != "nt":
         return 0
@@ -574,7 +587,7 @@ class Run(object):
         self.watch_interval = 1.0
         self.watcher = None
         self.out = {"status": None, "exit_code": None, "result": None, "report": None, "error": "",
-                    "mode": "commandlet" if args.commandlet else "editor",
+                    "mode": "commandlet" if args.commandlet else "editor", "rhi": args.rhi,
                     "run_dir": self.run_dir, "log": self.log_path, "save_failures": None,
                     "report_path": None, "port": None,
                     "pid": None, "map": args.map or "", "userdir_kept": bool(args.keep_userdir),
@@ -623,7 +636,7 @@ class Run(object):
         _log("pip packages from {} ({}){}".format(
             pip_dir, pip_why, "; installing this run" if args.pip_install else ""))
         if args.commandlet:
-            # No editor loop, no MCP server, no rendering: the commandlet runs the entry script and exits.
+            # No editor loop, no MCP server, no rendering unless --rhi offscreen: it runs the entry script and exits.
             script_file = os.path.abspath(args.script) if args.script else os.path.join(self.run_dir, "script.py")
             if not args.script:
                 with open(script_file, "w", encoding="utf-8") as handle:
@@ -631,14 +644,13 @@ class Run(object):
             self.script_file = script_file
             cmd = [editor_cmd_exe(self.engine), self.uproject, "-run=pythonscript",
                    "-script={}".format(COMMANDLET_ENTRY), "-unattended", "-nosplash", "-NoLiveCoding",
-                   "-NoCompile", "-nullrhi"]
+                   "-NoCompile"] + rhi_flags(args.rhi, True)
         else:
             cmd = [editor_exe(self.engine), self.uproject]
             if args.map:
                 cmd.append(args.map)
-            cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile",
-                    "-nullrhi" if args.rhi == "null" else "-RenderOffscreen",
-                    "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port)]
+            cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile"] + rhi_flags(args.rhi, False) + [
+                "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port)]
         cmd += ["-UserDir={}".format(self.userdir), "-abslog={}".format(self.log_path),
                 "-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup={}".format(
                     "True" if args.pip_install else "False"),
@@ -1007,8 +1019,9 @@ def parse_args(argv):
     parser.add_argument("--port", default="auto", help="MCP port, or auto (default)")
     parser.add_argument("--port-range", default=DEFAULT_PORT_RANGE, help="where auto looks (default 8100-8999)")
     parser.add_argument("--avoid-ports", default="", help="comma-separated ports auto must not take (8000 never is)")
-    parser.add_argument("--rhi", choices=("offscreen", "null"), default="offscreen",
-                        help="offscreen = -RenderOffscreen (renders; default), null = -nullrhi (no GPU)")
+    parser.add_argument("--rhi", choices=("offscreen", "null"),
+                        help="offscreen = -RenderOffscreen (renders; the editor's default), null = -nullrhi (no GPU; "
+                             "the default with --commandlet, where offscreen adds -AllowCommandletRendering)")
     parser.add_argument("--sound", action="store_true", help="leave sound on (default -nosound)")
     parser.add_argument("--priority", choices=("normal", "below", "idle"), default="normal")
     parser.add_argument("--keep-userdir", action="store_true", help="keep <run>/UserDir (Saved, Intermediate)")
@@ -1032,8 +1045,11 @@ def parse_args(argv):
                              "with no slow task or modal dialog open (VibeUE health signal; status stalled, exit 2)")
     parser.add_argument("--commandlet", action="store_true",
                         help="run the script in UnrealEditor-Cmd -run=pythonscript instead of a full editor: no MCP "
-                             "server, no rendering, no editor tick; same script contract and output")
+                             "server, no editor tick, no rendering unless --rhi offscreen; same script contract and "
+                             "output")
     args = parser.parse_args(argv)
+    if args.rhi is None:
+        args.rhi = "null" if args.commandlet else "offscreen"
     for flag, value in (("--max-private-gb", args.max_private_gb), ("--max-stall", args.max_stall)):
         if value is not None and not (math.isfinite(value) and value > 0):
             parser.error("{} takes a number above 0".format(flag))
