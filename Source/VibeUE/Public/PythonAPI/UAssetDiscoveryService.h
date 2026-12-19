@@ -30,6 +30,97 @@ struct FFreshMeshImportResult
 	FString ErrorMessage;
 };
 
+/** One asset an ImportAssetWithOptions call created or replaced, with the settings it ended with */
+USTRUCT(BlueprintType)
+struct FVibeUEImportedAsset
+{
+	GENERATED_BODY()
+
+	/** Object path (/Game/Props/SM_Crate.SM_Crate) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Path;
+
+	/** Class name: StaticMesh, SkeletalMesh, Texture2D, MaterialInstanceConstant, Skeleton, PhysicsAsset, ... */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString AssetClass;
+
+	/**
+	 * Effective settings read from the asset after the import and the asset overrides, as "Name=Value". A static
+	 * mesh: LODs (source LODs), Nanite, LODGroup, RecomputeNormals (LOD 0), Materials. A skeletal mesh: LODs, Nanite,
+	 * RecomputeNormals (LOD 0), Skeleton, PhysicsAsset, Materials. A texture: SRGB, CompressionSettings, LODGroup,
+	 * FlipGreenChannel. A material instance: Parent. Other classes: none.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> Settings;
+};
+
+/** Result of ImportAssetWithOptions */
+USTRUCT(BlueprintType)
+struct FVibeUEImportReport
+{
+	GENERATED_BODY()
+
+	/**
+	 * True when the import ran, its main asset is in DestinationFolder, every matched asset override applied and
+	 * every asset in Assets was saved. Unmatched asset overrides (UnmatchedAssetOverrides) do not prevent success.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bSuccess = false;
+
+	/** The asset the file is (the mesh over its materials, skeleton and physics asset), as ImportAsset returns it */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString MainAsset;
+
+	/** "Interchange", "TextureFactory" (images: the same path ImportAsset takes) or "Factory" (a legacy importer) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString Importer;
+
+	/**
+	 * Every asset in DestinationFolder the import created or replaced, also on a failure after the import
+	 * (IMPORT_FAILED, OVERRIDE_FAILED, SAVE_FAILED)
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FVibeUEImportedAsset> Assets;
+
+	/**
+	 * Objects the importer reported whose package (after redirectors) is outside DestinationFolder: excluded from
+	 * Assets and from this call's overrides and saves. The importer itself may still have changed them.
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> OutsideAssets;
+
+	/** Each pipeline override as set, read back: "<pipeline>.<path>=<value>" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> AppliedPipelineOverrides;
+
+	/** Each asset override as set, read back from the asset: "<asset object path>:<path>=<value>" */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> AppliedAssetOverrides;
+
+	/** Asset overrides whose class matched none of the imported assets (not an error) */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	TArray<FString> UnmatchedAssetOverrides;
+
+	/** True when every asset in Assets was saved */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	bool bSaved = false;
+
+	/**
+	 * Empty on success, else INVALID_ARGUMENTS, REFUSED, BAD_OVERRIDE or NOT_INTERCHANGE (refused: nothing was
+	 * imported), or IMPORT_FAILED (including a main asset that is unresolved or outside DestinationFolder, and a
+	 * reported path in DestinationFolder that resolves to no object),
+	 * OVERRIDE_FAILED or SAVE_FAILED (Assets lists what the import made in DestinationFolder, and what the import
+	 * replaced stays changed in memory; saves run one asset at a time with no rollback, so on SAVE_FAILED assets
+	 * saved before the failing one are already on disk)
+	 */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ErrorCode;
+
+	/** Why the call refused or failed, naming the override, asset or file; empty on success */
+	UPROPERTY(BlueprintReadWrite, Category = "Assets")
+	FString ErrorMessage;
+};
+
 /**
  * Result of DeleteAssetUnattended.
  *
@@ -653,6 +744,70 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Assets")
 	static FString ExportTexture(const FString& AssetPath, const FString& ExportFilePath);
+
+	/**
+	 * ImportAsset with import options and a report: the same file routing, replacement and main-asset choice, plus
+	 * Interchange pipeline overrides set before the import, asset property overrides set after it, and the settings
+	 * every created asset ended with. Saves every created asset in DestinationFolder once the overrides are in, one
+	 * at a time, with no rollback if a later save fails.
+	 *
+	 * Pipeline overrides ("Path=Value") are set on a copy of the project's default Interchange pipeline stack for the
+	 * file (the stack an automated import uses), on every pipeline that has the property. Path is a dotted path of
+	 * C++ property names from the pipeline, through its sub-objects: "MeshPipeline.bBuildNanite=False",
+	 * "MeshPipeline.LodGroup=SmallProp", "CommonMeshesProperties.bRecomputeNormals=False",
+	 * "CommonMeshesProperties.bImportLods=False", "MaterialPipeline.TexturePipeline.bDetectNormalMapTexture=False".
+	 * Object references take soft references only (CommonSkeletalMeshesAndAnimationsProperties.Skeleton=/Game/...).
+	 * Images do not go through Interchange here (see ImportAsset), so pipeline overrides for an image are refused.
+	 *
+	 * Asset overrides ("Class:Path=Value") are set after the import on every imported asset of that class (or a
+	 * subclass), with PreEditChange / PostEditChangeProperty around the change, the notifications a Details panel
+	 * edit sends: a mesh rebuilds, and a texture re-validates its settings (TC_Masks, TC_Normalmap, TC_Alpha and HDR
+	 * compression turn SRGB off). Path names a property and, through structs, a member: "Texture2D:SRGB=False",
+	 * "Texture:CompressionSettings=TC_Masks", "SkeletalMesh:NaniteSettings.bEnabled=True" (Interchange's
+	 * bBuildNanite applies to static meshes only).
+	 *
+	 * DestinationFolder and every override are checked before anything is imported. A folder AssetTools would
+	 * rewrite or reject (characters it replaces, as in "/Game/Props(1)", or an unmounted root) is INVALID_ARGUMENTS.
+	 * Each property on an override's path must carry CPF_Edit, and the leaf and any struct on the way must not carry
+	 * CPF_EditConst (a flag rule, not full Details panel parity: EditCondition and customizations are not
+	 * evaluated). The leaf must be a bool, number, enum, name, string or soft object reference (asset overrides
+	 * also take hard object references); set a struct's members by a dotted path, not the whole struct. A leaf
+	 * holding instanced sub-objects is refused. The value must parse as the property's text form with no parser
+	 * message (the message is in ErrorMessage); checking an asset override's hard object reference may load the
+	 * referenced object. A refusal imports and saves nothing.
+	 *
+	 * Differences from ImportAsset beyond the options: an Interchange import that reports an error is IMPORT_FAILED
+	 * even when it produced assets (ImportAsset returns the main asset); a failure after the import leaves what it
+	 * replaced changed in memory; only assets whose package is in DestinationFolder are overridden and saved by
+	 * this call (OutsideAssets lists the rest, which the importer may still have changed). Where Interchange stores
+	 * the pipelines it ran in an asset's import data, a reimport uses those stored pipelines. Refused during Play In
+	 * Editor, like ImportAsset; a non-image file is refused (REFUSED) from inside a game-thread task.
+	 *
+	 * @param SourceFilePath    - Absolute path to the file on disk
+	 * @param DestinationFolder - Content Browser folder (e.g. "/Game/Props/Crate"), used unchanged; same-named
+	 *                            assets in it are replaced
+	 * @param AssetName         - Optional asset name; if empty, derived from the file name
+	 * @param PipelineOverrides - "Path=Value" entries for the Interchange pipelines; may be empty
+	 * @param AssetOverrides    - "Class:Path=Value" entries for the imported assets; may be empty
+	 * @return FVibeUEImportReport: bSuccess, MainAsset, Importer, Assets (path, class, settings), OutsideAssets, the
+	 *         overrides as applied, UnmatchedAssetOverrides, bSaved, ErrorCode, ErrorMessage
+	 *
+	 * Example:
+	 *   r = unreal.AssetDiscoveryService.import_asset_with_options(
+	 *       "C:/Art/crate.fbx", "/Game/Props/Crate", "SM_Crate",
+	 *       ["MeshPipeline.bBuildNanite=False", "MeshPipeline.LodGroup=SmallProp"], [])
+	 *   for a in r.assets:
+	 *       print(a.path, a.asset_class, list(a.settings))
+	 *   r = unreal.AssetDiscoveryService.import_asset_with_options(
+	 *       "C:/Art/T_Crate_ORM.png", "/Game/Props/Crate", "", [], ["Texture2D:CompressionSettings=TC_Masks"])
+	 */
+	UFUNCTION(BlueprintCallable, Category = "VibeUE|Assets")
+	static FVibeUEImportReport ImportAssetWithOptions(
+		const FString& SourceFilePath,
+		const FString& DestinationFolder,
+		const FString& AssetName,
+		const TArray<FString>& PipelineOverrides,
+		const TArray<FString>& AssetOverrides);
 
 	/**
 	 * A compact summary of a static or skeletal mesh: bounds, every LOD's triangles / vertices / screen size /
