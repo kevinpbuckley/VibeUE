@@ -100,6 +100,7 @@ import stat
 import struct
 import sys
 import time
+import zlib
 from typing import Any, Callable, Optional
 
 import unreal
@@ -3915,9 +3916,24 @@ _STAGE_PREFIX = ".vibeue-stage-"
 _SLOT_EXT = ".vibeue-tmp"   # no importer handles it: the auto-reimport of a /Game folder leaves the images alone
 
 
+_PNG_CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}    # PNG colour type -> channels: grey, RGB, grey + alpha, RGBA
+_PNG_CRITICAL = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
+_PNG_LENGTHS = {b"IHDR": 13, b"IEND": 0, b"pHYs": 9, b"gAMA": 4, b"sRGB": 1, b"cHRM": 32, b"tIME": 7}
+_INFLATE_STEP = 1 << 20
+
+
 def _png_complete(path):
-    """(width, height) when path holds one well-formed PNG, else None: the signature, IHDR first, at least one
-    IDAT, IEND last and at the very end."""
+    """(width, height) when path holds one complete PNG image, else None. Checked from the file's own bytes: the
+    signature; exactly one IHDR, first, with a width and height above 0, a colour type and bit depth PNG allows for
+    grey, RGB, grey + alpha or RGBA (the engine's PNG writer produces grey or RGBA, 8 or 16 bits:
+    PngImageWrapper.cpp; palette images are refused), and no interlacing; every chunk inside the file with a
+    matching CRC, a chunk type of four ASCII letters, the length the PNG specification fixes for IHDR, IEND, pHYs,
+    gAMA, sRGB, cHRM and tIME (PLTE: 1-256 entries of 3 bytes), and no critical chunk (first letter upper case)
+    other than IHDR, PLTE, IDAT and IEND; the IDAT
+    chunks one after another; an empty IEND last, at the very end; and the IDAT data one zlib stream that ends, with
+    nothing after it, and inflates to exactly height * (1 + bytes per row), every row starting with a filter type
+    0-4. Inflating works in 1 MB steps and stops as soon as it passes that size, so memory stays bounded and a
+    stream that inflates far beyond it costs no more than one step past it."""
     try:
         with open(path, "rb") as handle:
             data = handle.read()
@@ -3925,14 +3941,54 @@ def _png_complete(path):
         return None
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         return None
-    pos, kinds = 8, []
+    pos, kinds, idat, idat_ended = 8, [], [], False
     while pos + 12 <= len(data) and (not kinds or kinds[-1] != b"IEND"):
         length = int.from_bytes(data[pos:pos + 4], "big")
-        kinds.append(data[pos + 4:pos + 8])
-        pos += 12 + length
-    if pos != len(data) or not kinds or kinds[0] != b"IHDR" or kinds[-1] != b"IEND" or b"IDAT" not in kinds:
+        end = pos + 12 + length
+        kind = data[pos + 4:pos + 8]
+        if end > len(data) or zlib.crc32(data[pos + 4:end - 4]) != int.from_bytes(data[end - 4:end], "big"):
+            return None
+        if (kind == b"IHDR") != (not kinds) or not kind.isalpha():      # one IHDR, the first chunk; ASCII letters
+            return None
+        if not kind[0] & 0x20 and kind not in _PNG_CRITICAL or _PNG_LENGTHS.get(kind, length) != length:
+            return None
+        if kind == b"PLTE" and (not length or length % 3 or length > 768):
+            return None
+        if kind == b"IDAT":
+            if idat_ended:          # IDAT chunks must follow one another
+                return None
+            idat.append(data[pos + 8:end - 4])
+        elif idat:
+            idat_ended = True
+        kinds.append(kind)
+        pos = end
+    if pos != len(data) or not kinds or kinds[-1] != b"IEND" or not idat:
         return None
-    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    width, height, depth, colour, compression, filtering, interlace = struct.unpack(">IIBBBBB", data[16:29])
+    channels = _PNG_CHANNELS.get(colour)
+    if (width < 1 or height < 1 or channels is None or depth not in ((1, 2, 4, 8, 16) if colour == 0 else (8, 16))
+            or compression or filtering or interlace):
+        return None
+    stride = 1 + (width * channels * depth + 7) // 8
+    expected, got = stride * height, 0
+    inflater, rest = zlib.decompressobj(), b"".join(idat)
+    while True:
+        try:
+            out = inflater.decompress(rest, _INFLATE_STEP)
+        except zlib.error:
+            return None
+        filters = out[(-got) % stride::stride]      # the first byte of every row that starts in this piece
+        if filters and max(filters) > 4:
+            return None
+        got += len(out)
+        rest = inflater.unconsumed_tail
+        if got > expected:
+            return None
+        if not rest and (inflater.eof or len(out) < _INFLATE_STEP):
+            break
+    if not inflater.eof or inflater.unused_data or got != expected:
+        return None
+    return width, height
 
 
 def _decode_base64(data, who, error):

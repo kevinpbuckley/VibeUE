@@ -324,8 +324,10 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   ending `.vibeue-tmp` (no importer handles them, so a Content folder's auto-reimport ignores them; the engine still
   writes PNG). Targets naming a folder are refused with `IsADirectoryError` before anything runs.
   Each finished image is moved at once to a name the engine was
-  never given and checked there: a complete PNG (signature, IHDR first, image data, IEND at
-  the end) of the expected size (`capture_game`: any size, the tool chooses it). The checked images are moved onto
+  never given and checked there: a complete PNG (one IHDR first, consecutive IDATs, an empty IEND last, chunk types of
+  four ASCII letters, the fixed lengths of standard chunks, no unknown critical chunk,
+  CRCs, a zlib stream that inflates to exactly the image's
+  size) of the expected size (`capture_game`: any size, the tool chooses it). The checked images are moved onto
   their targets only at the very end, after the camera and settings are put back (`capture_poses`; best effort, as
   before: what cannot be put back is a logged warning) and after the render target, readback and actor removal
   succeeded. What holds:

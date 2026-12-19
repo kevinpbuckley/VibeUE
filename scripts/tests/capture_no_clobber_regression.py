@@ -44,6 +44,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import types
 import zlib
 
@@ -59,6 +60,48 @@ STAGE = ".vibeue-stage-"
 
 def _png_no_idat(width, height):
     return SIGNATURE + ihdr(width, height) + chunk(b"IEND", b"")
+
+
+def _png_bad_crc(width, height):
+    data = bytearray(png(width, height, "bad crc"))
+    data[data.find(b"IDAT") + 8] ^= 0xFF            # one byte of the compressed data: the CRC no longer matches
+    return bytes(data)
+
+
+def _png_bad_text_crc(width, height):
+    data = bytearray(png(width, height, "bad text crc"))
+    at = data.find(b"tEXt")
+    length = struct.unpack(">I", bytes(data[at - 4:at]))[0]
+    data[at + 4 + length] ^= 0xFF                   # the first byte of the tEXt chunk's CRC
+    return bytes(data)
+
+
+def _png_dup_ihdr(width, height):
+    """A second IHDR (128 x 128) right after the first: one decoder could read a 128 x 128 image."""
+    good = png(width, height, "dup ihdr")
+    return good[:33] + ihdr(128, 128) + good[33:]
+
+
+def _png_idat_split_by_text(width, height):
+    """The image data in two IDAT chunks with a tEXt chunk between them (IDATs must be consecutive)."""
+    data = zlib.compress(b"".join(b"\x00" + b"\x80" * (width * 3) for _ in range(height)))
+    return (SIGNATURE + ihdr(width, height) + chunk(b"IDAT", data[:5]) + chunk(b"tEXt", b"k\x00v")
+            + chunk(b"IDAT", data[5:]) + chunk(b"IEND", b""))
+
+
+def _png_unknown_critical(width, height):
+    good = png(width, height, "critical")
+    return good[:33] + chunk(b"ABCD", b"X") + good[33:]
+
+
+def _png_iend_data(width, height):
+    return png(width, height, "iend")[:-12] + chunk(b"IEND", b"x")
+
+
+def _png_with(width, height, kind, body):
+    """A good PNG with one more chunk (correct CRC) right after IHDR."""
+    good = png(width, height, "with " + repr(kind))
+    return good[:33] + chunk(kind, body) + good[33:]
 
 
 def _png_fake_ihdr(width, height):
@@ -406,7 +449,13 @@ def _install(vibeue, pie=True, shot_timeout=0.2):
             return {"image": {"data": base64.b64encode(png(width, height, "buffer " + args["mode"])).decode()}}
         if tool == "CaptureGameViewport":
             data = {"not_png": b"GIF89a this is not a png", "no_idat": _png_no_idat(40, 20),
-                    "ihdr_late": _png_ihdr_not_first(40, 20)}.get(mode, png(40, 20, "game"))
+                    "bad_crc": _png_bad_crc(40, 20), "ihdr_late": _png_ihdr_not_first(40, 20),
+                    "zero_idat": png(40, 20, "zero idat", idat=b""),
+                    "short_idat": png(40, 20, "short", idat=zlib.compress(b"abc")),
+                    "dup_ihdr": _png_dup_ihdr(8, 8), "idat_text": _png_idat_split_by_text(8, 8),
+                    "critical": _png_unknown_critical(8, 8),
+                    "iend_data": _png_iend_data(8, 8), "bad_type": _png_with(8, 8, b"a\x00AA", b"x"),
+                    "bad_phys": _png_with(8, 8, b"pHYs", b"x")}.get(mode, png(40, 20, "game"))
             if ENGINE.chdir_to:
                 os.chdir(ENGINE.chdir_to)
             return {"image": {"data": base64.b64encode(data).decode()}}
@@ -885,8 +934,13 @@ async def game_cases(vibeue, root):
         case.check("replaces an existing PNG and returns the path", (None, target, "game", ["hud.png"]),
                    (error_text(exc), result, marker(target), listing(folder)))
 
-    for mode, words in (("not_png", "not a PNG"), ("no_idat", "no image data"),
-                        ("ihdr_late", "IHDR not the first chunk"), ("bad_b64", "malformed base64")):
+    for mode, words in (("not_png", "not a PNG"), ("no_idat", "no image data"), ("bad_crc", "a bad CRC"),
+                        ("ihdr_late", "IHDR not the first chunk"), ("bad_b64", "malformed base64"),
+                        ("zero_idat", "an IDAT of zero bytes"), ("short_idat", "an IDAT too short for the size"),
+                        ("dup_ihdr", "a second IHDR claiming 128x128 in an 8x8 PNG"),
+                        ("idat_text", "the IDAT split by a tEXt chunk"), ("critical", "an unknown critical chunk"),
+                        ("iend_data", "an IEND that holds data"),
+                        ("bad_type", "a chunk type b'a\\x00AA'"), ("bad_phys", "a pHYs chunk of 1 byte")):
         with R.case("7 capture_game, " + words, "RuntimeError, the old PNG keeps its bytes, nothing else left") as case:
             ENGINE.reset()
             _install(vibeue)
@@ -1089,17 +1143,55 @@ PNG_CASES = [
      _png_bytes(ihdr(8, 4), [zlib.compress(_raw(8, 4, 3))[a:b] for a, b in ((0, 5), (5, 9), (9, None))]), (8, 4)),
     ("image data that inflates past 1 MB", png(700, 600, "big"), (700, 600)),
     ("bytes after IEND", png(8, 4) + b"\x00" * 16, None),
+    ("a bad CRC", _png_bad_crc(8, 4), None),
+    ("a bad CRC on a chunk that is not image data", _png_bad_text_crc(8, 4), None),
     ("a first chunk laid out like IHDR but of another kind", _png_fake_ihdr(8, 4), None),
+    ("a second IHDR claiming 128x128 in an 8x8 PNG", _png_dup_ihdr(8, 8), None),
+    ("the IDAT split by a tEXt chunk", _png_idat_split_by_text(8, 8), None),
+    ("an unknown critical chunk", _png_unknown_critical(8, 8), None),
+    ("an IEND that holds data", _png_iend_data(8, 8), None),
     ("a suggested palette (PLTE) in an RGB image", png(8, 4)[:33] + chunk(b"PLTE", b"\x00\x00\x00") + png(8, 4)[33:],
      (8, 4)),
+    ("a chunk type b'a\\x00AA' (not four ASCII letters)", _png_with(8, 4, b"a\x00AA", b"x"), None),
+    ("a chunk type b'tEX1'", _png_with(8, 4, b"tEX1", b"x"), None),
+    ("a pHYs chunk of 1 byte", _png_with(8, 4, b"pHYs", b"x"), None),
+    ("a gAMA chunk of 5 bytes", _png_with(8, 4, b"gAMA", b"\x00" * 5), None),
+    ("an sRGB chunk of 0 bytes", _png_with(8, 4, b"sRGB", b""), None),
+    ("a cHRM chunk of 31 bytes", _png_with(8, 4, b"cHRM", b"\x00" * 31), None),
+    ("a tIME chunk of 8 bytes", _png_with(8, 4, b"tIME", b"\x00" * 8), None),
+    ("a PLTE of 4 bytes", _png_with(8, 4, b"PLTE", b"\x00" * 4), None),
+    ("a PLTE of 257 entries", _png_with(8, 4, b"PLTE", b"\x00" * 771), None),
     ("pHYs 9, gAMA 4, sRGB 1, cHRM 32 and tIME 7 bytes, as the PNG specification fixes them",
      png(8, 4)[:33] + b"".join(chunk(k, b"\x00" * n) for k, n in ((b"pHYs", 9), (b"gAMA", 4), (b"sRGB", 1),
                                                                    (b"cHRM", 32), (b"tIME", 7))) + png(8, 4)[33:],
      (8, 4)),
+    ("a zlib stream without its checksum", png(8, 4, idat=zlib.compress(_raw(8, 4, 3))[:-4]), None),
     ("IHDR not the first chunk", _png_ihdr_not_first(8, 4), None),
     ("no IDAT", _png_no_idat(8, 4), None),
+    ("an IDAT of zero bytes", png(8, 4, idat=b""), None),
+    ("an IDAT of garbage", png(8, 4, idat=b"this is not a zlib stream"), None),
+    ("a tiny valid zlib stream", png(8, 4, idat=zlib.compress(b"abc")), None),
+    ("a zlib stream one byte longer than the size needs", png(8, 4, idat=zlib.compress(_raw(8, 4, 3) + b"\x00")),
+     None),
+    ("a truncated zlib stream", png(8, 4, idat=zlib.compress(_raw(8, 4, 3))[:-6]), None),
+    ("data after the zlib stream", png(8, 4, idat=zlib.compress(_raw(8, 4, 3)) + b"\x00\x00"), None),
+    ("a row with filter type 5", png(8, 4, idat=zlib.compress(_raw(8, 4, 3, filter_byte=5))), None),
+    ("width 0", png(8, 4, header=ihdr(0, 4), idat=zlib.compress(b"\x00" * 4)), None),
+    ("height 0", png(8, 4, header=ihdr(8, 0), idat=zlib.compress(b"")), None),
+    ("a palette image", png(8, 4, header=ihdr(8, 4, 8, 3), idat=zlib.compress(_raw(8, 4, 1))), None),
+    ("an interlaced image", png(8, 4, header=ihdr(8, 4, 8, 2, 1), idat=zlib.compress(_raw(8, 4, 3))), None),
+    ("RGB at 4 bits, which PNG does not allow", png(8, 4, header=ihdr(8, 4, 4, 2),
+                                                    idat=zlib.compress(_raw(4, 4, 3))), None),
+    ("a header claiming 100000 x 100000 over a small stream",
+     png(8, 4, header=ihdr(100000, 100000), idat=zlib.compress(b"\x00" * 1000)), None),
     ("a file cut short", png(8, 4)[:-5], None),
 ]
+
+
+def _zlib_bomb(megabytes):
+    packer = zlib.compressobj(9)
+    zeros = b"\x00" * (1 << 20)
+    return b"".join(packer.compress(zeros) for _ in range(megabytes)) + packer.flush()
 
 
 def png_cases(vibeue, root):
@@ -1111,7 +1203,20 @@ def png_cases(vibeue, root):
             with open(path, "wb") as handle:
                 handle.write(data)
             case.check(label, expected, vibeue._png_complete(path))
-
+    with R.case("10 _png_complete, 200 MB of zeros under an 8x4 header", "refused",
+                "Python memory peaks under 32 MB while checking it") as case:
+        path = os.path.join(folder, "bomb.png")
+        with open(path, "wb") as handle:
+            handle.write(png(8, 4, "bomb", idat=_zlib_bomb(200)))
+        tracemalloc.start()
+        try:
+            got = vibeue._png_complete(path)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        case.check("refused", None, got)
+        case.check("Python memory peaks under 32 MB while checking it", True, peak < 32 << 20)
+        R.details[case.name("Python memory peaks under 32 MB while checking it")]["peak_bytes"] = peak
 
 
 # --- 11. the stage and the private helpers ------------------------------------------------------------------------
