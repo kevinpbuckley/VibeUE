@@ -1181,6 +1181,9 @@ public:
 	 *        the same as the editor's New Landscape tool in a WP world. Fails with
 	 *        an error if the current level is not World Partition. Heightmap import
 	 *        and all edit operations work across the proxies transparently.
+	 *        0 is this service's value for one actor, not an engine grid size; a split
+	 *        takes the editor's 1 to 16 components per proxy per axis (up to 256 per
+	 *        proxy). Fails, creating nothing, below 0 or above 16.
 	 * @return Create result with actor label
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category ="VibeUE|Landscape")
@@ -2302,7 +2305,10 @@ public:
 	 * Fails, changing nothing (ErrorMessage says why), when the new sizes are invalid, while any World Partition
 	 * streaming proxy of the landscape is unloaded, or when the landscape is split into World Partition streaming
 	 * proxies but the current level is not partitioned. A landscape split into World Partition streaming proxies
-	 * stays split, with grid cells of about the same size; one that is not stays one actor.
+	 * stays split, one that is not stays one actor. The new grid keeps cells of about the same size where it can
+	 * (best effort): the old cell size divided by the new component size, rounded, then at least 1 and at most
+	 * 16 components per proxy per axis (up to 256 per proxy, the editor's limit). When the limit lowers it, the
+	 * cells are smaller than before and a warning is logged with both values.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape to resize
 	 * @param NewComponentCountX - New number of components in X
