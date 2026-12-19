@@ -626,7 +626,7 @@ class Run(object):
             # No editor loop, no MCP server, no rendering: the commandlet runs the entry script and exits.
             script_file = os.path.abspath(args.script) if args.script else os.path.join(self.run_dir, "script.py")
             if not args.script:
-                with open(script_file, "w", encoding="utf-8") as handle:
+                with open(script_file, "w", encoding="utf-8", newline="") as handle:
                     handle.write(self._script_source())
             self.script_file = script_file
             cmd = [editor_cmd_exe(self.engine), self.uproject, "-run=pythonscript",

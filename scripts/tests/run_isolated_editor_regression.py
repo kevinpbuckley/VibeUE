@@ -262,8 +262,65 @@ def folder_state(path):
     return count, size
 
 
+def commandlet_crlf_unit_checks():
+    """--commandlet --exec writes the inline script with newline='' so CRLF does not become \r\r\n on Windows."""
+    import run_isolated_editor as runner
+    source = "x = 1\r\nraise ValueError('crlf line 2')\r\n"
+
+    class Proc(object):
+        pid = 0x7FFFFFF1
+
+        def __init__(self, command, **kwargs):
+            pass
+
+        def poll(self):
+            return 0
+
+    folder = tempfile.mkdtemp(prefix="crlf-")
+    real_popen = runner.subprocess.Popen
+    runner.subprocess.Popen = Proc
+    try:
+        args = runner.parse_args(["--project", os.path.join(folder, "Host.uproject"),
+                                  "--commandlet", "--exec", source, "--runs-dir", os.path.join(folder, "runs")])
+        run_obj = runner.Run(args, os.path.join(folder, "Host.uproject"), folder)
+        try:
+            run_obj.launch()
+            with open(run_obj.script_file, "rb") as handle:
+                raw = handle.read()
+        finally:
+            run_obj.cleanup()
+        check("commandlet --exec CRLF: inline script keeps single CRLF (no \\r\\r\\n)",
+              source.encode("utf-8"), raw)
+    except Exception as exc:
+        check("commandlet --exec CRLF: inline script keeps single CRLF (no \\r\\r\\n)",
+              source.encode("utf-8"), "raised {}: {}".format(type(exc).__name__, exc))
+    finally:
+        runner.subprocess.Popen = real_popen
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def commandlet_crlf_checks(project, priority):
+    """--commandlet --exec with CRLF: a second-line exception reports line 2 (not line 3)."""
+    source = "x = 1\r\nraise ValueError('crlf probe')"
+    cmd = [sys.executable, "-I", RUNNER, "--project", os.path.abspath(project),
+           "--commandlet", "--priority", priority, "--timeout", "300", "--exec", source]
+    proc = subprocess.run(cmd, capture_output=True, timeout=1800)
+    lines = [line for line in proc.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    try:
+        out = json.loads(lines[-1])
+    except (IndexError, ValueError):
+        out = {"unparsed": proc.stdout.decode("utf-8", "replace")[-2000:]}
+    error = out.get("error") or ""
+    # The traceback's frame lines ('  File "...", line N, in <module>'); \r\r\n would make it line 3.
+    frames = [line.split('", line ', 1)[1].split(",", 1)[0] for line in error.splitlines()
+              if line.lstrip().startswith('File "') and '", line ' in line]
+    check("commandlet --exec CRLF: second-line exception reports line 2",
+          (1, ["2"], True), (proc.returncode, frames, "ValueError: crlf probe" in error))
+
+
 def scan_checks():
     """The log scan alone, on a fixed text: no editor."""
+    commandlet_crlf_unit_checks()
     try:
         import run_isolated_editor as runner
         scan = runner.save_failures_in_log
@@ -769,6 +826,7 @@ def commandlet_checks(project, priority, folder):
     check("commandlet ok: service and exec_tool", (True, True), (result.get("service"), result.get("exec_tool")))
     check("commandlet ok: process gone", False, vibeue_client.pid_alive(ok.get("pid")))
     print("     timings {}".format(ok.get("timings")))
+    commandlet_crlf_checks(project, priority)
 
     code, raised = run(project, "raise.py", common + ["--timeout", "300"], folder)
     error = raised.get("error", "")
