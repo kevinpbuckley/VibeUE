@@ -213,7 +213,7 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   signal with `mcpListening` (and `--map` open), sends the script through `execute_python` (top-level `await`
   works; the final expression is `result`), asks the editor to quit (unsaved packages are discarded: save in
   the script), and deletes the UserDir. One JSON line on stdout: `status`, `exit_code`, `result`, `report`,
-  `error` (the traceback), `log`, `save_failures`, `run_dir`, `port`, `timings`.
+  `error` (the traceback), `log`, `save_failures`, `log_errors`, `run_dir`, `port`, `timings`.
 - **A failed save does not fail the run by itself.** `save_asset()` and friends return `False` and the engine only
   logs why (read-only file, a file another process holds open), so a script that ignores the bool exits 0. The
   runner logs a marker before and after the script and, once the editor has exited, lists in `save_failures` every
@@ -225,6 +225,22 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   outside the markers. `--strict-saves` turns an otherwise ok run with save failures, or unchecked, into
   `script_error`, exit 1, the lines in `error`. Check each save's bool in the script first; this catches failed
   writes a script forgot to check.
+- **Errors in the log do not fail the run either.** A `--map` whose references are broken logs `LoadErrors` at
+  start-up, before the script; an asset that fails to load during the script logs them too, and the script still
+  returns. `log_errors` counts the error records of the whole `editor.log`: every line at Error verbosity
+  (`<Category>: Error: ...`) and every `LoadErrors` line at any verbosity (a map whose mesh file is gone logs a
+  plain `LoadErrors: While trying to load package ..., a dependent package ... was not available` line, no
+  `Error:`), except the English page lines a commandlet's message log writes at every map load (`LoadErrors: New
+  Page: Loading map: ...`). That skip is English-only: localised commandlet logs count translated page lines as
+  errors, so pass `--extra=-language=en` for `--strict-log-errors` commandlets on non-English locales. A failed
+  save's `LogSavePackage: Error` lines count; its warnings are only in `save_failures`. `{"count", "before_script",
+  "script", "after_script", "lines", "lines_omitted"}`: the parts by the script markers (`null` without them), the
+  first 20 distinct records. `null` = not read (the reason is in `notes`). The exit code is unchanged;
+  `--strict-log-errors` makes an otherwise ok run a `script_error`, exit 1, when an error record comes before the
+  script's end (those records in `error`) or that is unknown (log not read, no start marker). Records after the end
+  marker never fail it, including an error the engine queued for the game thread during the script and logged after
+  it returned: in an editor, `await asyncio.sleep(0.05)` a few times at the end of the script to log it inside. A
+  project that logs errors at every start fails every strict run: read `before_script` first.
 - In the script: `vibeue.run_args()` is the `--args` dict; `vibeue.report(obj)` writes the run's report
   atomically (temp file, then rename), so the runner never reads half a file; the last report wins.
 - Exit codes: 0 ok, 1 the script raised, 2 timeout or a resource limit (the editor is killed, its log kept), 3 the

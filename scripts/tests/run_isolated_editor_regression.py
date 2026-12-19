@@ -21,6 +21,14 @@ bool still exits 0, and "save_failures" lists the engine's LogSavePackage lines 
 the log; with --strict-saves the same run is a script_error (exit 1); a clean save lists none. The log-scan rules
 (scope markers, which lines count) are checked first on a fixed text, with no editor (alone: --scan-only).
 
+Log errors: the scan of a whole log for error records (Error verbosity and LoadErrors, by part around the script
+markers; not the English message log's page lines, not the runner's own toolset wait; mixed-stamp logs and German
+page lines tested offline) and --strict-log-errors / --strict-saves on fakes, with no editor (in --scan-only); live
+(alone: --log-errors-only): a map whose mesh file is gone, opened with --map, reports its LoadErrors before the
+script and still exits 0, and with --strict-log-errors exits 1; a script that opens the same map after a clean editor
+start reports them during the script and none before, as does a commandlet script that logs an error itself; a clean
+map loaded with load_level in a commandlet (pinned to -language=en) passes --strict-log-errors.
+
 Resource limits (alone: --limits-only, about eight minutes; memory on 64-bit Windows): offline, the stall rule on
 fixed samples, the memory reader on this process, the watcher on fakes (which phase each limit applies in, a
 commandlet past its result, an editor already gone, a phase change racing the kill), the script call on a fake
@@ -170,6 +178,59 @@ SCRIPTS = {
         "for _ in range(25):\n"
         "    await asyncio.sleep(1)\n"
         "'done'\n"),
+    # log_errors fixture (mode=make|open|openinscript|load|log|clean|cleanup): a clean plain level, and a plain level
+    # with one actor whose mesh is a copy in the same folder, so deleting that file breaks the level's reference.
+    "logerr_fixture.py": (
+        "import os\n"
+        "import vibeue\n"
+        "a = vibeue.run_args()\n"
+        "mode = a['mode']\n"
+        "def file_of(path):\n"
+        "    content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())\n"
+        "    return os.path.normpath(os.path.join(content, path[len('/Game/'):]))\n"
+        "out = {'mode': mode}\n"
+        "if mode == 'make':\n"
+        "    root = a['root']\n"
+        "    levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)\n"
+        "    clean = levels.new_level(root + '/L_Clean', False) and levels.save_current_level()\n"
+        "    mesh = unreal.EditorAssetLibrary.duplicate_asset('/Engine/BasicShapes/Cube', root + '/SM_LogErr')\n"
+        "    made = levels.new_level(root + '/L_LogErr', False)\n"
+        "    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)\n"
+        "    actor = actors.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(0, 0, 0))\n"
+        "    actor.static_mesh_component.set_static_mesh(mesh)\n"
+        "    saved = mesh and made and unreal.EditorAssetLibrary.save_asset(root + '/SM_LogErr', False)\n"
+        "    out['saved'] = bool(clean and saved and levels.save_current_level())\n"
+        "    out['mesh_file'] = file_of(root + '/SM_LogErr') + '.uasset'\n"
+        "    out['level_file'] = file_of(root + '/L_LogErr') + '.umap'\n"
+        "    out['clean_file'] = file_of(root + '/L_Clean') + '.umap'\n"
+        "elif mode == 'open':\n"
+        "    world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()\n"
+        "    out['open'] = world.get_name() == 'L_LogErr'\n"
+        "elif mode == 'load':\n"
+        "    out['loaded'] = unreal.load_asset(a['level']) is not None\n"
+        "elif mode == 'openinscript':\n"
+        "    levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)\n"
+        "    policy = getattr(unreal, 'LevelEditorUnsavedChangesPolicy', None)\n"
+        "    load = (lambda p: levels.load_level(p, policy.DISCARD)) if policy else levels.load_level\n"
+        "    out['open'] = bool(load(a['level']))\n"
+        "    for _ in range(10):   # the loader's explanation is queued for the game thread: let frames pass\n"
+        "        await asyncio.sleep(0.05)\n"
+        "elif mode == 'log':\n"
+        "    unreal.log_error('RunnerLogErr synthetic error')\n"
+        "elif mode == 'cleanup':\n"
+        "    root = a['root']\n"
+        "    if not root.startswith('/Game/RunnerTests/LogErr_') or '..' in root:\n"
+        "        raise ValueError('not a test folder: ' + root)\n"
+        "    folder = file_of(root)\n"
+        "    names = [n for n in (os.listdir(folder) if os.path.isdir(folder) else [])]\n"
+        "    out['unexpected'] = [n for n in names if n not in ('SM_LogErr.uasset', 'L_LogErr.umap', 'L_Clean.umap')]\n"
+        "    for n in names:\n"
+        "        if n not in out['unexpected']:\n"
+        "            os.remove(os.path.join(folder, n))\n"
+        "    if os.path.isdir(folder) and not os.listdir(folder):\n"
+        "        os.rmdir(folder)\n"
+        "    out['removed'] = not os.path.exists(folder)\n"
+        "out\n"),
     # Saves an asset, blocks its file (block=readonly|lock|none), edits and saves it again WITHOUT checking the
     # bool, as an unchecked script would, then removes it. The script itself returns normally.
     "savefail.py": (
@@ -224,6 +285,59 @@ _SCAN_LOG = (
 _SCAN_EXPECTED = ["LogSavePackage: Error: Cannot remove 'D:/P/Content/A.uasset' as it is read only!",
                   "LogSavePackage: Error: Error saving 'D:/P/Content/A.uasset'",
                   "LogSavePackage: Warning: Error saving 'D:/P/Content/B.uasset'"]
+
+# A whole log as the runner reads it for log_errors: records before, during and after this run's script.
+_ERR_LOG = (
+    "LogInit: Display: Running engine for game: Host\n"
+    "LogInit: Error: an early unstamped error\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Error: /Game/T/SM_Gone : Failed to load '/Game/T/SM_Gone': "
+    "Can't find file. /Game/T/L_Map\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Failed to load /Game/T/SM_Gone Referenced by StaticMeshComponent0\n"
+    "[2026.01.01-00.00.00:000][  0]LogLinker: Warning: Failed to load '/Game/T/SM_Gone': Can't find file.\n"
+    "[2026.01.01-00.00.00:000][  0]LogToolsetRegistry: Error: Toolset 'PYTOOLSET' not found. Closest: X\n"
+    "[2026.01.01-00.00.01:000][  1]LogPython: VibeUE run RUNID script start\n"
+    "[2026.01.01-00.00.02:000][  2]LogPython: Error: synthetic error\n"
+    "continued on a second line\n"
+    "LogBlueprint: Error: quoted inside the message above, not a record\n"
+    "[2026.01.01-00.00.02:000][  2]LogPython: Error: synthetic error\n"
+    "[2026.01.01-00.00.03:000][  3]LogTemp: Warning: Error: a warning whose text starts with Error\n"
+    "[2026.01.01-00.00.03:000][  3]LogTemp: Display: Error: displayed\n"
+    "[2026.01.01-00.00.04:000][  4]LogSavePackage: Error: Error saving 'D:/P/Content/A.uasset'\n"
+    "[2026.01.01-00.00.04:000][  4]LogErrorsAreFun: an Error: in the middle\n"
+    "[2026.01.01-00.00.04:000][  4]LogToolsetRegistry: Error: Toolset 'PYTOOLSET' not found. Closest: X\n"
+    "[2026.01.01-00.00.05:000][  5]LogPython: VibeUE run RUNID script end\n"
+    "[2026.01.01-00.00.06:000][  6]LogExit: Error: after the script\n")
+_ERR_LINES = ["LogInit: Error: an early unstamped error",
+              "LoadErrors: Error: /Game/T/SM_Gone : Failed to load '/Game/T/SM_Gone': Can't find file. /Game/T/L_Map",
+              "LoadErrors: Failed to load /Game/T/SM_Gone Referenced by StaticMeshComponent0",
+              "LogPython: Error: synthetic error",
+              "LogSavePackage: Error: Error saving 'D:/P/Content/A.uasset'",
+              "LogToolsetRegistry: Error: Toolset 'PYTOOLSET' not found. Closest: X",
+              "LogExit: Error: after the script"]
+# What a commandlet's message log writes at Log verbosity (MessageLog.cpp FBasicMessageLog): not errors. The last
+# two look alike but are not its lines (another verbosity, more text), so they count.
+_PAGE_LOG = (
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: New Page: Loading map: L_Map.umap\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Set Current Page: 2\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Notify: Loading finished\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Open Log\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: New Page: \n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Warning: New Page: a warning that starts like a page\n"
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Open Log failed for /Game/T/L_Map\n")
+# Stamped startup followed by unstamped script markers and failures (round-2 regression: must not report clean).
+_MIXED_STAMP_LOG = (
+    "[2026.01.01-00.00.00:000][  0]LogInit: Display: startup with stamp\n"
+    "LogPython: VibeUE run RUNID script start\n"
+    "LogSavePackage: Error: Cannot remove 'D:/P/Content/A.uasset'\n"
+    "LogSavePackage: Warning: Failed to move 'A.uasset'\n"
+    "LogPython: VibeUE run RUNID script end\n")
+_MIXED_SAVES = [
+    "LogSavePackage: Error: Cannot remove 'D:/P/Content/A.uasset'",
+    "LogSavePackage: Warning: Failed to move 'A.uasset'",
+]
+# Localised commandlet page lines are NOT skipped (English-only documented limitation).
+_GERMAN_PAGE_LOG = (
+    "[2026.01.01-00.00.00:000][  0]LoadErrors: Neue Seite: Karte wird geladen: L_Map.umap\n")
 
 RESULTS = []
 
@@ -290,6 +404,176 @@ def scan_checks():
                                  "LogPython: VibeUE run RUNID script end\n[2026.01.01-00.00.03:000][  3]LogFileManager")
     check("log scan: an unstamped end marker inside a stamped log does not end the scan", _SCAN_EXPECTED,
           scan(fake_end, "VibeUE run RUNID"))
+
+
+def _err_log(runner):
+    """_ERR_LOG with the real name of the toolset the runner waits for."""
+    return _ERR_LOG.replace("PYTOOLSET", runner.vibeue_client.PYTHON_TOOLSET)
+
+
+def log_error_scan_checks():
+    """The whole-log error scan on fixed texts, and --strict-log-errors on fakes: no editor."""
+    import run_isolated_editor as runner
+    scan = getattr(runner, "log_errors_in_log", None)
+    if scan is None:
+        check("log errors: runner has log_errors_in_log", "present", "missing")
+        strict_log_checks(runner)      # main() exists either way: these fail for what they check
+        return
+    marker, log = "VibeUE run RUNID", _err_log(runner)
+    tool = "LogToolsetRegistry: Error: Toolset '{}' not found. Closest: X".format(runner.vibeue_client.PYTHON_TOOLSET)
+    lines = [tool if line.startswith("LogToolsetRegistry") else line for line in _ERR_LINES]
+    check("log errors: error records by part, LoadErrors at any verbosity, distinct lines, the runner's own "
+          "toolset wait not counted before the script",
+          {"count": 8, "before_script": 3, "script": 4, "after_script": 1, "lines": lines, "lines_omitted": 0},
+          scan(log, marker))
+    check("log errors: no start marker counts the whole log, parts unknown (None)",
+          {"count": 9, "before_script": None, "script": None, "after_script": None,
+           "lines": lines[:3] + [tool] + lines[3:5] + lines[6:], "lines_omitted": 0}, scan(log, "VibeUE run MISSING"))
+    no_end = log.split("[2026.01.01-00.00.05")[0] + "[2026.01.01-00.00.09:000][  9]LogPython: Error: late\n"
+    check("log errors: no end marker (the script quit the editor) counts to the end as the script's",
+          (3, 5, 0), tuple(scan(no_end, marker)[k] for k in ("before_script", "script", "after_script")))
+    fake_end = log.replace("continued on a second line\n", "LogPython: VibeUE run RUNID script end\n")
+    check("log errors: an unstamped end marker inside a stamped log does not end the script's part",
+          (3, 4, 1), tuple(scan(fake_end, marker)[k] for k in ("before_script", "script", "after_script")))
+    clean = "".join(line + "\n" for line in log.splitlines() if "Error" not in line and "LoadErrors" not in line)
+    check("log errors: a log without error records", {"count": 0, "before_script": 0, "script": 0, "after_script": 0,
+                                                       "lines": [], "lines_omitted": 0}, scan(clean, marker))
+    many = "".join("[2026.01.01-00.00.0{}:000][  1]LogTemp: Error: number {}\n".format(i % 10, i) for i in range(25))
+    got = scan(many + "[2026.01.01-00.00.09:000][  1]LogTemp: Error: number 0\n", marker)
+    check("log errors: 20 distinct lines kept, the rest counted", (26, 20, ["LogTemp: Error: number 19"], 5),
+          (got["count"], len(got["lines"]), got["lines"][-1:], got["lines_omitted"]))
+    got = scan(_PAGE_LOG, marker)
+    check("log errors: the message log's page lines (New Page, Set Current Page, Notify, Open Log, an empty title) "
+          "are not errors; the same text at Warning or a longer line is",
+          (2, ["LoadErrors: Warning: New Page: a warning that starts like a page",
+               "LoadErrors: Open Log failed for /Game/T/L_Map"]), (got["count"], got["lines"]))
+    got = scan(_GERMAN_PAGE_LOG, marker)
+    check("log errors: a German page line is counted (English-only page-line skip limitation)",
+          (1, ["LoadErrors: Neue Seite: Karte wird geladen: L_Map.umap"]), (got["count"], got["lines"]))
+    check("save failures: mixed-stamp log (stamped startup, unstamped markers) keeps script failures",
+          _MIXED_SAVES, runner.save_failures_in_log(_MIXED_STAMP_LOG, marker))
+    got = scan(_MIXED_STAMP_LOG, marker)
+    check("log errors: mixed-stamp log (stamped startup, unstamped markers) keeps script error",
+          (1, 0, 1, 0, [_MIXED_SAVES[0]]),
+          (got["count"], got["before_script"], got["script"], got["after_script"], got["lines"]))
+    other = "[2026.01.01-00.00.00:000][  0]LogToolsetRegistry: Error: Toolset 'OtherToolset' not found. Closest: X"
+    own = log.split("\n")[5]
+    got = scan("\n".join([other, own, log.split("\n")[6], log.split("\n")[16]]) + "\n", marker)
+    check("log errors: before the script only the runner's own toolset wait is skipped, not another toolset's error",
+          (1, 0, ["LogToolsetRegistry: Error: Toolset 'OtherToolset' not found. Closest: X"]),
+          (got["before_script"], got["script"], got["lines"]))
+    diag = "\n".join([log.split("\n")[6],
+                       "[2026.01.01-00.00.02:000][  2]LogSavePackage: Warning: /Game/T/A did not call Super::PreSave",
+                       "[2026.01.01-00.00.02:000][  2]LogSavePackage: Warning: Failed to move 'D:/P/Content/A.uasset'",
+                       log.split("\n")[16]]) + "\n"
+    moved = "LogSavePackage: Warning: Failed to move 'D:/P/Content/A.uasset'"
+    check("save failures (the shared record parser): a LogSavePackage warning is listed only for a failed write",
+          [moved], runner.save_failures_in_log(diag, marker))
+    spaces = " " * 40000
+    long_log = (log.split("\n")[6] + "\n[2026.01.01-00.00.02:000][  2]LogTemp: Error: x" + spaces + "y\n"
+                "[2026.01.01-00.00.02:000][  2]LogSavePackage: Error: x" + spaces + "y\n" + log.split("\n")[16] + "\n")
+    t0 = time.monotonic()
+    got, saves = scan(long_log, marker), runner.save_failures_in_log(long_log, marker)
+    elapsed = time.monotonic() - t0
+    check("log errors: two records with 40000 spaces inside are scanned in under 1 s by both scans, and counted",
+          (True, 2, 1), (elapsed < 1.0, got["script"], len(saves or [])))
+    print("     two 40000-space records: {:.3f} s".format(elapsed))
+    strict_log_checks(runner)
+
+
+def strict_log_checks(runner):
+    """main() with --strict-log-errors / --strict-saves (and without) on fake runs: no editor."""
+    import contextlib
+    import io
+
+    class Proc(object):
+        pid = 1
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+    def fake(log_text):
+        class Logged(runner.Run):
+            """main() with a script that returned ok and a log the test wrote."""
+
+            def launch(self):
+                os.makedirs(self.userdir)
+                self.proc = Proc()
+                if log_text is not None:
+                    with open(self.log_path, "w", encoding="utf-8") as handle:
+                        handle.write(log_text.replace("RUNID", os.path.basename(self.run_dir)))
+
+            def wait_ready(self):
+                pass
+
+            def run_script(self):
+                return runner.EXIT_OK
+
+            def shutdown(self, kill_now=False):
+                pass
+        return Logged
+
+    log = _err_log(runner)
+    after_only = "\n".join(line for line in log.splitlines() if ("Error" not in line and "LoadErrors" not in line)
+                           or "after the script" in line) + "\n"
+    unmarked = "\n".join(line for line in after_only.splitlines() if " script " not in line
+                         and "Error" not in line) + "\n"
+    folder = tempfile.mkdtemp(prefix="strict-")
+    real = runner.Run, runner.find_engine
+    try:
+        with open(os.path.join(folder, "Host.uproject"), "w") as handle:
+            handle.write("{}")
+        runner.find_engine = lambda *args, **kwargs: folder
+        # (label, log text, options, (exit, status, before_script, script), in "error", not in "error")
+        cases = (
+            ("errors before the script, default: still ok", log, [], (0, "ok", 3, 4), None, None),
+            ("errors before and after the script's end, --strict-log-errors: script_error naming only those before",
+             log, ["--strict-log-errors"], (1, "script_error", 3, 4), "LoadErrors: Error: /Game/T/SM_Gone",
+             "after the script"),
+            ("errors only after the script, --strict-log-errors: ok", after_only, ["--strict-log-errors"],
+             (0, "ok", 0, 0), None, None),
+            ("no start marker and no error record, --strict-log-errors: script_error (the script's part unknown)",
+             unmarked, ["--strict-log-errors"], (1, "script_error", None, None), "script markers are not in", None),
+            ("no log file, --strict-log-errors: script_error (not read)", None, ["--strict-log-errors"],
+             (1, "script_error", None, None), "could not be read", None),
+            ("mixed-stamp log with save failure and failed-move warning, --strict-saves: script_error",
+             _MIXED_STAMP_LOG, ["--strict-saves"], (1, "script_error", 0, 1),
+             "Failed to move 'A.uasset'", None),
+            ("mixed-stamp log with save failure, --strict-log-errors: script_error",
+             _MIXED_STAMP_LOG, ["--strict-log-errors"], (1, "script_error", 0, 1),
+             "Cannot remove 'D:/P/Content/A.uasset'", None))
+        for label, text, extra, expected, named, unnamed in cases:
+            runner.Run = fake(text)
+            printed = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(printed):
+                    code = runner.main(["--project", folder, "--exec", "1", "--runs-dir", os.path.join(folder, "runs")]
+                                       + extra)
+                out = json.loads(printed.getvalue().strip().splitlines()[-1])
+                errors = out.get("log_errors") or {}
+                got = (code, out["status"], errors.get("before_script"), errors.get("script"))
+                error = out.get("error") or ""
+                if (named and named not in error) or (unnamed and unnamed in error):
+                    got += ("error: " + repr(error),)
+                if text is _MIXED_STAMP_LOG and (out.get("save_failures") != _MIXED_SAVES
+                                                 or errors.get("lines") != [_MIXED_SAVES[0]]):
+                    got += ("saves/err_lines: " + repr((out.get("save_failures"), errors.get("lines"))),)
+            except Exception as exc:
+                got = "raised {}: {}".format(type(exc).__name__, exc)
+            check("log errors: main: " + label, expected, got)
+    finally:
+        runner.Run, runner.find_engine = real
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _count_in_log(path, text):
+    """How many lines of a run's editor.log contain text (None when it cannot be read)."""
+    try:
+        with open(path or "", "r", encoding="utf-8-sig", errors="replace") as handle:
+            return sum(text in line for line in handle)
+    except OSError:
+        return None
 
 
 def limit_unit_checks():
@@ -756,6 +1040,79 @@ def save_checks(project, extra, folder, label, block):
     check(label + " clean save: test asset removed", True, (clean.get("result") or {}).get("removed"))
 
 
+def log_error_checks(project, priority, rhi, folder):
+    """log_errors against real runs: a map with a broken reference before the script (editor, --map) and during it
+    (after a clean editor start), a clean map loaded in a commandlet (pinned to -language=en), an error the script
+    logs itself, a clean run."""
+    import uuid
+    root = "/Game/RunnerTests/LogErr_{}_{}".format(int(time.time() * 1000), uuid.uuid4().hex[:8])
+    editor = ["--priority", priority, "--rhi", rhi, "--timeout", "300"]
+    cmdlet = ["--commandlet", "--priority", priority, "--extra=-language=en", "--timeout", "300"]
+    code, made = run(project, "logerr_fixture.py", editor + ["--args", "mode=make", "root=" + root], folder)
+    fixture = made.get("result") or {}
+    check("log errors fixture: a clean level, and a level whose mesh is in the same folder, all saved", (0, True),
+          (code, bool(fixture.get("saved"))))
+    mesh_file = fixture.get("mesh_file") or ""
+    try:
+        if mesh_file and os.path.isfile(mesh_file):
+            os.remove(mesh_file)          # the reference breaks: the level still names the mesh
+        check("log errors fixture: the mesh file is gone, both level files are there", (False, True, True),
+              (os.path.isfile(mesh_file), os.path.isfile(fixture.get("level_file") or ""),
+               os.path.isfile(fixture.get("clean_file") or "")))
+        level = root + "/L_LogErr"
+        code, before = run(project, "logerr_fixture.py", editor + ["--map", level, "--args", "mode=open"], folder)
+        errors = before.get("log_errors") or {}
+        named = [line for line in errors.get("lines") or [] if "SM_LogErr" in line]
+        check("log errors engine: the map opens with its mesh missing and the script returns ok (exit 0)",
+              (0, "ok", True), (code, before.get("status"), (before.get("result") or {}).get("open")))
+        check("log errors: the broken reference is counted before the script, none during it", (True, 0, True),
+              ((errors.get("before_script") or 0) >= 1, errors.get("script"), bool(named)))
+        print("     before the script: {}".format(named[:3]))
+        code, strict = run(project, "logerr_fixture.py",
+                           editor + ["--map", level, "--strict-log-errors", "--args", "mode=open"], folder)
+        check("log errors --strict-log-errors: script_error, exit 1, the error names the mesh",
+              (1, "script_error", True), (code, strict.get("status"), "SM_LogErr" in (strict.get("error") or "")))
+        code, during = run(project, "logerr_fixture.py", editor + ["--args", "mode=openinscript", "level=" + level],
+                           folder)
+        errors = during.get("log_errors") or {}
+        named = [line for line in errors.get("lines") or [] if "SM_LogErr" in line]
+        check("log errors engine: the script opens the map with its mesh missing and returns ok (exit 0)", (0, True),
+              (code, (during.get("result") or {}).get("open")))
+        check("log errors: the broken reference is counted during the script, and a clean editor start has none "
+              "before it", (True, True, 0),
+              ((errors.get("script") or 0) >= 1, bool(named), errors.get("before_script")))
+        print("     during the script: {}".format(named[:3]))
+        clean_map = cmdlet + ["--args", "mode=openinscript", "level=" + root + "/L_Clean"]
+        code, cmap = run(project, "logerr_fixture.py", clean_map, folder)
+        errors = cmap.get("log_errors") or {}
+        pages = _count_in_log(cmap.get("log"), "LoadErrors: New Page: Loading map: L_Clean")
+        check("log errors commandlet engine: load_level of the clean map logs the message log's page line, exit 0",
+              (0, True, True), (code, (cmap.get("result") or {}).get("open"), (pages or 0) >= 1))
+        check("log errors commandlet: that page line is not counted (no error record)", (0, 0, 0),
+              (errors.get("count"), errors.get("before_script"), errors.get("script")))
+        code, cmap = run(project, "logerr_fixture.py", clean_map + ["--strict-log-errors"], folder)
+        check("log errors commandlet: the same clean map load passes --strict-log-errors", (0, "ok"),
+              (code, cmap.get("status")))
+        code, cload = run(project, "logerr_fixture.py", cmdlet + ["--args", "mode=load", "level=" + level], folder)
+        errors = cload.get("log_errors") or {}
+        check("log errors commandlet engine: loading the map in a commandlet script returns ok (exit 0)", (0, True),
+              (code, (cload.get("result") or {}).get("loaded")))
+        print("     commandlet load of the same map: log_errors {}".format(errors))
+    finally:
+        code, gone = run(project, "logerr_fixture.py", cmdlet + ["--args", "mode=cleanup", "root=" + root], folder)
+        check("log errors fixture: cleanup removed the run folder", (0, True, []),
+              (code, (gone.get("result") or {}).get("removed"), (gone.get("result") or {}).get("unexpected")))
+    code, logged = run(project, "logerr_fixture.py", cmdlet + ["--args", "mode=log"], folder)
+    errors = logged.get("log_errors") or {}
+    check("log errors commandlet: an error the script logs is counted during the script, exit 0", (0, 1, True),
+          (code, errors.get("script"), "LogPython: Error: RunnerLogErr synthetic error" in (errors.get("lines") or [])))
+    code, clean = run(project, "logerr_fixture.py", cmdlet + ["--args", "mode=clean", "--strict-log-errors"], folder)
+    errors = clean.get("log_errors") or {}
+    check("log errors commandlet: a clean run has no error record before the script's end, ok under strict",
+          (0, "ok", 0, 0), (code, clean.get("status"), errors.get("before_script"), errors.get("script")))
+    print("     clean commandlet log_errors {}".format(errors))
+
+
 def commandlet_checks(project, priority, folder):
     """--commandlet: the same contract in UnrealEditor-Cmd -run=pythonscript, VibeUE's toolsets registered."""
     common = ["--commandlet", "--priority", priority]
@@ -799,6 +1156,8 @@ def main():
     only.add_argument("--scan-only", action="store_true", help="only the offline log-scan checks (no editor)")
     only.add_argument("--commandlet-only", action="store_true",
                         help="only the --commandlet checks (no editor is started; under a minute when warm)")
+    only.add_argument("--log-errors-only", action="store_true",
+                      help="only the log_errors checks (offline ones first; editor runs use --rhi)")
     only.add_argument("--limits-only", action="store_true",
                       help="only the --max-private-gb / --max-stall checks (offline ones first)")
     args = parser.parse_args()
@@ -811,6 +1170,13 @@ def main():
             handle.write(text)
     scan_checks()
     limit_unit_checks()
+    log_error_scan_checks()
+    if args.log_errors_only:
+        log_error_checks(args.project, args.priority, args.rhi, folder)
+        shutil.rmtree(folder, ignore_errors=True)
+        failed = RESULTS.count(False)
+        print("{} passed, {} failed".format(RESULTS.count(True), failed))
+        return 1 if failed else 0
     if args.limits_only:
         limit_checks(args.project, common, folder)
         shutil.rmtree(folder, ignore_errors=True)
@@ -887,7 +1253,10 @@ def main():
     # 8. --commandlet: the same script contract with no editor.
     commandlet_checks(args.project, args.priority, folder)
 
-    # 9. --max-private-gb and --max-stall.
+    # 9. Errors in the editor log: a broken --map reference before the script, a failed load during it.
+    log_error_checks(args.project, args.priority, args.rhi, folder)
+
+    # 10. --max-private-gb and --max-stall.
     limit_checks(args.project, common, folder)
 
     shutil.rmtree(folder, ignore_errors=True)
