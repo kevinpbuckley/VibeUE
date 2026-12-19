@@ -239,6 +239,8 @@ FViewportInfo UViewportService::GetViewportInfo()
 	Info.bIsRealtime = Client->IsRealtime();
 	// The base flag without overrides: the value the editor saves, and the one RestoreViewportInfo writes.
 	Client->SaveRealtimeStateToConfig(Info.bRealtimeBase);
+	Info.bRealtimeOverride = Client->IsRealtimeOverrideSet();
+	Info.RealtimeOverrideMessage = Client->GetRealtimeOverrideMessage().ToString();
 	Info.bIsGameView = Client->IsInGameView();
 	Info.bAllowCinematicControl = Client->AllowsCinematicControl();
 	Info.bExposureFixed = Client->ExposureSettings.bFixed;
@@ -536,6 +538,17 @@ bool UViewportService::SetRealtime(bool bRealtime)
 
 	Client->SetRealtime(bRealtime);
 	ForceViewportRedraw();
+	// SetRealtime writes only the base flag; the most recent realtime override, when one is active, decides
+	// IsRealtime(). Report whether the base flag and that override agree with the request (the engine's own test),
+	// not merely that the flag was written.
+	if (!Client->DoRealtimeAndOverridesMatch(bRealtime))
+	{
+		UE_LOG(LogViewportService, Warning,
+			TEXT("SetRealtime: base flag set to %s, but realtime override '%s' keeps the viewport %s"),
+			bRealtime ? TEXT("true") : TEXT("false"), *Client->GetRealtimeOverrideMessage().ToString(),
+			bRealtime ? TEXT("non-realtime") : TEXT("realtime"));
+		return false;
+	}
 	UE_LOG(LogViewportService, Log, TEXT("SetRealtime: %s"), bRealtime ? TEXT("true") : TEXT("false"));
 	return true;
 }
