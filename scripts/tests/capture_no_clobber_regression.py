@@ -9,8 +9,8 @@ source does, with a failure switched on per call:
   - HighResShot with filename= writes exactly that name (no numbered suffix; UnrealClient.cpp,
     FScreenshotRequest::RequestScreenshot), over a file already there (CREATE_ALWAYS), and re-creates a missing
     folder (FileManagerGeneric.cpp, CreateFileWriterInternal). Modes: nothing written, wrong size, unfinished, no
-    image data, written again later (one request can be written by two viewports), and a target created by
-    someone else meanwhile.
+    image data, written only after the caller gave up (once or twice), written again later (one request can be
+    written by two viewports), and a target created by someone else meanwhile.
   - export_render_target creates the file before it encodes, so a failed encode leaves it empty
     (KismetRenderingLibrary.cpp, ExportRenderTarget); a good one carries junk after IEND (ImageUtils.cpp).
     read_render_target can raise or return None (ReadRenderTarget returned false) or nothing; destroy_actor can
@@ -44,6 +44,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 import types
 import zlib
@@ -205,6 +206,21 @@ class _Unreal(types.ModuleType):
         cls = _AnyMeta(name, (object,), {"__init__": lambda self, *a, **k: None})
         setattr(self, name, cls)
         return cls
+
+
+def _tick_all(times=1):
+    for _ in range(times):
+        for _handle, callback in list(ENGINE.callbacks.values()):
+            callback(0.016)
+
+
+async def _drain(seconds):
+    """Let the editor tick for `seconds`: Slate post-tick callbacks every 50 ms."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        _tick_all()
+        await asyncio.sleep(0.05)
+    _tick_all()
 
 
 def _engine_write(path, data):
@@ -591,8 +607,8 @@ async def success_cases(vibeue, root):
 
 FAILURES = [
     # (label, HighResShot modes, Capture modes, what the message must contain, whether a shot is still pending)
-    ("the second shot writes nothing", ["ok", "nothing"], ["ok"], "wrote no PNG", False),
-    ("the first shot never finishes its PNG", ["unfinished"], [], "wrote no PNG", False),
+    ("the second shot writes nothing", ["ok", "nothing"], ["ok"], "wrote no PNG", True),
+    ("the first shot never finishes its PNG", ["unfinished"], [], "wrote no PNG", True),
     ("the second shot has the wrong size", ["ok", "wrong_size"], ["ok"], "32x36", False),
     ("the first shot has no image data (IHDR + IEND only)", ["no_idat"], [], "complete PNG", False),
     ("the second buffer comes back empty", ["ok", "ok"], ["ok", "empty"], "came back empty", False),
@@ -603,9 +619,10 @@ FAILURES = [
 
 
 async def failure_cases(vibeue, root):
-    for index, (label, shots, captures, words, _pending) in enumerate(FAILURES):
+    for index, (label, shots, captures, words, pending) in enumerate(FAILURES):
         names = ["PoseCaptureError saying why", "old files untouched, absent targets still absent",
-                 "camera closed and gate left", "no tick callback", "nothing left but the old files"]
+                 "camera closed and gate left", "a watch only while a shot is pending"]
+        names += ["the watch ends, nothing left but the old files"] if pending else ["nothing left but the old files"]
         with R.case("2 " + label, *names) as case:
             ENGINE.reset()
             ENGINE.shots, ENGINE.captures = list(shots), list(captures)
@@ -616,8 +633,50 @@ async def failure_cases(vibeue, root):
             case.check("PoseCaptureError saying why", (vibeue.PoseCaptureError, True), (type(exc), words in str(exc)))
             case.check("old files untouched, absent targets still absent", before, stamp(targets))
             case.check("camera closed and gate left", True, "close" in ENGINE.events and "gate_exit" in ENGINE.events)
-            case.check("no tick callback", 0, len(ENGINE.callbacks))
+            case.check("a watch only while a shot is pending", 1 if pending else 0, len(ENGINE.callbacks))
+            if pending:
+                await _drain(vibeue._LATE_TEMP_S + 0.3)
+                case.check("the watch ends, nothing left but the old files", (0, NAMES[:2]),
+                           (len(ENGINE.callbacks), listing(folder)))
+            else:
+                case.check("nothing left but the old files", NAMES[:2], listing(folder))
+
+    for mode in ("late", "late_twice"):
+        with R.case("2 a shot written after the wait gave up ({})".format(mode),
+                    "PoseCaptureError, watched, the private folder kept meanwhile",
+                    "old files untouched once it has arrived", "nothing left but the old files",
+                    "the watch ends after the last write", "a tick queued before the end does nothing",
+                    "a tick queued before the end leaves someone else's file at the freed name alone") as case:
+            ENGINE.reset()
+            ENGINE.shots = [mode]
+            _install(vibeue, shot_timeout=0.1)
+            folder, targets = _case_folder(root, mode, 2)
+            before = stamp(targets)
+            _, exc = await _attempt(_poses(vibeue, folder))
+            case.check("PoseCaptureError, watched, the private folder kept meanwhile",
+                       (vibeue.PoseCaptureError, 1, 1), (type(exc), len(ENGINE.callbacks), len(_stage_folders(folder))))
+            stale = [callback for _handle, callback in ENGINE.callbacks.values()]
+            await _drain(1.0)                 # the stand-in writes it 0.3 s (and 0.45 s) after the command
+            case.check("old files untouched once it has arrived", before, stamp(targets))
             case.check("nothing left but the old files", NAMES[:2], listing(folder))
+            case.check("the watch ends after the last write", (0, 0, 1),
+                       (len(ENGINE.callbacks), len(vibeue._LATE_WATCHES), ENGINE.unregisters))
+            # The name the engine was given is free again and someone else's file appears there (a later call's,
+            # say); then the stale tick runs.
+            theirs = ENGINE.shot_paths[0]
+            made = not os.path.isdir(os.path.dirname(theirs))
+            os.makedirs(os.path.dirname(theirs), exist_ok=True)
+            with open(theirs, "wb") as handle:
+                handle.write(png(8, 8, "someone else's"))
+            for callback in stale:
+                callback(0.016)
+            case.check("a tick queued before the end does nothing", 1, ENGINE.unregisters)
+            case.check("a tick queued before the end leaves someone else's file at the freed name alone",
+                       "someone else's", marker(theirs))
+            if os.path.exists(theirs):
+                os.remove(theirs)
+            if made:
+                os.rmdir(os.path.dirname(theirs))
 
     with R.case("2 a watch that cannot be registered", "the capture's own PoseCaptureError",
                 "camera closed, gate left, old files untouched", "nothing left but the old files") as case:
@@ -649,6 +708,7 @@ async def failure_cases(vibeue, root):
             make_old(path, "theirs")
         before = stamp(theirs)
         await _attempt(_poses(vibeue, folder))
+        await _drain(vibeue._LATE_TEMP_S + 0.3)
         ENGINE.shots = []
         await _attempt(_poses(vibeue, folder))
         case.check("a failed run and a good run leave them all as they were", before, stamp(theirs))
@@ -697,7 +757,7 @@ async def publish_cases(vibeue, root):
                 os.chmod(targets[2], stat.S_IREAD | stat.S_IWRITE)
 
     with R.case("4 the private folder cannot be removed at the end", "the call succeeds and writes every target",
-                "the folder is kept and a warning names it") as case:
+                "the folder is kept, then a watch removes it once it can") as case:
         ENGINE.reset()
         _install(vibeue)
         folder, targets = _case_folder(root, "stuck", 0)
@@ -709,11 +769,10 @@ async def publish_cases(vibeue, root):
             vibeue.os = real
         case.check("the call succeeds and writes every target", (None, targets, [SIZE] * 4),
                    (error_text(exc), paths, [png_size(p) for p in targets]))
-        kept = _stage_folders(folder)
-        case.check("the folder is kept and a warning names it", (1, True),
-                   (len(kept), any(kept[0] in w for w in ENGINE.warnings) if kept else False))
-        for name in kept:
-            shutil.rmtree(os.path.join(folder, name), ignore_errors=True)
+        kept = len(_stage_folders(folder))
+        await _drain(vibeue._LATE_TEMP_S + 0.3)
+        case.check("the folder is kept, then a watch removes it once it can", (1, [], 0),
+                   (kept, _stage_folders(folder), len(ENGINE.callbacks)))
 
 
 # --- 5. overwrite=False -------------------------------------------------------------------------------------------
@@ -1563,7 +1622,69 @@ async def retry_ownership_cases(vibeue, root):
         os.rmdir(link) if os.name == "nt" else os.remove(link)
 
 
+async def watch_ownership_cases(vibeue, root):
+    with R.case("14 the stage folder moved away and another folder put at its name while its watch runs",
+                "nothing in it is deleted", "the watch stops", "a warning names the folder") as case:
+        ENGINE.reset()
+        folder = os.path.join(root, "own_watch")
+        target = os.path.join(folder, "shot.png")
+        stage = vibeue._ImageStage([target])
+        slot = stage.slot(target, late=True)
+        stage.close()                    # the shot is pending: watched
+        other = os.path.join(root, "own_other_watch")
+        _foreign(other)
+        _swap(os.path.dirname(slot), other)
+        await _drain(0.2)
+        case.check("nothing in it is deleted", ["foreign " + name for name in BAIT],
+                   _foreign_kept(os.path.dirname(slot)))
+        case.check("the watch stops", 0, len(ENGINE.callbacks))
+        case.check("a warning names the folder", True, any(os.path.dirname(slot) in w for w in ENGINE.warnings))
 
+    with R.case("14 the watch through a junction with no recorded identity", "deletes nothing, stops") as case:
+        ENGINE.reset()
+        other = os.path.join(root, "own_watch_none_other")
+        _foreign(other)
+        link = os.path.join(root, "own_watch_none", ".vibeue-stage-link")
+        os.makedirs(os.path.dirname(link))
+        _junction(other, link)
+        vibeue._watch_stage(link, None, ["0.vibeue-tmp", "0.frozen"], set(), "test")
+        await _drain(0.2)
+        case.check("deletes nothing, stops", (["foreign " + name for name in BAIT], 0),
+                   (_foreign_kept(other), len(ENGINE.callbacks)))
+        os.rmdir(link) if os.name == "nt" else os.remove(link)
+
+    with R.case("14 the stage folder replaced right after the watch's first removal",
+                "one removal, then nothing in the folder now at that name is deleted", "the watch stops",
+                "the moved folder keeps the call's other file") as case:
+        ENGINE.reset()
+        folder = os.path.join(root, "own_watch_mid")
+        os.makedirs(folder)
+        stage_dir, identity = vibeue._make_stage(folder)
+        names = ["0.vibeue-tmp", "0.frozen"]
+        for name in names:
+            with open(os.path.join(stage_dir, name), "wb") as handle:
+                handle.write(png(8, 8, "ours " + name))
+        other = os.path.join(root, "own_watch_mid_other")
+        _foreign(other)
+        calls, moved = [], []
+
+        def remove(path):
+            calls.append(path)
+            os.remove(path)
+            if len(calls) == 1:
+                moved.append(_swap(stage_dir, other))
+
+        real = vibeue.os
+        vibeue.os = _Proxy(os, remove=remove)
+        try:
+            vibeue._watch_stage(stage_dir, identity, names, set(), "test")
+            await _drain(0.2)
+        finally:
+            vibeue.os = real
+        case.check("one removal, then nothing in the folder now at that name is deleted",
+                   (1, ["foreign " + name for name in BAIT]), (len(calls), _foreign_kept(stage_dir)))
+        case.check("the watch stops", 0, len(ENGINE.callbacks))
+        case.check("the moved folder keeps the call's other file", ["0.frozen"], listing(moved[0]) if moved else None)
 
 
 # --- 15. targets that name a folder (finding C), access lists (finding F) --------------------------------------------
@@ -1658,7 +1779,18 @@ async def cancel_cases(vibeue, root):
         case.check("camera closed, no tick callback", (True, 0), ("close" in ENGINE.events, len(ENGINE.callbacks)))
         case.check("nothing left but the old files", NAMES, listing(folder))
 
-
+    with R.case("12 cancelled while a HighResShot is pending", "cancelled, watched",
+                "once the shot has landed: old files keep their bytes, the watch ends, nothing left") as case:
+        ENGINE.reset()
+        ENGINE.shots = ["late"]
+        _install(vibeue, shot_timeout=5.0)
+        folder, targets = _case_folder(root, "cancel_shot", 4)
+        before = stamp(targets)
+        outcome = await _cancel_after(_poses(vibeue, folder)(), 0.15)
+        case.check("cancelled, watched", ("cancelled", 1), (outcome, len(ENGINE.callbacks)))
+        await _drain(1.0)                     # the shot lands 0.3 s after the command
+        case.check("once the shot has landed: old files keep their bytes, the watch ends, nothing left",
+                   (before, 0, NAMES), (stamp(targets), len(ENGINE.callbacks), listing(folder)))
 
 
 # --- 13. keyword-only ---------------------------------------------------------------------------------------------
@@ -1711,7 +1843,7 @@ async def keyword_cases(vibeue, root):
 async def all_cases(vibeue, root):
     for section in (success_cases, failure_cases, written_again_cases, publish_cases, refuse_cases,
                     unreadable_cases, posix_cases, game_cases, warm_cases, stage_cases, ownership_cases,
-                    retry_ownership_cases, destination_cases,
+                    retry_ownership_cases, watch_ownership_cases, destination_cases,
                     acl_cases, cancel_cases, keyword_cases):
         await section(vibeue, root)
     sheet_cases(vibeue, root)
@@ -1721,6 +1853,7 @@ async def all_cases(vibeue, root):
 def main(argv):
     vibeue = _load_vibeue()
     _REAL["_highres_shot"] = vibeue._highres_shot
+    vibeue._LATE_TEMP_S, vibeue._LATE_QUIET_S = 1.0, 0.3     # watches end within the test's patience
     # Not tempfile.mkdtemp: on Windows with Python 3.13+ its folder gets an access list of its own, which would
     # hide the difference the access-list cases look for.
     root = os.path.join(tempfile.gettempdir(), "vibeue-no-clobber-" + os.urandom(4).hex())

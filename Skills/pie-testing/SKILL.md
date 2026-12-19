@@ -338,8 +338,9 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
     own file names, and only while the folder is still the one it made (checked by file id right before every
     delete and every move, including each retry; a folder moved away, replaced or turned into a link or junction
     is left alone and logged). The folder is removed with
-    everything in it when the call ends. A `.vibeue-stage-*` folder holding only that call's images is the one
-    thing that can be left behind (a file in it still open, or a HighResShot landing after the call ended).
+    everything in it; when a HighResShot had not arrived when the call ended, or a file in it is still open, it is
+    kept and removed by a Slate tick watch (up to a minute). A `.vibeue-stage-*` folder holding only that call's
+    images is the one thing that can be left behind (a shot landing after the watch ended).
   - **`overwrite=False`** (keyword-only) refuses with `FileExistsError`, naming every target that exists, before
     anything is touched (no camera, console variable, folder or file; a target whose state cannot be read counts as
     existing); a target present at the final batch recheck, just before the first image is moved, makes it refuse

@@ -16,7 +16,9 @@ must be a new, empty folder: the checks own every file in it.
            writes a PNG at exactly that name; export_render_target onto an existing file replaces it at that name,
            and to a name ending .vibeue-tmp writes a PNG there.
   poses    capture_poses over existing files; a real failure half-way (a buffer mode the engine does not know, after
-           the first shot was taken); overwrite=False (refused before the camera or a console variable is touched).
+           the first shot was taken); overwrite=False (refused before the camera or a console variable is touched);
+           last, a shot still pending when its wait ends (the wait cut to 0 s through the module's own _highres_shot)
+           with PIE ended right after: the old files survive, the private folder goes and the watch ends by itself.
   game     capture_game over an existing file, and overwrite=False.
   warm     capture_scene_warm over an existing file; failures injected by giving vibeue a proxy of `unreal` through
            its module-level name (a seam every revision has): an export that leaves the file empty (as
@@ -43,6 +45,7 @@ from capture_fixtures import (SIGNATURE, Results, error_text, listing, make_old,
 SIZE = (320, 180)
 POSES = [("pose_a", ((-600, 0, 300), 0, -15)), ("pose_b", ((-600, 300, 300), -20, -10))]
 NAMES = ["pose_a.png", "pose_a_BaseColor.png", "pose_b.png", "pose_b_BaseColor.png"]
+LATE_S = 8.0
 
 CASES = {
     "engine HighResShot": ["over an existing file writes exactly that name (no copy)",
@@ -57,6 +60,9 @@ CASES = {
     "game success": ["replaced by a complete PNG larger than the old one, nothing else left"],
     "game overwrite=False": ["FileExistsError naming the file, file unchanged"],
     "game folder target": ["capture_game('hud.png/') raises IsADirectoryError, the file unchanged, nothing else"],
+    "poses late shot": ["raises PoseCaptureError", "watched when PIE ended",
+                        "PIE ended: the old files are as they were", "PIE ended: nothing left but the old files",
+                        "PIE ended: the watch has ended"],
     "engine export": ["export_render_target onto an existing file replaces it at that name",
                       "export_render_target to a name ending .vibeue-tmp writes a PNG at exactly that name"],
     "warm success": ["replaced by a complete 256x144 PNG, nothing else left",
@@ -131,6 +137,7 @@ async def phase_pie(results, out_dir):
     engine = os.path.join(out_dir, "engine")
     folder = os.path.join(out_dir, "poses")
     targets = [os.path.join(folder, n) for n in NAMES]
+    late = {}
     async with vibeue.pie_session(1280, 720) as session:
         world = session["world"]
         await asyncio.sleep(1.0)
@@ -219,7 +226,35 @@ async def phase_pie(results, out_dir):
             case.check(CASES["game overwrite=False"][0], ("FileExistsError", True, before),
                        (type(exc).__name__, hud in str(exc), _base_stamp([hud])))
 
+        # The shot is still pending when the wait ends (wait cut to 0 s), and PIE ends right after, while the late
+        # shot is being watched. It may land before PIE ends or never.
+        with _case(results, "poses late shot") as case:
+            real_shot = vibeue._highres_shot
 
+            async def no_wait(world_, path, width, height, timeout_s=30.0):
+                return await real_shot(world_, path, width, height, timeout_s=0.0)
+
+            for path in targets:
+                make_old(path, "old " + os.path.basename(path))
+            late["listing"], late["before"] = listing(folder), _base_stamp(targets)
+            vibeue._highres_shot = no_wait
+            try:
+                _, late["exc"] = await _attempt(lambda: vibeue.capture_poses(POSES, folder, size=SIZE, settle=0.3,
+                                                                             buffers=("BaseColor",)))
+            finally:
+                vibeue._highres_shot = real_shot
+            late["watches"] = len(getattr(vibeue, "_LATE_WATCHES", ()))
+            case.done.update(CASES["poses late shot"])     # checked below, once PIE has ended
+    if "watches" in late:                       # the case above ran to its end
+        name = "poses late shot: "
+        results.details[name + "error"] = error_text(late.get("exc"))
+        results.check(name + "raises PoseCaptureError", vibeue.PoseCaptureError, type(late.get("exc")))
+        results.check(name + "watched when PIE ended", 1, late["watches"])
+        await asyncio.sleep(LATE_S + 2.0)       # the editor keeps ticking; the watch must end by itself
+        results.check(name + "PIE ended: the old files are as they were", late["before"], _base_stamp(targets))
+        results.check(name + "PIE ended: nothing left but the old files", late["listing"], listing(folder))
+        results.check(name + "PIE ended: the watch has ended", 0,
+                      len(getattr(vibeue, "_LATE_WATCHES", {"no _LATE_WATCHES in this vibeue"})))
 
 
 def _scene_captures():
@@ -390,10 +425,18 @@ async def run(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     results = Results(echo=False)
     results.expect(*["{}: {}".format(label, n) for label, names in CASES.items() for n in names])
-    for phase in (phase_pie, phase_editor):
-        try:
-            await phase(results, out_dir)
-        except Exception as exc:
-            results.check("{} ran to its end".format(phase.__name__), "no exception", error_text(exc))
+    saved = getattr(vibeue, "_LATE_TEMP_S", None)
+    vibeue._LATE_TEMP_S = LATE_S          # a late-shot watch ends within the test's patience
+    try:
+        for phase in (phase_pie, phase_editor):
+            try:
+                await phase(results, out_dir)
+            except Exception as exc:
+                results.check("{} ran to its end".format(phase.__name__), "no exception", error_text(exc))
+    finally:
+        if saved is None:
+            del vibeue._LATE_TEMP_S
+        else:
+            vibeue._LATE_TEMP_S = saved
     results.finish()
     return results.as_dict()

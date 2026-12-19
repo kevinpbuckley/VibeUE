@@ -3914,6 +3914,9 @@ def _png_trim(path) -> int:
 
 _STAGE_PREFIX = ".vibeue-stage-"
 _SLOT_EXT = ".vibeue-tmp"   # no importer handles it: the auto-reimport of a /Game folder leaves the images alone
+_LATE_TEMP_S = 60.0     # how long a stage folder is kept for a HighResShot that had not arrived when its call ended
+_LATE_QUIET_S = 2.0     # ... and, once that shot has arrived, how long with nothing new before the folder goes
+_LATE_WATCHES = set()   # handles of the watches still running
 
 
 _PNG_CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}    # PNG colour type -> channels: grey, RGB, grey + alpha, RGBA
@@ -4093,6 +4096,56 @@ def _clear_stage(path, identity, names, who):
     return True
 
 
+def _watch_stage(path, identity, names, pending, who) -> None:
+    """Finish the clean-up of a stage folder later: its call ended while a HighResShot it asked for had not arrived
+    (`pending`: the file names the engine was given), or the folder could not be removed at once (a file in it still
+    open).
+
+    On every Slate post-tick, while path is still the folder the call made (_stage_identity, rechecked before each
+    removal), it deletes the call's own files in it (`names`; an arriving shot is deleted at once). Once every
+    pending shot has arrived and _LATE_QUIET_S has passed with nothing new, or after _LATE_TEMP_S, it removes the
+    folder and stops. It never deletes anything else: not a file it did not name, and nothing more once path is
+    gone or is another folder, a link or a junction (then it stops and logs it). A tick queued before the watch
+    stopped does nothing. Left behind can be a .vibeue-stage-* folder (logged): a shot that lands after the watch
+    ended (the engine re-creates the folder: FileManagerGeneric.cpp, CreateFileWriterInternal), a file still open
+    after _LATE_TEMP_S, a file the call did not name, or a folder that was moved or replaced.
+    """
+    start = time.monotonic()
+    state = {"active": True, "handle": None, "waiting": set(pending), "last": start}
+
+    def stop(note):
+        state["active"] = False
+        if note:
+            unreal.log_warning("{}: {}".format(who, note))
+        _unregister_handle(state["handle"])
+        _LATE_WATCHES.discard(state["handle"])
+
+    def _tick(_delta_seconds):
+        if not state["active"]:
+            return              # queued before the watch stopped
+        now = time.monotonic()
+        for name in names:
+            if identity is None or _stage_identity(path) != identity:
+                stop("{} is gone or is no longer the folder this call made; nothing more in it was "
+                     "deleted".format(path))
+                return
+            try:
+                os.remove(os.path.join(path, name))
+            except OSError:
+                continue        # not there (yet), or still open
+            state["waiting"].discard(name)
+            state["last"] = now
+        late = now - start >= _LATE_TEMP_S
+        if not state["waiting"] and now - state["last"] >= _LATE_QUIET_S or late:
+            removed = _clear_stage(path, identity, names, who)
+            if removed is not False or late:
+                stop(None if removed is not False else "could not remove {}; it holds no file of anyone else's "
+                     "this call knows of".format(path))
+
+    state["handle"] = unreal.register_slate_post_tick_callback(_tick)
+    _LATE_WATCHES.add(state["handle"])
+
+
 def _publish_new(source, target, check=None) -> None:
     """Put source at target only when target does not exist, with no window between the check and the write;
     FileExistsError otherwise. Windows: os.rename (MoveFileEx without MOVEFILE_REPLACE_EXISTING). POSIX: os.link,
@@ -4142,9 +4195,11 @@ class _ImageStage(object):
       present at its final recheck; and each image is written without replacing (_publish_new), so a target created
       after that recheck is refused, not replaced. Where that is not possible (no hard links on POSIX) the image is
       not written.
-    - Clean-up removes the call's files and the stage folder only. If that fails (a file in it still open, a file the
-      call did not name) or a HighResShot lands in it after the call, a .vibeue-stage-* folder is left behind;
-      nothing else can be.
+    - Clean-up removes the call's files and the stage folder only. When a HighResShot asked for in it had not
+      arrived (late=True slot, not frozen) or a file in it is still open, the folder is kept and removed later by
+      _watch_stage. A .vibeue-stage-* folder can be left behind (a shot that lands after the watch ended, Slate
+      stopping first, a file still open after _LATE_TEMP_S, a file the call did not name, or a folder that was
+      replaced); nothing else can be.
     Not covered: other processes writing inside the stage folder.
     """
 
@@ -4265,6 +4320,14 @@ class _ImageStage(object):
         if path is None:
             return
         names = self._names()
+        try:
+            if not self._pending and _clear_stage(path, self._identity, names, self.who) is not False:
+                return
+            if _slate_running():
+                _watch_stage(path, self._identity, names, self._pending, self.who)
+                return
+        except Exception as exc:
+            unreal.log_warning("{}: could not watch {}: {}".format(self.who, path, exc))
         if _clear_stage(path, self._identity, names, self.who) is False:
             unreal.log_warning("{}: could not remove {}".format(self.who, path))
 
