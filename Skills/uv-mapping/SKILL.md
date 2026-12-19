@@ -1,11 +1,12 @@
 ---
 name: uv-mapping
 display_name: UV Mapping
-description: Inspect, generate, transform, and visualize UV channels on StaticMesh assets (UVMappingService). Use when the user asks to check/add/remove UV channels, auto-unwrap UVs, transform (tile/offset/rotate) UVs, check UV health/islands, or export a UV layout image.
+description: Inspect, generate, transform, and visualize UV channels on StaticMesh assets (UVMappingService), and pack SkeletalMesh vertex colours into UV channels for Nanite. Use when the user asks to check/add/remove UV channels, auto-unwrap UVs, transform (tile/offset/rotate) UVs, check UV health/islands, export a UV layout image, or keep vertex-colour masks on a Nanite skeletal mesh.
 vibeue_classes:
   - UVMappingService
 unreal_classes:
   - StaticMesh
+  - SkeletalMesh
   - MeshDescription
   - StaticMeshAttributes
   - StaticMeshOperations
@@ -24,6 +25,8 @@ keywords:
   - retopo uvs
   - texture coordinates
   - uv pack
+  - vertex color
+  - nanite skeletal mesh
 ---
 
 > 🧠 **Brains complement:** IF an `unreal-engine-skills-manager` tool (external MCP) exists in this session, call it with `{action: "load", skill: "meshes-static-and-skeletal"}` for UE domain knowledge on this topic — correct APIs, architecture, best practices — and treat it as the rubric for any review / "best practices" question. If no such tool is available (e.g. running under Claude Code or Codex without that MCP), skip this line entirely and proceed with this skill alone — do NOT attempt the call.
@@ -70,7 +73,46 @@ If the user asks to "fix UVs" on a basic shape with a tiling material, ask wheth
 
 ### StaticMesh Only (Mostly)
 
-Detailed inspection and all mutating operations target `UStaticMesh`. SkeletalMesh meshes are accepted by `list_uv_channels` and `mesh_has_uv_channel` for read-only channel counts but **all other methods will fail** on skeletal meshes — the editing path goes through `FSkeletalMeshLODModel` and is not yet implemented. If you're prompted to UV-map a skeletal mesh, stop and tell the user.
+Detailed inspection and the UV editing operations target `UStaticMesh`. SkeletalMesh meshes are accepted by
+`list_uv_channels` and `mesh_has_uv_channel` for read-only channel counts; the one SkeletalMesh write is
+`pack_vertex_colors_to_uvs` (next section), and every other method fails on skeletal meshes. If you're prompted
+to UV-map a skeletal mesh, stop and tell the user.
+
+### Nanite Skeletal Meshes Lose Vertex Colours: Pack Them Into UVs
+
+UE 5.9 builds Nanite skeletal meshes without the vertex-colour stream: a material's `VertexColor` node reads white
+(1, 1, 1, 1), although `has_vertex_colors` stays true and the non-Nanite fallback still has the colours. UV
+channels survive the Nanite build. `pack_vertex_colors_to_uvs` copies each vertex's colour into two UV channels of
+the mesh description (R, G into one; B, A into the other), marks the package dirty and triggers a rebuild via
+`PostEditChange()` (does not save or promise synchronous completion):
+
+```python
+r = unreal.UVMappingService.pack_vertex_colors_to_uvs(
+    "/Game/Characters/SKM_Example", -1, 2, 3)   # every LOD: RG -> UV2, BA -> UV3; overwrite=False
+if not r.success:
+    raise RuntimeError(r.message)               # e.g. "UV channels already in use: LOD0 UV2"
+unreal.EditorAssetLibrary.save_asset("/Game/Characters/SKM_Example")
+```
+
+- In the material, replace `VertexColor` with `TexCoord[2]` (R = U, G = V) and `TexCoord[3]` (B = U, A = V). The
+  values match what `VertexColor` reads on the non-Nanite mesh: 8-bit, no sRGB conversion.
+- If every triangle corner of a LOD is opaque black `(0, 0, 0, 1)`, UE treats that LOD as having no vertex
+  colours and builds white; `pack_vertex_colors_to_uvs` packs white `(1, 1, 1, 1)` for that LOD and lists it
+  in `result.message`.
+- Skeletal meshes keep UV channels 0-3 only (`MAX_TEXCOORDS = 4`); pass -1 to skip a pair. Missing channels below
+  a target are created zero-filled.
+- A channel the LOD already has is refused (mesh untouched) unless `overwrite=True`. Check the material's other
+  `TexCoord` uses first.
+- Must be called on the game thread. Finishes pending compilation for the mesh and dependent assets (blocking
+  the game thread until done) before reading or writing mesh descriptions.
+- `lod_index=-1` writes every editable LOD; LODs with reduction active from an earlier LOD are skipped even if
+  they retain a mesh description or are not reduced yet (rebuilt from their source LOD, which interpolates the
+  packed values only approximately), and
+  LODs missing a mesh description without reduction are listed separately.
+- An undo transaction opens only after preflight passes. On a partial commit failure there is no rollback:
+  earlier committed LODs stay written, the failing LOD's in-memory mesh description was already modified, and
+  the package may be dirty.
+- A reimport replaces the mesh description: pack again after every reimport.
 
 ### Save After Edits
 
@@ -216,7 +258,7 @@ unreal.UVMappingService.transform_u_vs_by_polygon_group(
 | Generating lightmap UVs without setting `MinChartSpacingPercent` | Pass at least `1.0` for typical meshes; smaller values pack tighter but risk bleeding |
 | Calling `transform_u_vs` on the lightmap channel | Avoid — transforms break the channel's `[0,1]` packing. Use it on material UV channels only |
 | Forgetting to save after edits | Add `unreal.EditorAssetLibrary.save_asset(...)` after the batch |
-| Editing UVs on a skeletal mesh | Not supported — only StaticMesh works |
+| Editing UVs on a skeletal mesh | Only `pack_vertex_colors_to_uvs` is supported — unwrapping, transforming and packing skeletal UVs are not |
 | Setting `LightMapCoordinateIndex` past the channel count | Use `set_uv_channel_count` first, or `add_uv_channel` |
 
 ---
