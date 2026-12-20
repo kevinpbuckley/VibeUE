@@ -121,7 +121,13 @@ if not ok:
 
 - `apply_changes` **validates the scratch graphs before compiling** (duplicate same-named Map
   Get/Set pins used to fire a fatal engine assert and crash the editor — now it refuses with an
-  error naming the node/pin) and returns `False` when the compile produced errors.
+  error naming the node/pin) and returns `False` when the compile produced errors. A failed call
+  saves nothing: the file on disk keeps the last saved version (a never-saved system gets no file),
+  and the broken edits stay in memory (the package is dirty; a later save-all would write them).
+  Fix and apply again. To discard them in a system saved before, reload it from disk; this drops
+  every unsaved change in that package, and the default mode asks first (refuses when unattended):
+  `ok, msg = unreal.EditorLoadingAndSavingUtils.reload_packages([unreal.find_package(S)],
+  unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)` (check `ok`).
 - Epic's `NiagaraToolsets.NiagaraToolset_System.GetSystemCompileState(system)` returns the
   aggregate status plus per-script compile info and compile events (the actual Niagara translator
   messages, with severity). Call it after any failed compile instead of bisecting the graph.
@@ -190,7 +196,8 @@ on the Map Get node is likewise `Module.<Name>` — list pins with `get_node_pin
 ### What `apply_changes` does
 
 A single call validates scratch graphs, notifies the editor that each scratch script was applied,
-then recompiles and saves the system. The editor may reinitialize running instances of that system.
+then recompiles the system and saves it if the compile has no errors. The editor may reinitialize
+running instances of that system.
 
 Call it **once** at the end of a batch of graph edits — not after every node creation.
 

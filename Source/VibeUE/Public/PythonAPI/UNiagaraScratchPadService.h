@@ -127,6 +127,16 @@ struct FNiagaraScratchConnectionInfo
  *    GetStackInputData / SetStackInputData / GetStackInputSchema / GetModuleSchema
  *  - emitter and system data, sim target, user variables: GetEmitterData / SetEmitterData /
  *    GetSystemData / SetSystemData / AddUserVariables / GetUserVariables
+ *    UE 5.9: AddUserVariables cannot add a Data Interface user variable (e.g. an ArrayFloat4). Given a
+ *    default value it returns without an error and adds nothing (the log says "We do not support setting
+ *    data interfaces in SetParameter_InternalUseOnly() currently."); without one it fails ("no fixed
+ *    size"). Instead read the variable in a scratch module and let the compile add it. For User.Samples:
+ *    add_pin(MapGet, "Output", "ArrayFloat4", "User.Samples"); a Custom HLSL node "Samples.Length(Count);"
+ *    with an ArrayFloat4 input Samples and an int output Count; add_module_output("Particles.SampleCount",
+ *    "int"); connect User.Samples -> Samples and Count -> Particles.SampleCount; apply_changes().
+ *    GetUserVariables then lists User.Samples. A Map Get pin wired to nothing does not add it. add_pin
+ *    knows these Data Interface types: ArrayFloat, ArrayFloat2/3/4, ArrayPosition, ArrayInt, Grid2D and
+ *    RenderTarget2D.
  *  - compile state, stack issues and their fixes: GetSystemCompileState / GetStackIssues /
  *    ApplyStackIssueFix
  *  - ColorFromCurve KEYFRAMES: GetStackInputData / SetStackInputData on the curve's data-interface
@@ -141,7 +151,7 @@ struct FNiagaraScratchConnectionInfo
  * inputs/outputs, and wires pins together -- what MaterialNodeService does for material graphs.
  *
  * Every mutation writes the scratch script asset directly, with no open editor. Call apply_changes()
- * once at the end to notify the editor, recompile and save.
+ * once at the end to notify the editor, recompile and, if the compile has no errors, save.
  *
  * Typical workflow (build a Custom-HLSL splat module):
  *   import unreal
@@ -337,7 +347,9 @@ public:
 	/**
 	 * Add a typed input or output pin to a node that supports dynamic pins (Custom HLSL, Map Get, Map Set).
 	 *
-	 * For Custom HLSL nodes the pin name becomes the variable name in the HLSL body.
+	 * For Custom HLSL nodes the pin name becomes the variable name in the HLSL body. A name Niagara would
+	 * change is refused, for example an HLSL keyword ("Packed" -> "PACKED_VAR"), a character HLSL does
+	 * not allow, a leading digit or a name the node already has; the message names what Niagara would use.
 	 * For Map Get / Map Set the pin name should be a namespaced parameter (e.g. "Module.TireRadius",
 	 * "Output.SplatLine.Result"); if you pass a bare name the service applies the node's default namespace.
 	 *
@@ -462,14 +474,20 @@ public:
 	// =================================================================
 
 	/**
-	 * Validate scratch graphs, notify the editor, recompile, and save. Call once after a batch of edits.
+	 * Validate scratch graphs, notify the editor, recompile, and save if the compile succeeded. Call once
+	 * after a batch of edits.
 	 * The editor may reinitialize running instances of the affected system.
 	 *
 	 * Before compiling, the scratch graphs are validated (e.g. duplicate same-named pins on Map Get/Set
 	 * nodes, which would fire a fatal engine assert inside RequestCompile) — a corrupt graph fails fast
 	 * with a clear error instead of crashing the editor. On compile errors, the real per-script Niagara
 	 * compiler messages are logged and False is returned; read them with Epic's
-	 * NiagaraToolsets.NiagaraToolset_System.GetSystemCompileState.
+	 * NiagaraToolsets.NiagaraToolset_System.GetSystemCompileState. A failed call saves nothing: the file
+	 * on disk keeps the last saved version (a never-saved system gets no file), and the edits stay in
+	 * memory with the package dirty. Fix them and call again. To discard them in a system saved before,
+	 * EditorLoadingAndSavingUtils.reload_packages([package], ReloadPackagesInteractionMode.ASSUME_POSITIVE)
+	 * reloads it from disk, dropping every unsaved change in that package; check its result (the default
+	 * mode asks first, or refuses when unattended).
 	 *
 	 * @return True if validation and recompilation succeeded with no errors
 	 *
