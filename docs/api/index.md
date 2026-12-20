@@ -32,7 +32,7 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | [LandscapeMaterialService](LandscapeMaterialService.md) | `VibeUE.LandscapeMaterialService` | 19 | 13 | Landscape material service exposed directly to Python. |
 | [LandscapeService](LandscapeService.md) | `VibeUE.LandscapeService` | 78 | 77 | Landscape Service |
 | [MapBlockoutService](MapBlockoutService.md) | `VibeUE.MapBlockoutService` | 19 | 19 | UMapBlockoutService — procedural FPS-map blockout from a VibeUE landscape. |
-| [MaterialNodeService](MaterialNodeService.md) | `VibeUE.MaterialNodeService` | 3 | 3 | Material Node Service |
+| [MaterialNodeService](MaterialNodeService.md) | `VibeUE.MaterialNodeService` | 4 | 4 | Material Node Service |
 | [NiagaraEmitterService](NiagaraEmitterService.md) | `VibeUE.NiagaraEmitterService` | 1 | 1 | Niagara Emitter Service - hue rotation of an emitter's colour curve. |
 | [NiagaraScratchPadService](NiagaraScratchPadService.md) | `VibeUE.NiagaraScratchPadService` | 19 | 18 | Niagara Scratch Pad Service - the inside of a scratch-pad module's node graph. |
 | [PIEActorService](PIEActorService.md) | `VibeUE.PIEActorService` | 7 | 7 | Spawn and destroy transient actors inside a running Play-In-Editor (PIE) world. |
