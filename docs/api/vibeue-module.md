@@ -378,7 +378,7 @@ the host releases those maps before the load, and when it cannot, load_level ret
 editor log says why. Without it, release a resident map with
 unreal.EditorLoadingAndSavingUtils.unload_packages once no Python variable holds it.
 
-Unsaved changes (issue #680): load_level refuses while the open level has unsaved changes
+Unsaved changes (issue #680): the load is refused (policy FAIL) while the open level has unsaved changes
 ("LoadLevel: There are unsaved level changes in /Temp/... Save them before loading a level, or
 load it with UnsavedChangesPolicy"). With discard_temp=True (default), when the open level is a
 never-saved /Temp/ level (a scratch world from a turnaround, preview or new_level) and no real map
