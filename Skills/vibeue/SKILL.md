@@ -62,9 +62,10 @@ The rules the runner enforces, and what it returns:
 - **Rejected calls**: `time.sleep` (use `await asyncio.sleep(...)`), `subprocess.run` / `call` /
   `check_output` (use `asyncio.create_subprocess_exec`), `requests.*` / `urllib.request.urlopen` (use
   `deep_research` or an async client), and `unreal.ToolsetRegistry.execute_tool` (use `call_tool`).
-- **Top-level `await` works**, and the editor ticks during each await. Yield in long loops with
-  `await asyncio.sleep(0)`. Keep one call well under a minute: the client times out while the script
-  keeps running.
+- **Top-level `await` works**, and the editor ticks while the script awaits. Yield in long loops with
+  `await asyncio.sleep(0)`, but it is not one frame: the engine resumes the script 1-4 times per tick, so
+  pace per-frame work with `next_tick()` ("Once per engine tick" below). Keep one call well under a
+  minute: the client times out while the script keeps running.
 - **Each call has a fresh namespace.** `unreal` and `asyncio` are pre-imported; repeat your other imports
   in every script. Only module state (a module you import) lives on between calls.
 - **Calling a tool from Python**: `await call_tool("<Toolset full name>.<Tool>", **camelCaseArgs)`, already
@@ -267,7 +268,7 @@ async def rebuild(job):                       # takes the job (optional) to repo
     for i, path in enumerate(paths):
         ...                                   # one step
         job.report(i / len(paths), path)
-        await asyncio.sleep(0)                # the editor ticks between steps
+        await asyncio.sleep(0)                # yield (several steps can share one frame)
     return {"done": len(paths)}
 vibeue.start_job(rebuild, "rebuild")          # returns at once; the job keeps running after this call
 # any later call (or `python scripts/vibeue_client.py job rebuild` from a shell):
@@ -282,6 +283,34 @@ is also written to a JSON file of its own under `Saved/VibeUE/Jobs` (the `file` 
 the key); after an editor restart `job_status` reads that file and says `lost` for a job that was still running. A job runs only while it awaits: never `time.sleep` in one.
 `cancel_job(key)`, `jobs()`, `await wait_job(key, timeout_s)`, `editor_busy()` (the counters `wait_idle`
 reads) complete the set.
+
+**Once per engine tick.** The engine polls that asyncio loop from its core ticker and resumes ready tasks
+several times per tick: on UE 5.9 (blank `-nullrhi` editor) 2,000 `await asyncio.sleep(0)` resumes spanned
+892 ticks, 1-4 per tick, and `asyncio.sleep(0.001)` up to 7. So a loop that does one action per
+`sleep(0)` (input, a counter, a spawn) does it several times per frame, and `sleep(0)` cannot wait a frame.
+`unreal.register_ticker_callback(fn, delay=0.0)` calls `fn(delta_seconds)` once per core-ticker tick, which
+was one per engine frame, until `fn` returns False; `unreal.unregister_ticker_callback(handle)` removes it.
+Await it as a future:
+
+```python
+def next_tick():
+    """Resolves on the next core-ticker tick (one engine frame); the callback removes itself."""
+    fut = asyncio.get_running_loop().create_future()
+
+    def _once(delta_s):
+        if not fut.done():
+            fut.set_result(delta_s)
+        return False                  # one-shot
+
+    unreal.register_ticker_callback(_once)
+    return fut
+```
+
+`await next_tick()` in a loop advanced one frame per iteration in the measured runs (resuming in a later frame
+is what is guaranteed). To wait until N frames have passed, compare
+`unreal.SystemLibrary.get_frame_count()` against its start value between awaits.
+A `--commandlet` run does not tick: a registered ticker callback ran 0 times in 1 s, so `next_tick()`
+never resolves there.
 
 **From a shell, or a session whose MCP tools never connected:** `scripts/vibeue_client.py` (standard library
 only) handles the session, runs `py <file>`, `exec "<code>"`, `call <toolset> <tool> '<json>'` and `job

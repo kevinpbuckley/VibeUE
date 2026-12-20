@@ -556,7 +556,7 @@ running, unless replace=True (the old one is cancelled first).
         for i, path in enumerate(paths):
             ...                                    # one step of real work
             job.report(i / len(paths), path)       # progress, message
-            await asyncio.sleep(0)                 # let the editor tick between steps
+            await asyncio.sleep(0)                 # yield (not one frame: see below)
         return {"rebuilt": len(paths)}
     vibeue.start_job(rebuild, "rebuild-materials")
     # ... any later call:
@@ -569,7 +569,8 @@ readable after an editor restart (it then reads "lost" if it was still running).
 digest of the exact key (so "bake pass" and "bake_pass" never share a record). The result is kept as a JSON-ready copy (objects as paths),
 so a finished job never pins Unreal objects. Inside the work, job_progress() / current_job() reach
 the job without a parameter. A job runs only while it awaits: give long loops an
-`await asyncio.sleep(0)` per step. Never time.sleep in a job.
+`await asyncio.sleep(0)` per step. Never time.sleep in a job. A step is not a frame: the engine resumes a
+job several times per tick, so pace once-per-frame work with unreal.register_ticker_callback.
 ```
 
 ### current_job
