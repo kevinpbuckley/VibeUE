@@ -69,14 +69,23 @@ struct FLandscapeInfo_Custom
 	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
 	int32 NumSubsections = 0;
 
+	/** Components of the landscape that are loaded (under World Partition: all of them when UnloadedProxyCount is
+	 *  0). For a streaming proxy's entry in ListLandscapes, its own components. */
 	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
 	int32 NumComponents = 0;
 
+	/** Vertices across the whole landscape, unloaded World Partition proxies included. While a proxy is unloaded
+	 *  its whole grid cell counts, so a landscape whose edge cells are not full reads a little large until loaded. */
 	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
 	int32 ResolutionX = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
 	int32 ResolutionY = 0;
+
+	/** World Partition streaming proxies of the landscape that are not loaded (0 outside World Partition, and for
+	 *  a landscape in a level instance or sublevel). */
+	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
+	int32 UnloadedProxyCount = 0;
 
 	UPROPERTY(BlueprintReadWrite, Category = "Landscape")
 	FString MaterialPath;
@@ -2289,6 +2298,11 @@ public:
 	 * Splines are also NOT transferred — rebuild them after resizing.
 	 *
 	 * Implementation uses export → delete → create → bilinear-resample → reimport.
+	 *
+	 * Fails, changing nothing (ErrorMessage says why), when the new sizes are invalid, while any World Partition
+	 * streaming proxy of the landscape is unloaded, or when the landscape is split into World Partition streaming
+	 * proxies but the current level is not partitioned. A landscape split into World Partition streaming proxies
+	 * stays split, with grid cells of about the same size; one that is not stays one actor.
 	 *
 	 * @param LandscapeNameOrLabel - Name or label of the landscape to resize
 	 * @param NewComponentCountX - New number of components in X

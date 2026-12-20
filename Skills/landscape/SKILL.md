@@ -187,6 +187,13 @@ result = unreal.LandscapeService.create_landscape(
   - `analyze_terrain`: `.success` False, reason in `.error_message`. `get_slope_map`: an empty list. Both need
     the area asked for loaded, or every proxy for the whole landscape (`radius <= 0`; both X bounds 0).
   - `find_flat_areas` always needs every proxy: an empty list otherwise, which looks like "none found".
+- **`resize_landscape` needs every proxy loaded too**, and fails without changing anything otherwise. It
+  keeps a streaming landscape split into proxies, with grid cells of about the same size (and a landscape
+  that was never split stays one actor).
+- **`get_landscape_info`**: `resolution_x/y` cover the whole landscape, unloaded proxies included (an unloaded
+  proxy counts as its full grid cell, so a landscape with part-filled edge cells reads a little large);
+  `num_components` counts the loaded components, and `unloaded_proxy_count` says how many proxies are not
+  loaded (when it is above 0, `num_components` is short of the total).
 
 ### 🚨 Save semantics: the dirty list lies — audit with `get_last_landscape_write()` + `git status`
 
@@ -456,7 +463,7 @@ Do this in separate steps:
 | `result.resolution_x` / `.resolution_y` on HeightmapImportResult | The field is `result.resolution` — a **string** like `"1009x1009"`, not separate ints. Split it if you need numbers. |
 | Treating `get_height_at_location()` as a float | It returns a `LandscapeHeightSample` struct — use `.height` (float) and `.valid` (bool); `float(sample)` / `f"{sample}"` raise TypeError |
 | Clearing a World-Partition landscape (parent + streaming proxies) | `delete_landscape(label)` now removes the streaming proxies too by default (`include_proxies=True`): it unregisters each `LandscapeStreamingProxy` sharing the landscape's GUID from the `LandscapeInfo`, destroys the proxies, then the parent. Pass `include_proxies=False` for the parent actor only. **Do NOT `destroy_actor` the proxies yourself** — destroying a proxy while the `LandscapeInfo` still references it crashes the editor (access violation in the Landscape module). With the editor closed, deleting the proxy package files under `__ExternalActors__` is the other safe route. |
-| `info.component_count_x` / `info.component_count_y` | `info.num_components` is the TOTAL count (e.g. 64 for 8×8) — there are no per-axis fields |
+| `info.component_count_x` / `info.component_count_y` | `info.num_components` is the TOTAL count (e.g. 64 for 8×8), of loaded components when `info.unloaded_proxy_count` is above 0 — there are no per-axis fields |
 | `info.rotation.x` (Rotator) | Rotator fields are `.roll` / `.pitch` / `.yaw` — there is no `.x/.y/.z` on Rotator (only Vector has those) |
 
 ---
