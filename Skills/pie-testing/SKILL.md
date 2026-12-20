@@ -251,7 +251,18 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   every ToolsetRegistry toolset, VibeUE's own included (`vibeue.exec_tool("VibeUE.WorkflowService",
   "GetEnvironment")`), are there: VibeUE registers its toolsets in any non-cook commandlet, without the MCP bridge,
   signals or journal. Not there: MCP, PIE, viewport or scene captures, `--map` (refused with exit 64; load a level
-  in the script if you must), and anything waiting for editor frames (`await` is plain asyncio). The process
+  in the script if you must), and anything waiting for editor frames (`await` is plain asyncio). Also missing:
+  `StaticMeshEditorSubsystem` (`get_editor_subsystem` returns None; the class exists): use the mesh's own methods
+  (`mesh.get_num_lods()`), and switch Nanite by writing the struct back (`ns = mesh.get_editor_property(
+  "nanite_settings")`, `ns.set_editor_property("enabled", True)`, `mesh.set_editor_property("nanite_settings",
+  ns)`; tested in an editor, and the saved setting read back in a commandlet). The asset registry does no
+  start-up search (`-run=pythonscript` is not in `CommandletsUsingAR`):
+  `list_assets` of an engine plugin's content (`/Niagara/DefaultAssets`) returned nothing until
+  `unreal.AssetRegistryHelpers.get_asset_registry().scan_paths_synchronous([path], True)`; saved `/Game` content
+  was listed. After `load_level` of a World Partition map, the spatially loaded fixture actors were absent
+  until explicitly loaded: load them with
+  `wpl = unreal.WorldPartitionBlueprintLibrary`, `wpl.load_actors([d.get_editor_property("guid") for d in
+  wpl.get_actor_descs()])`. The process
   exits by itself; a hang is killed at `--start-timeout + --timeout`. Measured on a 11k-asset game project beside
   its open GUI editor: 16-19 s for a whole run (warm), 134 s on the first cold start. Use it for read-only audits
   and batch asset work: it does not depend on a shared editor that another agent may close mid-run.

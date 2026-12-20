@@ -614,6 +614,13 @@ is its physics asset). It raises for a path that is neither a StaticMesh nor a S
 settings: `FoliageService.foliage_summary` (foliage skill);
 a material instance's overrides: `MaterialNodeService.material_instance_overrides` (materials skill).
 
+**Skeletal Nanite changes: read the counts, not the log.** Writing `nanite_settings` back with
+`set_editor_property` rebuilds a skeletal mesh on every call (`USkeletalMesh::PostEditChangeProperty` calls
+`Build()`), but the build first asks the DDC, and `Built Skeletal Mesh` is logged only when it misses
+(SkeletalMeshRenderData.cpp). Switching Nanite off and on again, or writing unchanged settings, brings the cached
+data back with no such line (blank 5.9 host, skeletal cube: 48 Nanite triangles back, 0 new lines). Judge a change
+by `mesh_summary(path).nanite_triangles` (it finishes the build first), not by the log line.
+
 ### Export a texture: use `export_texture`, NOT `AssetExportTask` + `TextureExporterPNG`
 
 **Never export a texture with `unreal.AssetExportTask` and an explicit exporter (`TextureExporterPNG`,
