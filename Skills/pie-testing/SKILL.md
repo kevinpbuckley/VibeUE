@@ -345,7 +345,9 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   into one labelled PNG with the engine (texture import, a Canvas into a render target, export): no
   Python package is needed, and the editor's Python has no imaging library. Labels default to the
   file names; each image is fitted into its tile. The colours match the source (mean RGB 108.7 /
-  149.2 / 137.3 against 108.7 / 149.3 / 137.3). Needs a rendering editor.
+  149.2 / 137.3 against 108.7 / 149.3 / 137.3). Needs a rendering editor. It leaves the open map
+  clean, and a sheet may be up to 16384 px a side (larger raises `ValueError` before drawing; one
+  near that size needs several GB of memory).
 - `vibeue.PoseCamera(world, hide_ui)` (`open()` / `set_pose(name, pose)` / `close()`) is the camera
   part on its own, for a loop of your own; `close()` restores the view target and destroys it.
 
