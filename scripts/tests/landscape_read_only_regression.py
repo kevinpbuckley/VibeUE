@@ -84,13 +84,14 @@ async def build_fixture():
     assert svc.set_height_in_region(LABEL, 0, 0, RES, RES, heights), "set_height_in_region failed"
 
     # A second edit layer with its own content, so the merged heightmap differs from layer 0.
-    lsub = unreal.get_editor_subsystem(unreal.LandscapeEditorSubsystem)
+    # UE 5.9.0 removed LandscapeEditorSubsystem's get_edit_layer_names / create_edit_layer / set_active_edit_layer
+    # (the 5.9 previews had them); the landscape has create_edit_layer / get_edit_layer / reorder_edit_layer, and
+    # Python cannot set the editing layer. LandscapeService writes into the editing layer, else the bottom one (a
+    # new landscape has none set), so the extra layer goes to the bottom and raise_lower_region writes into it.
     landscape = [a for a in unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
                  if isinstance(a, unreal.Landscape) and a.get_actor_label() == LABEL][0]
-    names = [str(n) for n in lsub.get_edit_layer_names(landscape)]
-    if EXTRA_EDIT_LAYER not in names:
-        lsub.create_edit_layer(landscape, EXTRA_EDIT_LAYER)
-    lsub.set_active_edit_layer(landscape, EXTRA_EDIT_LAYER)
+    extra = _edit_layer(landscape) or landscape.create_edit_layer(EXTRA_EDIT_LAYER)
+    landscape.reorder_edit_layer(extra, 0)
     assert svc.raise_lower_region(LABEL, 4200.0, 4200.0, 800.0, 800.0, 350.0, 400.0), "raise_lower_region failed"
 
     # A painted layer.
@@ -102,7 +103,15 @@ async def build_fixture():
         await asyncio.sleep(0.1)
     unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
     svc.save_landscape(LABEL)
-    return {"edit_layers": [str(n) for n in lsub.get_edit_layer_names(landscape)], "dirty_after_save": _dirty()}
+    return {"extra_edit_layer": _edit_layer(landscape) is not None, "dirty_after_save": _dirty()}
+
+
+def _edit_layer(landscape):
+    """The extra edit layer, or None: get_edit_layer raises for a name the landscape does not have."""
+    try:
+        return landscape.get_edit_layer(EXTRA_EDIT_LAYER)
+    except RuntimeError:
+        return None
 
 
 def _readers(out_dir):
