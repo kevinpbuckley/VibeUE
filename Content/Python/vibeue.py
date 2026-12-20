@@ -3362,6 +3362,18 @@ def _pie_running() -> bool:
         return game_world() is not None
 
 
+# StartPIE gives up after its own 30 s. When its play session exists by then, its error says so and asks not to call
+# StartPIE again (GetStartupTimeoutError, EditorAppToolset.cpp, UE 5.9: phases Starting and WarmingUp).
+_PIE_STILL_COMING_UP = ("PIE is still starting:", "PIE started, but the wait ran out")
+# StopPIE's error when no play session is left (EditorAppToolset.cpp, UE 5.9).
+_PIE_NOT_RUNNING = "A play session is not currently running"
+
+
+def _pie_outlived_start(error) -> bool:
+    """Whether StartPIE's error is one of the engine's two that say its play session exists and keeps loading."""
+    return any(text in str(error) for text in _PIE_STILL_COMING_UP)
+
+
 # A measured game viewport smaller than the window asked for by more than this (pixels) is reported.
 _VIEWPORT_SLACK_PX = 8
 # Room around a floating PIE window for its frame and title bar (about 6 x 40 px in UE 5.9), with spare.
@@ -3455,15 +3467,17 @@ def _fit_offscreen_display(width: int, height: int):
 
 async def _await_until(predicate, timeout_s: float, step_s: float = 0.1):
     """Poll predicate() with await asyncio.sleep(step_s) until it is truthy or the wall-clock deadline
-    passes; returns the truthy value or None. The editor ticks during each await."""
+    passes; returns the truthy value or None. A value predicate() returns after the deadline is not
+    taken, and no sleep runs past it. The editor ticks during each await."""
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
         value = predicate()
+        remaining = deadline - time.monotonic()
+        if remaining < 0:
+            return None
         if value:
             return value
-        if time.monotonic() >= deadline:
-            return None
-        await asyncio.sleep(step_s)
+        await asyncio.sleep(min(step_s, remaining))
 
 
 class PieSession(object):
@@ -3497,8 +3511,11 @@ class PieSession(object):
         self._setres_before = None    # r.SetRes before _fit_offscreen_display raised it, and the value written
         self._setres_written = None
         self._requested_pie = False   # StartPIE was sent (it may have raised after PIE came up)
+        self._pie_confirmed = False   # StartPIE's error said its session exists (it may have no world yet)
         self._started = False
         self._stopped = False
+        self._pie_done = False        # stop() finished its StopPIE step (a failed one is retried)
+        self._force_pending = False   # a failed start asked for StopPIE: kept until a StopPIE step succeeds
 
     def _apply_window(self):
         position = self.position
@@ -3612,8 +3629,19 @@ class PieSession(object):
                 # The editor's own GameModeOverride (in-process PIE, new windows); raises on a bad class.
                 self.state["game_mode"] = unreal.EngineSettingsService.start_pie_with_game_mode(self.game_mode)
             else:
-                await exec_tool_await(_EDITOR_APP, "StartPIE", {
-                    "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
+                try:
+                    await exec_tool_await(_EDITOR_APP, "StartPIE", {
+                        "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
+                except RuntimeError as exc:
+                    if not _pie_outlived_start(exc):
+                        # Not this call's session (e.g. "A play session is already running." for one that began
+                        # after the check above): stop() leaves whatever runs alone.
+                        self._requested_pie = False
+                        raise
+                    # The session exists: keep it and never call StartPIE again; the wait below covers the rest.
+                    self._pie_confirmed = True
+                    self.state["notes"].append("StartPIE stopped waiting while PIE was still coming up; waited for "
+                                               "player 0 instead ({})".format(exc))
             self.state["started_pie"] = True
 
             def _player():
@@ -3631,36 +3659,69 @@ class PieSession(object):
             if self.hide_screen_messages:
                 unreal.SystemLibrary.execute_console_command(world, "DisableAllScreenMessages")
                 self._hid_messages = True
+            # Enter awaited since player 0 was found: hand out only a session that is still up.
+            world, pc = game_world(), _player()
+            if world is None or pc is None or not _pie_running():
+                raise RuntimeError("vibeue.pie_session: PIE ended while the session was starting")
             self.state["world"] = world
             self.state["player_controller"] = pc
             return self.state
         except BaseException:
-            await self.stop()
+            await self.stop(force=True)
             raise
 
-    async def stop(self) -> dict:
+    async def stop(self, force: bool = False) -> dict:
         """StopPIE (if this session started it), then put back messages, window size and settings."""
-        if self._stopped or not self._started:
+        if not self._started or (self._stopped and self._pie_done):
             return self.state
+        first = not self._stopped
         self._stopped = True
         # Drop PIE object references first: one kept past StopPIE asserts on PIE teardown.
         self.state["world"] = None
         self.state["player_controller"] = None
+        if first:
+            try:
+                if self._hid_messages:
+                    unreal.SystemLibrary.execute_console_command(None, "EnableAllScreenMessages")
+                    self._hid_messages = False
+            except Exception as exc:
+                unreal.log_warning("vibeue.pie_session: could not re-enable screen messages: {}".format(exc))
+        # A forced stop (a failed start) stays required until its StopPIE step succeeds, so a later plain stop()
+        # retries it even with stop_on_exit=False.
+        self._force_pending = self._force_pending or bool(force)
         try:
-            if self._hid_messages:
-                unreal.SystemLibrary.execute_console_command(None, "EnableAllScreenMessages")
-                self._hid_messages = False
-            # PIE was not running when start() began, so one that runs now is this session's, also
-            # when StartPIE itself raised (its 30 s limit) after the session came up.
-            if (self.state["started_pie"] or self._requested_pie) and self.stop_on_exit and _pie_running():
-                await exec_tool_await(_EDITOR_APP, "StopPIE")
-                if await _await_until(lambda: game_world() is None, 10.0) is None:
-                    self.state["notes"].append("the PIE world was still alive 10 s after StopPIE")
+            await self._stop_pie(self._force_pending)
+            self._pie_done = True
+            self._force_pending = False
         finally:
-            self._restore_window()
-            self._restore_offscreen_display()
-            self._gate.exit()
+            if first:
+                self._restore_window()
+                self._restore_offscreen_display()
+                self._gate.exit()
         return self.state
+
+    async def _stop_pie(self, force: bool):
+        """StopPIE for this session's PIE. PIE was not running when start() began, so one that runs now is
+        this session's when StartPIE returned or was cut short; not after a StartPIE error other than the two
+        that name its session. A failed start stops it even with stop_on_exit=False."""
+        if not ((self.state["started_pie"] or self._requested_pie) and (self.stop_on_exit or force)):
+            return
+        if self._pie_confirmed:
+            # StartPIE's error said the session exists, but it may have no world yet and IsPIERunning can be
+            # refused while it loads: StopPIE directly (it waits for the world itself).
+            try:
+                await exec_tool_await(_EDITOR_APP, "StopPIE")
+            except RuntimeError as exc:
+                if _PIE_NOT_RUNNING not in str(exc):
+                    raise
+                self.state["notes"].append("StopPIE found no play session left to stop")
+                return
+        elif _pie_running():
+            await exec_tool_await(_EDITOR_APP, "StopPIE")
+        else:
+            return
+        if await _await_until(lambda: game_world() is None, 10.0) is None:
+            self.state["notes"].append("the PIE world was still alive 10 s after StopPIE")
 
     async def __aenter__(self) -> dict:
         return await self.start()
@@ -3708,7 +3769,17 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     On exit, on every path (exceptions included): EnableAllScreenMessages, StopPIE and a wait until
     the PIE world is gone (skipped with stop_on_exit=False), the window settings and the throttling /
     net-mode settings put back. Raises RuntimeError at once if PIE is already running. A failure
-    half-way through enter undoes what was done.
+    half-way through enter undoes what was done, and stops this call's PIE even with
+    stop_on_exit=False; if that StopPIE fails, the next stop() sends it again.
+
+    StartPIE waits at most 30 s, warmup included. When that wait runs out after its play session
+    exists, its error says so ("PIE is still starting: ..." or "PIE started, but the wait ran out
+    ..."): the session is kept, StartPIE is not called again, a note says so, and the wait for
+    player 0 runs as above; a later failure, timeout or cancellation of enter still sends StopPIE,
+    also before the PIE world exists. Any other StartPIE error raises and leaves a running PIE
+    alone, since it may not be this call's ("A play session is already running."). Before enter
+    returns, PIE, its world and player 0 are checked once more. Tested live for the "PIE started"
+    error (after about 30 s); the "still starting" one is tested offline only.
 
     When PIE ends, the engine itself writes the floating window's last size and position to the
     LevelEditorPlaySettings CDO and saves EditorPerProjectUserSettings.ini (PlayLevel.cpp). The
