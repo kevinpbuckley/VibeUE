@@ -76,8 +76,10 @@ assert out["status"] == "completed" and not problems, out
 `cancelled`). Other statuses: `timeout`; `no_log` (no marker found before the deadline; no log selected);
 `log_replaced` (the log was replaced or truncated, or its marker record overwritten, during the wait). It then lists
 the packages that became dirty since the baseline and, with `save=True` after `completed` only, saves those inside
-`roots` (default `/Game/Fab`) through `safe_save_packages`. `saved_packages` lists only packages verified on disk
-and clean (`deleted_packages` the empty ones saved by deleting their file). Nothing it saw is left unsaved only
+`roots` (default `/Game/Fab`) through `safe_save_packages`. A package that a later save of the same pass dirties
+again (saving a Nanite static mesh sets the Nanite usage flag on its material instance) is saved again, in at most
+3 passes in all (`save_passes`). `saved_packages` lists only packages verified on disk and clean
+(`deleted_packages` the empty ones saved by deleting their file). Nothing it saw is left unsaved only
 when the status is `completed` and `save_error`, `outside_roots`, `missing_on_disk` and `unsaved` are all empty.
 Limits: it sees only packages that became dirty, so files an install writes straight to disk are not listed (an
 asset pack; the parent materials a Megascans import copies with autosave, `QuixelImportWorkflow.cpp`); do not

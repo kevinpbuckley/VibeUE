@@ -24,8 +24,9 @@ A real Fab install needs a signed-in account and the network, so these checks wr
    marker, an end record with no registration record of that id after the marker, a log replaced / overwritten /
    truncated after the marker ("log_replaced"), saved_packages listing only what is on disk and clean (deletions
    apart), a deadline that caps the sleep and refuses an end record read after it, a marker and a record past the
-   first read chunk, and the docs naming the fields a caller must check. Prints one line per check, exits 1 on any
-   failure.
+   first read chunk, a package that a later save of the same pass dirties again (saved again, up to the pass bound;
+   never a package dirty before the install; no further pass after a save error), and the docs naming the fields a
+   caller must check. Prints one line per check, exits 1 on any failure.
 
 2. Live, in a DISPOSABLE editor (scripts/run_isolated_editor.py), then a fresh --commandlet process:
 
@@ -565,6 +566,81 @@ async def _case_saved_verified(v, u):
             "unsaved": out["unsaved"]})
 
 
+class _RedirtySave(_FakeSave):
+    """safe_save_packages stand-in where saving a package dirties others again, as saving a Nanite static mesh sets
+    the Nanite usage flag on its material instance (LogMaterial: "... needed to set usage flag Nanite")."""
+
+    def __init__(self, stand_in, redirty, fail=False):
+        super().__init__(stand_in)
+        self.redirty, self.fail = redirty, fail
+
+    def __call__(self, packages, *, roots, before):
+        self.calls.append({"packages": list(packages), "roots": list(roots), "before": sorted(before)})
+        for name in packages:                       # one at a time, each left clean, as safe_save_packages does
+            self.stand_in.write_file(name)
+            self.stand_in.dirty.discard(name)
+            self.stand_in.dirty.update(self.redirty.get(name, ()))
+        result = {"ok": True, "saved": list(packages), "deleted": [], "unchanged": [], "failed": [], "errors": {},
+                  "not_attempted": [], "refused": {}, "also_saved": []}
+        if self.fail:
+            raise self.fail(list(packages), result)
+        return result
+
+
+async def _case_resave_redirtied(v, u):
+    """A save of the pass dirties a package the pass already saved: that package is saved again; a package dirty
+    before the install is still never saved, even when a save dirties it again."""
+    pre = "/Game/Fab/Old/Pre"
+    u.dirty.add(pre)
+    mi, sm, tex = "/Game/Fab/Rock/MI_Rock", "/Game/Fab/Rock/SM_Rock", "/Game/Fab/Rock/T_Rock_D"
+    outside = "/Game/Other/Touched"
+    fake = _RedirtySave(u, {sm: [mi, pre, outside]})          # saved in this order: mi, sm (dirties mi again), tex
+    v.safe_save_packages = fake
+    base = v.fab_install_baseline()
+    later = asyncio.ensure_future(_later(0.05, _install(u, [mi, sm, tex, outside],
+                                                        FAB + "Fab workflow completed for asset L-25")))
+    out = await _wait(v, "L-25", base, save=True)
+    await later
+    _check("re-dirtied: saved again, nothing in the install's set left unsaved",
+           {"saved": [mi, sm, tex], "unsaved": [outside], "missing": [outside], "outside": [outside]},
+           {"saved": out["saved_packages"], "unsaved": out["unsaved"], "missing": out["missing_on_disk"],
+            "outside": out["outside_roots"]})
+    _check("re-dirtied: a second pass of only the re-dirtied package, same roots and before",
+           [{"packages": [mi, sm, tex], "roots": ["/Game/Fab"], "before": sorted(base["dirty"])},
+            {"packages": [mi], "roots": ["/Game/Fab"], "before": sorted(base["dirty"])}], fake.calls)
+    _check("re-dirtied: save_passes", 2, out.get("save_passes"))
+    _check("re-dirtied: the package dirty before the install never saved", (True, False, False),
+           (pre in u.dirty, any(pre in c["packages"] for c in fake.calls), os.path.exists(u.file_of(pre))))
+
+
+async def _case_resave_bound(v, u):
+    """Two packages whose saves keep dirtying each other: the passes stop at the bound and the one left dirty is
+    reported; after a save error there is no further pass."""
+    mi, sm = "/Game/Fab/Loop/MI_Loop", "/Game/Fab/Loop/SM_Loop"
+    fake = _RedirtySave(u, {sm: [mi], mi: [sm]})
+    v.safe_save_packages = fake
+    base = v.fab_install_baseline()
+    later = asyncio.ensure_future(_later(0.05, _install(u, [mi, sm], FAB + "Fab workflow completed for asset L-26")))
+    out = await _wait(v, "L-26", base, save=True)
+    await later
+    _check("dirtied again every pass: 3 passes, then reported unsaved",
+           {"calls": [[mi, sm], [mi], [sm]], "passes": 3, "saved": [sm], "unsaved": [mi], "error": ""},
+           {"calls": [c["packages"] for c in fake.calls], "passes": out.get("save_passes"),
+            "saved": out["saved_packages"], "unsaved": out["unsaved"], "error": out["save_error"]})
+
+    mi2, sm2 = "/Game/Fab/Fail/MI_Fail", "/Game/Fab/Fail/SM_Fail"
+    fake = _RedirtySave(u, {sm2: [mi2]}, fail=lambda msg, res: v.PackageSaveFailed("stand-in failure", res))
+    v.safe_save_packages = fake
+    base = v.fab_install_baseline()
+    later = asyncio.ensure_future(_later(0.05, _install(u, [mi2, sm2], FAB + "Fab workflow completed for asset L-27")))
+    out = await _wait(v, "L-27", base, save=True)
+    await later
+    _check("save error: no further pass, the re-dirtied package reported unsaved",
+           {"calls": 1, "error": "stand-in failure", "unsaved": [mi2], "saved": [sm2]},
+           {"calls": len(fake.calls), "error": out["save_error"], "unsaved": out["unsaved"],
+            "saved": out["saved_packages"]})
+
+
 async def _case_deadline(v, u):
     """MUST 6: the sleep is capped to the time left, and an end record read after the deadline is not taken."""
     base = v.fab_install_baseline()
@@ -613,7 +689,7 @@ async def _case_docs(v, u):
     skill = open(os.path.join(HERE, "..", "..", "Skills", "fab-content", "SKILL.md"), encoding="utf-8").read()
     doc = getattr(v.wait_for_fab_install, "__doc__", "") or ""
     need = ["save_error", "outside_roots", "missing_on_disk", "unsaved", "no_log", "log_replaced", "autosave",
-            "real Fab install"]
+            "real Fab install", "save_passes"]
     _check("docs: skill and docstring name the fields to check and the limits", ([], []),
            ([w for w in need if w not in skill], [w for w in need if w not in doc]))
 
@@ -621,7 +697,7 @@ async def _case_docs(v, u):
 CASES = (_case_exact_id, _case_other_ids_only, _case_cancelled, _case_concurrent, _case_partial_line,
          _case_second_editor_log, _case_abslog, _case_dirty_and_save, _case_no_log, _case_pack_on_disk,
          _case_refusals, _case_save_flag, _case_registration_required, _case_log_replaced, _case_saved_verified,
-         _case_deadline, _case_read_cursor, _case_docs)
+         _case_resave_redirtied, _case_resave_bound, _case_deadline, _case_read_cursor, _case_docs)
 
 
 def main():

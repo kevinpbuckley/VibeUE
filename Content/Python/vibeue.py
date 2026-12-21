@@ -3238,6 +3238,9 @@ def _check_baseline(baseline) -> None:
         raise ValueError("baseline is not a fab_install_baseline() result (marker, dirty list, logs dict)")
 
 
+_FAB_SAVE_PASSES = 3     # wait_for_fab_install: a first save pass, then passes for packages it dirtied again
+
+
 async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: float = 600.0, save: bool = False,
                                roots=("/Game/Fab",), poll_s: float = 0.5) -> dict:
     """Wait for ONE Fab install to end, and tell a finished workflow apart from an install that is on disk.
@@ -3260,7 +3263,10 @@ async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: fl
        the wait is listed too: do not edit packages while waiting);
     3. with save=True and status "completed" only, saves those of them inside `roots` (default the Fab import
        root /Game/Fab; pass a narrower folder when you know it) with safe_save_packages(..., before=baseline's
-       dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written;
+       dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written. A
+       later save of the pass can dirty a package the pass already saved (saving a Nanite static mesh sets the
+       Nanite usage flag on its material instance), so those are saved again, in at most 3 passes in all (none
+       after a save error);
     4. checks each new package on disk and in memory, and reports as saved only what it verified.
 
     It sees ONLY packages that became dirty since the baseline. Files an install writes straight to disk are not
@@ -3287,8 +3293,9 @@ async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: fl
                           and clean,
       "outside_roots": new dirty packages left unsaved because they are outside `roots` (save=True only),
       "missing_on_disk": new packages with no file on disk, other than deleted_packages (lost on restart),
-      "unsaved": new packages still dirty,
-      "save_error": the PackageSaveError text when the save refused or failed (else "")}.
+      "unsaved": new packages still dirty (also one that each pass dirtied again),
+      "save_error": the PackageSaveError text when the save refused or failed (else ""),
+      "save_passes": the save passes made (0 when nothing was saved, at most 3)}.
     Nothing this helper saw is left unsaved only when status is "completed" and save_error, outside_roots,
     missing_on_disk and unsaved are all empty.
 
@@ -3324,7 +3331,7 @@ async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: fl
         require_no_pie("wait_for_fab_install(save=True)")
 
     result = {"status": None, "log_path": None, "dirty_packages": [], "saved_packages": [], "deleted_packages": [],
-              "outside_roots": [], "missing_on_disk": [], "unsaved": [], "save_error": ""}
+              "outside_roots": [], "missing_on_disk": [], "unsaved": [], "save_error": "", "save_passes": 0}
     deadline = time.monotonic() + timeout_s
     search = {path: [size, b""] for path, size in baseline["logs"].items()}    # read offset, incomplete last line
     pin, offset, pending, registered = None, 0, b"", False
@@ -3370,20 +3377,25 @@ async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: fl
         infos = {p: _package_save_info(p) for p in new}
         inside = [p for p in new if _in_scope(p, str(getattr(infos[p], "owner_package", "") or ""), clean_roots)]
         result["outside_roots"] = [p for p in new if p not in inside]
-        if inside:
+        batch = inside
+        while batch and result["save_passes"] < _FAB_SAVE_PASSES:
+            result["save_passes"] += 1
             try:
-                saved = safe_save_packages(inside, roots=clean_roots, before=set(baseline["dirty"]))
+                saved = safe_save_packages(batch, roots=clean_roots, before=set(baseline["dirty"]))
             except PackageSaveError as exc:
                 saved = exc.result or {}
                 result["save_error"] = str(exc)
-            claimed_saved = {_fold(str(p)) for p in saved.get("saved", [])}
-            claimed_deleted = {_fold(str(p)) for p in saved.get("deleted", [])}
-    utils = unreal.EditorLoadingAndSavingUtils
+            claimed_saved |= {_fold(str(p)) for p in saved.get("saved", [])}
+            claimed_deleted |= {_fold(str(p)) for p in saved.get("deleted", [])}
+            if result["save_error"]:
+                break
+            # A later save can dirty a package this pass already saved (saving a Nanite static mesh sets the Nanite
+            # usage flag on its material instance): save those again. Only packages of `inside` are ever saved.
+            batch = [p for p in inside if _fold(p) in claimed_saved and _fab_is_dirty(p)]
     for p in new:
         filename = str(_package_save_info(p).filename or "")
         on_disk = bool(filename) and os.path.isfile(filename)
-        package = unreal.find_package(p)
-        dirty = package is not None and bool(utils.is_package_dirty(package))
+        dirty = _fab_is_dirty(p)
         if dirty:
             result["unsaved"].append(p)
         if _fold(p) in claimed_deleted and not on_disk and not dirty:
@@ -3393,6 +3405,11 @@ async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: fl
         elif _fold(p) in claimed_saved and not dirty:
             result["saved_packages"].append(p)
     return result
+
+
+def _fab_is_dirty(name: str) -> bool:
+    package = unreal.find_package(name)
+    return package is not None and bool(unreal.EditorLoadingAndSavingUtils.is_package_dirty(package))
 
 
 # --- Editor-state brackets -------------------------------------------------------------------

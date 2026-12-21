@@ -1387,7 +1387,10 @@ This helper (opt-in; needs a top-level `await`, as in scripts run by run_isolate
    the wait is listed too: do not edit packages while waiting);
 3. with save=True and status "completed" only, saves those of them inside `roots` (default the Fab import
    root /Game/Fab; pass a narrower folder when you know it) with safe_save_packages(..., before=baseline's
-   dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written;
+   dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written. A
+   later save of the pass can dirty a package the pass already saved (saving a Nanite static mesh sets the
+   Nanite usage flag on its material instance), so those are saved again, in at most 3 passes in all (none
+   after a save error);
 4. checks each new package on disk and in memory, and reports as saved only what it verified.
 
 It sees ONLY packages that became dirty since the baseline. Files an install writes straight to disk are not
@@ -1414,8 +1417,9 @@ Returns {
                       and clean,
   "outside_roots": new dirty packages left unsaved because they are outside `roots` (save=True only),
   "missing_on_disk": new packages with no file on disk, other than deleted_packages (lost on restart),
-  "unsaved": new packages still dirty,
-  "save_error": the PackageSaveError text when the save refused or failed (else "")}.
+  "unsaved": new packages still dirty (also one that each pass dirtied again),
+  "save_error": the PackageSaveError text when the save refused or failed (else ""),
+  "save_passes": the save passes made (0 when nothing was saved, at most 3)}.
 Nothing this helper saw is left unsaved only when status is "completed" and save_error, outside_roots,
 missing_on_disk and unsaved are all empty.
 
