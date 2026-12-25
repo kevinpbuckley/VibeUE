@@ -24,6 +24,11 @@
  *     overrides (e.g. the "Background Process" override a backgrounded editor puts on every viewport)
  * - realtime_base (bool): The user's own realtime setting, without overrides (the value the editor
  *     saves to its ini). restore_viewport_info() compares and writes THIS one, never is_realtime.
+ * - realtime_override (bool): Whether a temporary realtime override is active; the most recent one then
+ *     decides the override part of is_realtime, whatever realtime_base says (is_realtime is also true
+ *     for a few frames another system requested). Read-only: restore_viewport_info() ignores it.
+ * - realtime_override_message (str): Display name of that most recent override, e.g. "Background
+ *     Process" (an unfocused editor with background throttling on); empty when none is active.
  * - is_game_view (bool): Whether Game View mode is active (hides editor icons)
  * - allow_cinematic_control (bool): Whether cinematic sequences can control this viewport
  * - exposure_fixed (bool): Whether exposure is fixed (true) or auto/game-settings (false)
@@ -82,6 +87,14 @@ struct FViewportInfo
 	/** The base realtime flag without overrides (FEditorViewportClient::SaveRealtimeStateToConfig). */
 	UPROPERTY(BlueprintReadWrite, Category = "Viewport")
 	bool bRealtimeBase = true;
+
+	/** Whether a temporary realtime override is active (FEditorViewportClient::IsRealtimeOverrideSet). */
+	UPROPERTY(BlueprintReadWrite, Category = "Viewport")
+	bool bRealtimeOverride = false;
+
+	/** Display name of the most recent realtime override, the one that decides is_realtime; empty when none. */
+	UPROPERTY(BlueprintReadWrite, Category = "Viewport")
+	FString RealtimeOverrideMessage;
 };
 
 /**
@@ -333,10 +346,21 @@ public:
 	// =================================================================
 
 	/**
-	 * Set whether the viewport renders in realtime.
+	 * Set whether the viewport renders in realtime: sets the viewport's own (base) flag, the one the editor saves.
+	 *
+	 * A temporary realtime override shadows that flag while it is active, and this call removes none: an
+	 * unfocused editor with background throttling on (offscreen or unattended runs) pushes "Background Process"
+	 * (off) every tick, LevelEditorSubsystem.editor_set_viewport_realtime(False) pushes its own, and PIE,
+	 * Sequencer and stats displays push theirs. When one keeps the viewport in the other state, the base flag is
+	 * still set, a warning names the override and the call returns false. An override that already agrees with
+	 * the request (set_realtime(False) under "Background Process") returns true. Read the state back with
+	 * get_viewport_info() (is_realtime, realtime_override, realtime_override_message).
 	 *
 	 * @param bRealtime - True for realtime rendering, false for on-demand
-	 * @return True if set successfully
+	 * @return True when the base flag and the most recent override, if any, both agree with the request
+	 *         (FEditorViewportClient::DoRealtimeAndOverridesMatch); false when there is no viewport or an active
+	 *         override disagrees. Agreement, not a promise about rendering: frames another system requested
+	 *         (RequestRealTimeFrames) can still make is_realtime true for a while after set_realtime(False).
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|Viewport")
 	static bool SetRealtime(bool bRealtime);
