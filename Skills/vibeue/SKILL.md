@@ -220,10 +220,25 @@ Neither exit 8 builds anything.
 
 They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON
-written atomically: `signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`, `currentMap`,
-`mcpPort`, `mcpListening`. It is re-published on every map open, so **gate world edits on `currentMap`** (a
+written via `.tmp` then move (complete file, not atomic replacement — a republish deletes the old file
+first, so retry on briefly missing reads): `signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`,
+`currentMap`, `currentMapIsTemp`, `mapOpenedSinceStart`, `editorInitialized`, `mcpPort`, `mcpListening`. It is
+re-published on every map open, new level, and save of the current editor world that changes its package name
+(e.g. saving a new level), so **gate world edits on `currentMap`** (a
 relaunch opens the project default map unless you pass `-Map /Game/Maps/YourMap`). PIDs get recycled: if
 you launched the editor yourself, trust the signal only when `sessionStartUtc` is later than your launch.
+The signal appears before the editor opens its startup map, so `currentMap` first names the never-saved
+start-up world (`/Temp/Untitled_0`). `currentMapIsTemp` (a `/Temp/` package: never saved), `mapOpenedSinceStart`
+(a map was opened since VibeUE loaded, the startup map included) and `editorInitialized` (start-up finished; the
+signal is re-published then) tell it apart: while `editorInitialized` is `false` a temp map may still be
+replaced by the startup map; once it is `true`, a temp map with `mapOpenedSinceStart` `false` is the start-up
+world (no startup map), a new level, or (after a late load) a template map already open before VibeUE loaded.
+A new level re-publishes the signal; it is not a map open. A map load publishes twice: the first snapshot
+carries the new `currentMap` with the previous `mapOpenedSinceStart` value and is not a map-load completion
+guarantee. Exclusion: a first-time late load during engine frame 0 (before the first tick ends and increments
+`GFrameCounter`, e.g. via `-ExecCmds`) misses `OnEditorInitialized` while `GFrameCounter` is still `0`, leaving
+`editorInitialized` `false`.
+A missing field means an older VibeUE: fall back to treating a `/Temp/` `currentMap` as not ready yet.
 `mcpListening` is normally `false` for a moment at startup and then `true`; if it stays `false` past
 ~15 s this editor has no MCP server (usually it lost the port to another editor; see section 6).
 

@@ -126,7 +126,10 @@ error. A pack's deeper pages are linked files: open them with your file-reading 
   engine source or a compiler is missing.
 - After launch, parse `Editor-PID=<pid>` and watch for
   `<Project>/Saved/VibeUE/Signals/editor-<pid>-true.json` (up to 180 s; do not poll MCP). Gate world
-  edits on its `currentMap`, and check `mcpListening`.
+  edits on its `currentMap`, and check `mcpListening`. The signal appears before the startup map opens
+  (`currentMap` is then the never-saved `/Temp/Untitled_0`): wait for `editorInitialized: true` before
+  trusting a `/Temp/` map (`currentMapIsTemp`); `mapOpenedSinceStart` says whether a map was opened since
+  VibeUE loaded. A missing field means an older VibeUE (the `vibeue` skill has the details).
 - `Saved/VibeUE/Signals/editor-<pid>-health.json` is rewritten every ~5 s. Missing or `updatedUtc` older
   than ~15 s: the editor is gone, relaunch. **`slowTask` or `modal` true: the editor is busy and MCP
   refuses calls ("running a slow task" / "showing a modal dialog"); wait until both are false, then call

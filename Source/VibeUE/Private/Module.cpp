@@ -5,6 +5,9 @@
 #include "IImageWrapperModule.h"
 #include "EditorSubsystem.h"
 #include "Editor.h"
+#if WITH_EDITOR
+#include "UObject/ObjectSaveContext.h"
+#endif
 #include "Core/ToolRegistry.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
@@ -496,6 +499,17 @@ void FModule::RegisterToolsets()
 		OnRefreshToolsHandle = MCPModule->OnRefreshTools().AddRaw(this, &FModule::HandleMCPRefreshTools);
 	}
 
+#if WITH_EDITOR
+	// A late load (StartupModule found GEditor up) comes after OnEditorInitialized, which the editor broadcasts
+	// once per process at the end of FUnrealEdMisc::OnInit, before the first FEngineLoop::Tick; that tick is the
+	// first to increment GFrameCounter. So a non-zero frame counter here means start-up is already over.
+	// Exclusion: a late load during frame 0 (e.g. via -ExecCmds deferred commands on tick 1) leaves it false.
+	if (GFrameCounter > 0)
+	{
+		FVibeUEReadinessSignal::NoteEditorInitialized();
+	}
+#endif
+
 	// Reaching the end of RegisterToolsets is the complete readiness contract.
 	FVibeUEReadinessSignal::Publish();
 
@@ -514,8 +528,54 @@ void FModule::RegisterToolsets()
 	{
 		OnMapOpenedHandle = FEditorDelegates::OnMapOpened.AddLambda([](const FString&, bool)
 		{
+			FVibeUEReadinessSignal::NoteMapOpened();
 			FVibeUEReadinessSignal::Publish();
 		});
+	}
+	// editorInitialized: the editor broadcasts this after its startup-map step, so a watcher can tell the
+	// start-up world (/Temp/Untitled_0) that precedes the startup map from a temp map the editor stays on.
+	if (!OnEditorInitializedHandle.IsValid())
+	{
+		OnEditorInitializedHandle = FEditorDelegates::OnEditorInitialized.AddLambda([](double)
+		{
+			FVibeUEReadinessSignal::NoteEditorInitialized();
+			FVibeUEReadinessSignal::Publish();
+		});
+	}
+	// File > New Level (UEditorEngine::NewMap) broadcasts only MapChange(NewMap), not OnMapOpened: re-publish so
+	// currentMap follows it. A new level is not a map open, so mapOpenedSinceStart stays as it is. Map_Load
+	// broadcasts MapChange(NewMap) before OnMapOpened, so a map load publishes twice: the first snapshot keeps
+	// the previous mapOpenedSinceStart value.
+	if (!OnMapChangeHandle.IsValid())
+	{
+		OnMapChangeHandle = FEditorDelegates::MapChange.AddLambda([](uint32 Flags)
+		{
+			if (Flags & MapChangeEventFlags::NewMap)
+			{
+				FVibeUEReadinessSignal::Publish();
+			}
+		});
+	}
+	// Saving a never-saved /Temp/ world (e.g. LevelEditorSubsystem::NewLevel or Save As to a new path) renames
+	// its package in place and broadcasts PostSaveWorldWithContext, not OnMapOpened or MapChange(NewMap).
+	// That broadcast comes from the world package's own save inside FileHelpers SaveWorld, which can still fail
+	// a later step (external packages, map build data) and rename the package and world back, broadcasting
+	// nothing more. So re-read the editor world on the next core tick, after SaveWorld returned, and re-publish
+	// when its package name differs from the last publish.
+	if (!OnPostSaveWorldHandle.IsValid())
+	{
+		OnPostSaveWorldHandle = FEditorDelegates::PostSaveWorldWithContext.AddLambda(
+			[](UWorld* World, FObjectPostSaveContext ObjectSaveContext)
+			{
+				if (World && GEditor && World == GEditor->GetEditorWorldContext().World()
+					&& ObjectSaveContext.SaveSucceeded()
+					&& !ObjectSaveContext.IsFromAutoSave()
+					&& !ObjectSaveContext.IsProceduralSave()
+					&& !ObjectSaveContext.IsCooking())
+				{
+					FVibeUEReadinessSignal::SchedulePublishIfCurrentMapChanged();
+				}
+			});
 	}
 #endif
 }
@@ -558,6 +618,21 @@ void FModule::UnregisterToolsets()
 	{
 		FEditorDelegates::OnMapOpened.Remove(OnMapOpenedHandle);
 		OnMapOpenedHandle.Reset();
+	}
+	if (OnEditorInitializedHandle.IsValid())
+	{
+		FEditorDelegates::OnEditorInitialized.Remove(OnEditorInitializedHandle);
+		OnEditorInitializedHandle.Reset();
+	}
+	if (OnMapChangeHandle.IsValid())
+	{
+		FEditorDelegates::MapChange.Remove(OnMapChangeHandle);
+		OnMapChangeHandle.Reset();
+	}
+	if (OnPostSaveWorldHandle.IsValid())
+	{
+		FEditorDelegates::PostSaveWorldWithContext.Remove(OnPostSaveWorldHandle);
+		OnPostSaveWorldHandle.Reset();
 	}
 #endif
 
