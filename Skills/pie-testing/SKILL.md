@@ -181,7 +181,14 @@ async with vibeue.pie_session(1280, 720) as s:          # hide_screen_messages=T
   (0: any) makes a smaller or unreadable one raise `RuntimeError` after the session is undone. Use it
   for shots judged on detail. On exit, on every path including an exception: `EnableAllScreenMessages`,
   `StopPIE` and a wait until the PIE world is gone, then the window, throttling and net-mode settings
-  put back. It raises `RuntimeError` at once if PIE is already running. The world and controller in the
+  put back. It raises `RuntimeError` at once if PIE is already running. `StartPIE` waits at most 30 s,
+  warmup included; when that wait runs out after its session exists (its "PIE is still starting" or
+  "PIE started, but the wait ran out" error), the session is kept, `StartPIE` is not called again, `notes`
+  says so, and the wait for player 0 runs as usual; a later failure, timeout or cancellation of the start
+  still stops it, also before its world exists. Any other `StartPIE` error raises and leaves a running PIE
+  alone: it may be another caller's ("A play session is already running."). A `warmup_s` near 30 s or more
+  makes that timeout likely. Tested live for the "PIE started" error (after about 30 s); the "still
+  starting" one only offline. The world and controller in the
   dict are dropped on exit; do not keep them elsewhere.
 - **`await vibeue.capture_game(path, max_res=None, world=None, *, overwrite=True)`** calls
   `SceneCaptureToolset.SceneCaptureToolset.CaptureGameViewport` (scene plus UMG), writes the PNG
@@ -872,6 +879,7 @@ unreal.PerformanceService.set_background_throttling(True)    # after
   Convert the difference into the engineering unit you expect and check it: 306° → 709° across ~8 s is 48°/s, which is exactly the 8 RPM that was configured — that is a pass, "the number changed" is not.
 - **PIE start is asynchronous, but the tool waits.** `StartPIE` is an async tool: awaited (`await call_tool(...)` in a script, or an MCP `call_tool`), it completes after `PostPIEStarted` plus `warmupSeconds`. A raw `unreal.ToolsetRegistry.execute_tool` or `vibeue.exec_tool` returns before that. Even after warmup the pawn may not be possessed yet: wait for `unreal.GameplayStatics.get_player_controller(world, 0)` with `await asyncio.sleep(0.1)` between checks, then confirm possession with `pc.get_controlled_pawn()` (the possessed pawn, or None).
 - **An active session is an error.** `StartPIE` errors if a session is already active or queued, and `StopPIE` errors if none is. Check `IsPIERunning` first; stop, wait for `get_game_world()` to return None, then start for a fresh session.
+- **A `StartPIE` timeout can leave PIE running.** After 30 s `StartPIE` fails, but when the session already exists the error starts "PIE is still starting" or "PIE started, but the wait ran out": the session keeps loading. Wait for player 0 instead of stopping it or calling `StartPIE` again (`pie_session` does this). "Timed out waiting for PIE to start." says only that no session existed when the wait ran out: check `IsPIERunning` before starting again.
 - **`StopPIE` tears down the world** via `RequestEndPlayMap`. Spawned PIE widget instances should be removed with `WidgetService.remove_widget_from_pie(handle)` before stopping.
 - **Save before starting.** Dirty asset changes are NOT picked up by PIE unless saved/compiled. Compile (`BlueprintToolsets.BlueprintToolset.CompileBlueprint`) before launching PIE to test Blueprint changes; during PIE the editor refuses widget compiles ("Not supported during PIE").
 - **Don't leave PIE running between tasks.** Subsequent edits (recompiles, asset moves, hot reload) can fail or behave oddly while a PIE world is alive. Call `StopPIE` before returning control to the user.
