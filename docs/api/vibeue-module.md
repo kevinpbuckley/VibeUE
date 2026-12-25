@@ -64,6 +64,8 @@ this page is rendered from the file itself. Back to the [API index](index.md).
 - class [`PackageSaveRefused`](#packagesaverefused)
 - class [`PackageSaveFailed`](#packagesavefailed)
 - [`safe_save_packages`](#safe_save_packages)
+- [`fab_install_baseline`](#fab_install_baseline)
+- [`wait_for_fab_install`](#wait_for_fab_install)
 - [`viewport_state`](#viewport_state)
 - class [`GateSession`](#gatesession)
 - [`gate_session`](#gate_session)
@@ -163,6 +165,11 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
   save would also write a package not listed (external actors, map build data; asked of the engine through
   PythonTools.get_package_save_info); names what was saved when a later save fails.
+- fab_install_baseline() / wait_for_fab_install(listing_id, baseline, save=False) — opt-in: wait for the Fab
+  plugin's own registration and end-of-install log records for one listing id, then report the packages that
+  became dirty since the baseline (a Megascans / glTF / FBX import finishes UNSAVED and is gone after a restart)
+  and, with save=True, save just those inside `roots` through safe_save_packages; reports only what it verified
+  on disk and clean.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -1338,6 +1345,96 @@ Example:
     # ... create or edit assets under /Game/MyTool ...
     out = vibeue.safe_save_packages(vibeue.dirty_delta(before)["dirtied"], roots=["/Game/MyTool"],
                                     before=before)
+```
+
+### fab_install_baseline
+
+```python
+def fab_install_baseline() -> dict
+```
+
+```text
+Take the "before" for wait_for_fab_install(): call it right BEFORE FabToolset InstallFabListing.
+
+Records the dirty packages (unreal.PythonTools.get_dirty_packages(True)) and the size of each log file this
+editor may be writing, then logs a unique marker record; wait_for_fab_install() reads the log that holds the
+marker, from the marker on. Returns a plain dict {"marker", "dirty", "logs"}; keep it unchanged.
+
+Example:
+    b = vibeue.fab_install_baseline()
+    await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=row["listingId"], ...)
+    out = await vibeue.wait_for_fab_install(row["listingId"], b, timeout_s=900, save=True)
+```
+
+### wait_for_fab_install
+
+```python
+async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: float = 600.0, save: bool = False, roots=("/Game/Fab",), poll_s: float = 0.5) -> dict
+```
+
+```text
+Wait for ONE Fab install to end, and tell a finished workflow apart from an install that is on disk.
+
+FabToolset InstallFabListing returns at once ("handed-to-editor"). The Fab plugin logs
+`LogFab: Display: Fab workflow registered for asset <listing id> (<n> in flight)` when it starts an install and
+`LogFab: Display: Fab workflow completed for asset <listing id>` (or `cancelled`) when it ends
+(FabActiveWorkflowRegistry.cpp). For an asset pack the files are on disk by then. For a Megascans / glTF / FBX
+import the end record comes right after the import, with the new assets still UNSAVED in memory: closing the
+editor without saving loses them, and the next session finds nothing.
+
+This helper (opt-in; needs a top-level `await`, as in scripts run by run_isolated_editor.py):
+1. reads the log that holds `baseline`'s marker, from the marker on, for the registration record of exactly
+   `listing_id` and then its end record (records of other ids, copies of the text in other categories, lines
+   that are not records, and an end record with no registration after the marker are ignored). The log file
+   is pinned when the marker is found (file id, creation time on Windows, the marker's bytes at its offset)
+   and checked on every read: a log replaced or truncated, or with its marker record overwritten, ends the
+   wait as "log_replaced";
+2. lists the packages dirty now that were not dirty in `baseline` (anything else that became dirty during
+   the wait is listed too: do not edit packages while waiting);
+3. with save=True and status "completed" only, saves those of them inside `roots` (default the Fab import
+   root /Game/Fab; pass a narrower folder when you know it) with safe_save_packages(..., before=baseline's
+   dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written. A
+   later save of the pass can dirty a package the pass already saved (saving a Nanite static mesh sets the
+   Nanite usage flag on its material instance), so those are saved again, in at most 3 passes in all (none
+   after a save error);
+4. checks each new package on disk and in memory, and reports as saved only what it verified.
+
+It sees ONLY packages that became dirty since the baseline. Files an install writes straight to disk are not
+listed: an asset pack's files, and the parent materials a Megascans import copies with autosave
+(QuixelImportWorkflow.cpp, AdvancedCopyPackages with bForceAutosave=true). Tested against stand-in records
+written to the log, not against a real Fab install (that needs a signed-in account and the network).
+
+listing_id: the `listingId` passed to InstallFabListing (compared exactly).
+baseline: fab_install_baseline(), taken before the install call.
+timeout_s: seconds to wait (a number, finite, >= 0); an end record read after it is not accepted.
+save: True or False (a real bool). poll_s: seconds between log reads (a number > 0; capped to the time left).
+
+Arguments are checked before anything is read; TypeError / ValueError otherwise (`roots` as for
+safe_save_packages, also with save=False).
+
+Returns {
+  "status": "completed" | "cancelled" | "timeout" | "no_log" (no marker found before the deadline; no log
+            selected) | "log_replaced" (the marked log was replaced or truncated, or its marker record was
+            overwritten),
+  "log_path": the log read (None for "no_log"),
+  "dirty_packages": new dirty packages (sorted),
+  "saved_packages": new packages safe_save_packages reported saved AND now on disk and clean ([] without save),
+  "deleted_packages": new packages safe_save_packages saved by deleting their file (empty packages), file gone
+                      and clean,
+  "outside_roots": new dirty packages left unsaved because they are outside `roots` (save=True only),
+  "missing_on_disk": new packages with no file on disk, other than deleted_packages (lost on restart),
+  "unsaved": new packages still dirty (also one that each pass dirtied again),
+  "save_error": the PackageSaveError text when the save refused or failed (else ""),
+  "save_passes": the save passes made (0 when nothing was saved, at most 3)}.
+Nothing this helper saw is left unsaved only when status is "completed" and save_error, outside_roots,
+missing_on_disk and unsaved are all empty.
+
+Example:
+    b = vibeue.fab_install_baseline()
+    await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=lid, title=title, **opt)
+    out = await vibeue.wait_for_fab_install(lid, b, timeout_s=900, save=True)
+    problems = {k: out[k] for k in ("save_error", "outside_roots", "missing_on_disk", "unsaved") if out[k]}
+    assert out["status"] == "completed" and not problems, out
 ```
 
 ### viewport_state

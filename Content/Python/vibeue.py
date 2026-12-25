@@ -75,6 +75,11 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
   save would also write a package not listed (external actors, map build data; asked of the engine through
   PythonTools.get_package_save_info); names what was saved when a later save fails.
+- fab_install_baseline() / wait_for_fab_install(listing_id, baseline, save=False) — opt-in: wait for the Fab
+  plugin's own registration and end-of-install log records for one listing id, then report the packages that
+  became dirty since the baseline (a Megascans / glTF / FBX import finishes UNSAVED and is gone after a restart)
+  and, with save=True, save just those inside `roots` through safe_save_packages; reports only what it verified
+  on disk and clean.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -3100,6 +3105,346 @@ def safe_save_packages(packages, *, roots, before) -> dict:
             pass
     result["ok"] = True
     return result
+
+
+# --- Fab installs ------------------------------------------------------------------------------
+
+# UE 5.9 Fab plugin, FabActiveWorkflowRegistry.cpp:
+#   TryAddWorkflow (:59):         FAB_LOG("Fab workflow registered for asset %s (%d in flight)", *AssetId, Num)
+#   HandleWorkflowFinished (:30): FAB_LOG("Fab workflow %s for asset %s", bCancelled ? "cancelled" : "completed", ...)
+# FAB_LOG is UE_LOG(LogFab, Display, ...) (FabLog.h), so the records read "LogFab: Display: Fab workflow ...". The
+# registry is private to the plugin (no FAB_API), so these records are the only signal a script can read.
+_FAB_LOG_PREFIX = "LogFab: Display: "
+_FAB_REGISTERED = re.compile(r"Fab workflow registered for asset (.+) \(\d+ in flight\)")
+_FAB_END = re.compile(r"Fab workflow (completed|cancelled) for asset (.+)")
+_LOG_STAMP = re.compile(r"\[[^\]\r\n]*\]\[[ \d]*\]")            # "[2026.12.20-10.00.00:123][ 42]"
+_LOG_ARG = re.compile(r'(?<![A-Za-z0-9])(?:abslog|log|logfilename)=(?:"([^"]+)"|(\S+))', re.I)
+_FAB_READ_CAP = 4 * 1024 * 1024        # bytes read from one log file per poll
+
+
+def _log_records(data: bytes):
+    """(line, end offset) of each complete line of `data`, decoded; the incomplete tail is left out."""
+    start = 0
+    while True:
+        end = data.find(b"\n", start)
+        if end < 0:
+            return
+        yield data[start:end].decode("utf-8", "replace").rstrip("\r").lstrip("\ufeff"), end + 1
+        start = end + 1
+
+
+def _record_body(line: str, stamped: bool):
+    """The record without its time stamp; None for a line that is no record (no stamp when the log has them: a
+    later line of a multi-line message)."""
+    m = _LOG_STAMP.match(line)
+    if m:
+        return line[m.end():]
+    return None if stamped else line
+
+
+def _fab_find_marker(data: bytes, marker: str):
+    """((start of the marker's record, offset just past it, whether it is stamped) or None, bytes of complete lines
+    read). An incomplete last line is not consumed."""
+    start = 0
+    for line, end in _log_records(data):
+        m = _LOG_STAMP.match(line)
+        if (line[m.end():] if m else line) == "LogPython: " + marker:
+            return (start, end, bool(m)), end
+        start = end
+    return None, start
+
+
+def _fab_scan(data: bytes, listing_id: str, stamped: bool, registered: bool, prefix: str = None):
+    """("completed" / "cancelled" / None, bytes consumed, registered) over the complete lines of `data`.
+
+    The end record of exactly `listing_id` counts only after that id's own registration record (`registered`
+    carries it across reads): an end record with no registration after the baseline belongs to an earlier install.
+    Other ids, other categories or verbosities, and unstamped lines in a stamped log are not records. An incomplete
+    last line is not consumed: read it again with what follows.
+    """
+    prefix = _FAB_LOG_PREFIX if prefix is None else prefix
+    consumed = 0
+    for line, end in _log_records(data):
+        consumed = end
+        body = _record_body(line, stamped)
+        if body is None or not body.startswith(prefix):
+            continue
+        body = body[len(prefix):]
+        if not registered:
+            m = _FAB_REGISTERED.fullmatch(body)
+            registered = bool(m and m.group(1) == listing_id)
+            continue
+        m = _FAB_END.fullmatch(body)
+        if m and m.group(2) == listing_id:
+            return m.group(1), consumed, True
+    return None, consumed, registered
+
+
+def _log_candidates() -> list:
+    """Files this editor may be logging to: -abslog= / -log= / -logfilename= of its command line, and every *.log
+    in the project's log folder (a second editor of a project writes <Project>_2.log, OutputDeviceFile.cpp)."""
+    log_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_log_dir())
+    paths = []
+    for m in _LOG_ARG.finditer(unreal.SystemLibrary.get_command_line() or ""):
+        value = m.group(1) or m.group(2)
+        paths.append(value if os.path.isabs(value) else os.path.join(log_dir, value))
+    try:
+        paths += [os.path.join(log_dir, n) for n in sorted(os.listdir(log_dir)) if n.lower().endswith(".log")]
+    except OSError:
+        pass
+    return list({os.path.normcase(os.path.abspath(p)): os.path.abspath(p) for p in paths}.values())
+
+
+def _file_identity(st) -> tuple:
+    """What stays the same while a log file is only appended to: device and file id (Windows fills st_ino from the
+    file index) and, on Windows, the creation time."""
+    birth = getattr(st, "st_birthtime", None)
+    if birth is None and os.name == "nt":
+        birth = st.st_ctime
+    return (st.st_dev, st.st_ino, birth)
+
+
+def _read_chunk(path: str, offset: int):
+    """(at most _FAB_READ_CAP bytes from offset, identity of the file read) or (b"", None) when it cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            identity = _file_identity(os.fstat(handle.fileno()))
+            handle.seek(offset)
+            return handle.read(_FAB_READ_CAP), identity
+    except OSError:
+        return b"", None
+
+
+def _read_pinned(pin: dict, offset: int):
+    """(bytes from offset, None), or (b"", reason) when the file is no longer the one that held the marker: another
+    file id, shorter than what was read, or other bytes where the marker record was. Checked on the handle read."""
+    try:
+        with open(pin["path"], "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if _file_identity(st) != pin["identity"]:
+                return b"", "replaced by another file"
+            if st.st_size < offset:
+                return b"", "truncated"
+            handle.seek(pin["marker_at"])
+            if handle.read(len(pin["marker_bytes"])) != pin["marker_bytes"]:
+                return b"", "marker record overwritten"
+            handle.seek(offset)
+            return handle.read(_FAB_READ_CAP), None
+    except FileNotFoundError:
+        return b"", "removed"
+    except OSError:
+        return b"", None
+
+
+def fab_install_baseline() -> dict:
+    """Take the "before" for wait_for_fab_install(): call it right BEFORE FabToolset InstallFabListing.
+
+    Records the dirty packages (unreal.PythonTools.get_dirty_packages(True)) and the size of each log file this
+    editor may be writing, then logs a unique marker record; wait_for_fab_install() reads the log that holds the
+    marker, from the marker on. Returns a plain dict {"marker", "dirty", "logs"}; keep it unchanged.
+
+    Example:
+        b = vibeue.fab_install_baseline()
+        await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=row["listingId"], ...)
+        out = await vibeue.wait_for_fab_install(row["listingId"], b, timeout_s=900, save=True)
+    """
+    logs = {}
+    for path in _log_candidates():
+        try:
+            logs[path] = os.path.getsize(path)
+        except FileNotFoundError:
+            logs[path] = 0
+        except OSError:
+            continue
+    dirty = sorted(str(p) for p in unreal.PythonTools.get_dirty_packages(True))
+    marker = "vibeue.fab_install_baseline {}".format(os.urandom(8).hex())
+    unreal.log(marker)
+    return {"marker": marker, "dirty": dirty, "logs": logs}
+
+
+def _check_baseline(baseline) -> None:
+    if not isinstance(baseline, dict) or set(baseline) != {"marker", "dirty", "logs"}:
+        raise TypeError("baseline must be the dict fab_install_baseline() returned, got {!r}".format(
+            type(baseline).__name__ if not isinstance(baseline, dict) else sorted(baseline)))
+    marker, dirty, logs = baseline["marker"], baseline["dirty"], baseline["logs"]
+    if not (isinstance(marker, str) and marker.startswith("vibeue.fab_install_baseline ")
+            and isinstance(dirty, list) and all(isinstance(p, str) for p in dirty)
+            and isinstance(logs, dict) and all(isinstance(k, str) and isinstance(n, int) for k, n in logs.items())):
+        raise ValueError("baseline is not a fab_install_baseline() result (marker, dirty list, logs dict)")
+
+
+_FAB_SAVE_PASSES = 3     # wait_for_fab_install: a first save pass, then passes for packages it dirtied again
+
+
+async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: float = 600.0, save: bool = False,
+                               roots=("/Game/Fab",), poll_s: float = 0.5) -> dict:
+    """Wait for ONE Fab install to end, and tell a finished workflow apart from an install that is on disk.
+
+    FabToolset InstallFabListing returns at once ("handed-to-editor"). The Fab plugin logs
+    `LogFab: Display: Fab workflow registered for asset <listing id> (<n> in flight)` when it starts an install and
+    `LogFab: Display: Fab workflow completed for asset <listing id>` (or `cancelled`) when it ends
+    (FabActiveWorkflowRegistry.cpp). For an asset pack the files are on disk by then. For a Megascans / glTF / FBX
+    import the end record comes right after the import, with the new assets still UNSAVED in memory: closing the
+    editor without saving loses them, and the next session finds nothing.
+
+    This helper (opt-in; needs a top-level `await`, as in scripts run by run_isolated_editor.py):
+    1. reads the log that holds `baseline`'s marker, from the marker on, for the registration record of exactly
+       `listing_id` and then its end record (records of other ids, copies of the text in other categories, lines
+       that are not records, and an end record with no registration after the marker are ignored). The log file
+       is pinned when the marker is found (file id, creation time on Windows, the marker's bytes at its offset)
+       and checked on every read: a log replaced or truncated, or with its marker record overwritten, ends the
+       wait as "log_replaced";
+    2. lists the packages dirty now that were not dirty in `baseline` (anything else that became dirty during
+       the wait is listed too: do not edit packages while waiting);
+    3. with save=True and status "completed" only, saves those of them inside `roots` (default the Fab import
+       root /Game/Fab; pass a narrower folder when you know it) with safe_save_packages(..., before=baseline's
+       dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written. A
+       later save of the pass can dirty a package the pass already saved (saving a Nanite static mesh sets the
+       Nanite usage flag on its material instance), so those are saved again, in at most 3 passes in all (none
+       after a save error);
+    4. checks each new package on disk and in memory, and reports as saved only what it verified.
+
+    It sees ONLY packages that became dirty since the baseline. Files an install writes straight to disk are not
+    listed: an asset pack's files, and the parent materials a Megascans import copies with autosave
+    (QuixelImportWorkflow.cpp, AdvancedCopyPackages with bForceAutosave=true). Tested against stand-in records
+    written to the log, not against a real Fab install (that needs a signed-in account and the network).
+
+    listing_id: the `listingId` passed to InstallFabListing (compared exactly).
+    baseline: fab_install_baseline(), taken before the install call.
+    timeout_s: seconds to wait (a number, finite, >= 0); an end record read after it is not accepted.
+    save: True or False (a real bool). poll_s: seconds between log reads (a number > 0; capped to the time left).
+
+    Arguments are checked before anything is read; TypeError / ValueError otherwise (`roots` as for
+    safe_save_packages, also with save=False).
+
+    Returns {
+      "status": "completed" | "cancelled" | "timeout" | "no_log" (no marker found before the deadline; no log
+                selected) | "log_replaced" (the marked log was replaced or truncated, or its marker record was
+                overwritten),
+      "log_path": the log read (None for "no_log"),
+      "dirty_packages": new dirty packages (sorted),
+      "saved_packages": new packages safe_save_packages reported saved AND now on disk and clean ([] without save),
+      "deleted_packages": new packages safe_save_packages saved by deleting their file (empty packages), file gone
+                          and clean,
+      "outside_roots": new dirty packages left unsaved because they are outside `roots` (save=True only),
+      "missing_on_disk": new packages with no file on disk, other than deleted_packages (lost on restart),
+      "unsaved": new packages still dirty (also one that each pass dirtied again),
+      "save_error": the PackageSaveError text when the save refused or failed (else ""),
+      "save_passes": the save passes made (0 when nothing was saved, at most 3)}.
+    Nothing this helper saw is left unsaved only when status is "completed" and save_error, outside_roots,
+    missing_on_disk and unsaved are all empty.
+
+    Example:
+        b = vibeue.fab_install_baseline()
+        await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=lid, title=title, **opt)
+        out = await vibeue.wait_for_fab_install(lid, b, timeout_s=900, save=True)
+        problems = {k: out[k] for k in ("save_error", "outside_roots", "missing_on_disk", "unsaved") if out[k]}
+        assert out["status"] == "completed" and not problems, out
+    """
+    if not isinstance(listing_id, str):
+        raise TypeError("listing_id must be a string, got {}".format(type(listing_id).__name__))
+    if not listing_id or any(c.isspace() or ord(c) < 32 for c in listing_id):
+        raise ValueError("listing_id must be a non-empty id without spaces: {!r}".format(listing_id))
+    _check_baseline(baseline)
+    if not isinstance(save, bool):
+        raise TypeError("save must be True or False, got {!r}".format(save))
+    for name, value in (("timeout_s", timeout_s), ("poll_s", poll_s)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("{} must be a number, got {!r}".format(name, value))
+    timeout_s, poll_s = float(timeout_s), float(poll_s)
+    if not (math.isfinite(timeout_s) and timeout_s >= 0):
+        raise ValueError("timeout_s must be finite and >= 0, got {!r}".format(timeout_s))
+    if not (math.isfinite(poll_s) and poll_s > 0):
+        raise ValueError("poll_s must be finite and > 0, got {!r}".format(poll_s))
+    if isinstance(roots, (str, bytes, dict)):
+        raise ValueError("roots must be a list of folders such as ['/Game/Fab'], got {}".format(
+            type(roots).__name__))
+    clean_roots = [_clean_root(r) for r in roots]
+    if not clean_roots:
+        raise ValueError("roots is empty")
+    if save:
+        require_no_pie("wait_for_fab_install(save=True)")
+
+    result = {"status": None, "log_path": None, "dirty_packages": [], "saved_packages": [], "deleted_packages": [],
+              "outside_roots": [], "missing_on_disk": [], "unsaved": [], "save_error": "", "save_passes": 0}
+    deadline = time.monotonic() + timeout_s
+    search = {path: [size, b""] for path, size in baseline["logs"].items()}    # read offset, incomplete last line
+    pin, offset, pending, registered = None, 0, b"", False
+    while True:
+        if pin is None:
+            for path, cursor in search.items():
+                data, identity = _read_chunk(path, cursor[0])
+                buf = cursor[1] + data
+                found, used = _fab_find_marker(buf, baseline["marker"])
+                at = cursor[0] - len(cursor[1])                  # file offset of buf[0]
+                if found:
+                    start, end, stamped = found
+                    pin = {"path": path, "identity": identity, "marker_at": at + start, "marker_bytes": buf[start:end],
+                           "stamped": stamped}
+                    offset = at + end
+                    break
+                cursor[0] += len(data)
+                cursor[1] = buf[used:]
+        if pin is not None:
+            data, problem = _read_pinned(pin, offset)
+            if problem:
+                unreal.log_warning("wait_for_fab_install: log {} {}".format(pin["path"], problem))
+                result["status"] = "log_replaced"
+                break
+            offset += len(data)
+            status, used, registered = _fab_scan(pending + data, listing_id, pin["stamped"], registered)
+            pending = (pending + data)[used:]
+            if status and time.monotonic() <= deadline:
+                result["status"] = status
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result["status"] = "timeout" if pin is not None else "no_log"
+            break
+        await asyncio.sleep(min(poll_s, remaining))
+    result["log_path"] = pin["path"] if pin else None
+
+    before = {_fold(p) for p in baseline["dirty"]}
+    new = sorted(str(p) for p in unreal.PythonTools.get_dirty_packages(True) if _fold(str(p)) not in before)
+    result["dirty_packages"] = new
+    claimed_saved, claimed_deleted = set(), set()
+    if save and result["status"] == "completed" and new:
+        infos = {p: _package_save_info(p) for p in new}
+        inside = [p for p in new if _in_scope(p, str(getattr(infos[p], "owner_package", "") or ""), clean_roots)]
+        result["outside_roots"] = [p for p in new if p not in inside]
+        batch = inside
+        while batch and result["save_passes"] < _FAB_SAVE_PASSES:
+            result["save_passes"] += 1
+            try:
+                saved = safe_save_packages(batch, roots=clean_roots, before=set(baseline["dirty"]))
+            except PackageSaveError as exc:
+                saved = exc.result or {}
+                result["save_error"] = str(exc)
+            claimed_saved |= {_fold(str(p)) for p in saved.get("saved", [])}
+            claimed_deleted |= {_fold(str(p)) for p in saved.get("deleted", [])}
+            if result["save_error"]:
+                break
+            # A later save can dirty a package this pass already saved (saving a Nanite static mesh sets the Nanite
+            # usage flag on its material instance): save those again. Only packages of `inside` are ever saved.
+            batch = [p for p in inside if _fold(p) in claimed_saved and _fab_is_dirty(p)]
+    for p in new:
+        filename = str(_package_save_info(p).filename or "")
+        on_disk = bool(filename) and os.path.isfile(filename)
+        dirty = _fab_is_dirty(p)
+        if dirty:
+            result["unsaved"].append(p)
+        if _fold(p) in claimed_deleted and not on_disk and not dirty:
+            result["deleted_packages"].append(p)
+        elif not on_disk:
+            result["missing_on_disk"].append(p)
+        elif _fold(p) in claimed_saved and not dirty:
+            result["saved_packages"].append(p)
+    return result
+
+
+def _fab_is_dirty(name: str) -> bool:
+    package = unreal.find_package(name)
+    return package is not None and bool(unreal.EditorLoadingAndSavingUtils.is_package_dirty(package))
 
 
 # --- Editor-state brackets -------------------------------------------------------------------
