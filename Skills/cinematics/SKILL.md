@@ -106,7 +106,8 @@ Set the display rate first (`seq.set_display_rate(unreal.FrameRate(30, 1))`) and
 - After changing a spawnable's live actor, `lse.save_default_spawnable_state(binding)` or the change is
   lost. Sequencer auto-adds tracks you did not ask for (lens tracks on a camera, light colour and intensity,
   Control Rig on a MetaHuman), keyed at class defaults, and they override the template: key or remove them.
-- **Read and key a spawnable's components on the spawned actor, never on its template.**
+- **Enumerate and key a spawnable's components on the live actor; inspect template defaults via the reflected
+  property.**
   `binding.get_object_template().get_components_by_class(unreal.ActorComponent)` returns `[]` for every
   template, as it does for any actor object outside a world: `unreal.new_object(cls)` lists none either.
   The components are still there as subobjects: `unreal.find_object(None, template.get_path_name() + "."
@@ -119,6 +120,14 @@ Set the display rate first (`seq.set_display_rate(unreal.FrameRate(30, 1))`) and
   `actor, = lib.get_bound_objects(seq.get_binding_id(binding))` and list the components there. To key one:
   `cb = seq.add_possessable(component)`, `cb.set_parent(binding)`, then add the track to `cb`. A transform
   key on such a child of a class spawnable evaluated.
+- **`get_cine_camera_component()` can return `None` on a spawnable `CineCameraActor` template; read
+  `get_editor_property("camera_component")` there.** On `binding.get_object_template()` (made by
+  `lse.add_spawnable_from_class`, `lse.create_camera(True)` or `lse.add_spawnable_from_instance`, in the editor that
+  made it and again when the saved sequence was loaded in a fresh process) the getter returned `None` while the
+  property returned the `CineCameraComponent`. On a level actor, the actor `create_camera` returns and the actor
+  Sequencer spawns when you scrub a frame, both the getter and the property return it. The getter returns a plain
+  pointer that `ACineCameraActor`'s constructor sets (`CineCameraActor.h:91,105`, not a `UPROPERTY`); the property is
+  `ACameraActor::CameraComponent` (`CameraActor.h:31`). `get_camera_component()` does not exist in Python.
 - **While scrubbing, a spawnable exists wherever its spawn section covers the frame, playback range or not.**
   `track, = binding.find_tracks_by_type(unreal.MovieSceneSpawnTrack)`; its one section has one bool channel.
   With an unbounded section and `True` keyed at 0, the actor was still spawned when the editor scrubbed to
@@ -142,8 +151,9 @@ Set the display rate first (`seq.set_display_rate(unreal.FrameRate(30, 1))`) and
   sub-sequence. `unreal.MovieSceneSectionExtensions.set_camera_cut_binding(section, binding_proxy,
   root_sequence)` exists too **(not run)**.
 - A camera is placed by its **transform keys**, never by the spawn pose.
-- CineCamera properties that work on `actor.get_cine_camera_component()`: `current_focal_length`,
-  `current_aperture`, `constrain_aspect_ratio`, `post_process_blend_weight`; structs read-modify-write:
+- CineCamera properties that work on a spawned or level actor's `get_cine_camera_component()` (on a template, read
+  `get_editor_property("camera_component")`, section 4): `current_focal_length`, `current_aperture`,
+  `constrain_aspect_ratio`, `post_process_blend_weight`; structs read-modify-write:
   `filmback`, `focus_settings` (`focus_method = unreal.CameraFocusMethod.MANUAL`, `manual_focus_distance`).
   As property tracks on the camera COMPONENT the paths are `CurrentFocalLength`, `CurrentAperture`,
   `FocusSettings.ManualFocusDistance`; a property track needs `track.set_property_name_and_path(label,
