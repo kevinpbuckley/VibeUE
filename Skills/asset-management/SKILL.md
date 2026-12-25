@@ -43,7 +43,9 @@ and remapping through the existing engine Python API; no native service rebuild.
 > **Python-only helpers** (still callable as `unreal.AssetDiscoveryService.*` from `execute_python`,
 > but no longer MCP tools, so don't look for them in `list_toolsets`):
 > `import_asset(src, dest_folder, name)` → `(path, err)`,
-> `import_mesh_into_fresh_folder(src, dest_folder)` → result struct, and
+> `import_mesh_into_fresh_folder(src, dest_folder)` → result struct,
+> `import_asset_with_options(src, dest_folder, name, pipeline_overrides, asset_overrides)` → report
+> struct (see *Import with options and a report* below), and
 > `delete_asset_unattended(path, force)` → result struct.
 >
 > `import_mesh_into_fresh_folder` imports an FBX, OBJ, glTF or GLB into a `/Game` subfolder that must be
@@ -429,6 +431,67 @@ import os, unreal
 shots = os.path.join(unreal.Paths.project_saved_dir(), "Screenshots")
 print(os.listdir(shots) if os.path.isdir(shots) else "no screenshots yet")
 ```
+
+### Import with options and a report: `import_asset_with_options`
+
+`AssetImportTask` with no `options` imports with the project's default Interchange pipelines: a static
+mesh builds Nanite and recomputes normals, `bBuildNanite` does not reach a skeletal mesh, and an image
+imported through Interchange is auto-detected (a flat blue PNG becomes a normal map). To set import
+options and get back what the import made, call the Python-only
+`unreal.AssetDiscoveryService.import_asset_with_options(file, folder, name, pipeline_overrides,
+asset_overrides)` from `execute_python`:
+
+```python
+svc = unreal.AssetDiscoveryService
+r = svc.import_asset_with_options("C:/Art/crate.fbx", "/Game/Props/Crate", "SM_Crate",
+                                  ["MeshPipeline.bBuildNanite=False", "MeshPipeline.LodGroup=SmallProp",
+                                   "CommonMeshesProperties.bRecomputeNormals=False"], [])
+print(r.success, r.error_code, r.error_message, r.importer, r.main_asset)
+for a in r.assets:                 # every asset created or replaced, with its effective settings
+    print(a.path, a.asset_class, list(a.settings))   # e.g. ['LODs=3', 'Nanite=False', 'LODGroup=SmallProp', ...]
+# A mask texture: images take the texture factory (no Interchange); set the asset after the import instead.
+# TC_Masks also turns SRGB off (the texture's own edit validation); the report shows SRGB=False.
+r = svc.import_asset_with_options("C:/Art/T_Crate_ORM.png", "/Game/Props/Crate", "", [],
+                                  ["Texture2D:CompressionSettings=TC_Masks"])
+# Skeletal Nanite is an asset setting, not a pipeline one:
+r = svc.import_asset_with_options("C:/Art/hero.fbx", "/Game/Chars/Hero", "SK_Hero", [],
+                                  ["SkeletalMesh:NaniteSettings.bEnabled=True"])
+```
+
+- **Pipeline overrides** (`Path=Value`) go on a copy of the default pipeline stack for the file, on
+  each pipeline that has the property; the path uses C++ property names through sub-objects
+  (`MeshPipeline.`, `CommonMeshesProperties.`, `MaterialPipeline.TexturePipeline.`). Find names in the
+  engine's `InterchangeGeneric*Pipeline.h`. Object settings take soft references only (a skeleton:
+  `CommonSkeletalMeshesAndAnimationsProperties.Skeleton=/Game/...`). Refused (`NOT_INTERCHANGE`) for
+  images and when Interchange does not import the file (for example FBX with
+  `Interchange.FeatureFlags.Import.FBX 0`).
+- **Asset overrides** (`Class:Path=Value`) are set after the import on every imported asset of that
+  class, with the notifications a Details panel edit sends (`PreEditChange` / `PostEditChangeProperty`:
+  a mesh rebuilds, a texture re-validates, so `TC_Masks`, `TC_Normalmap`, `TC_Alpha` and HDR turn SRGB
+  off), then the assets are saved one at a time. A class that matches nothing is listed in
+  `unmatched_asset_overrides` and does not prevent `success`.
+- **The folder and every override are checked before the import**. A `dest_folder` that AssetTools
+  would rewrite or reject (characters it replaces, as in `/Game/Props(1)`, or an unmounted root) is
+  refused with `INVALID_ARGUMENTS`. An unknown property, one without `CPF_Edit` anywhere on its path, a
+  read-only (`CPF_EditConst`) leaf or struct on the way, a leaf holding instanced sub-objects, a leaf
+  that is not a bool, number, enum, name, string or object reference (set a struct's members by a dotted
+  path, e.g. `NaniteSettings.bEnabled`, not `NaniteSettings=(...)`), or a value that does not parse
+  cleanly (the parser's message is in `error_message`) is refused with `BAD_OVERRIDE`; nothing is
+  written. These are flag rules, not full Details panel parity (`EditCondition` and customizations are
+  not checked). Checking an asset override's hard object reference may load the referenced object.
+- `applied_pipeline_overrides` / `applied_asset_overrides` give each value as set, read back.
+  `error_code` is `IMPORT_FAILED` (also when the main asset is unresolved or outside the folder, or
+  another path the importer reported in the folder resolves to no object; the message names it),
+  `OVERRIDE_FAILED` or `SAVE_FAILED` when the import, an asset override or a save failed: `assets` still
+  lists what was made, and what the import replaced stays changed in memory. Saves have no rollback: on
+  `SAVE_FAILED`, assets saved before the failing one are already on disk. Same-name assets in the folder
+  are replaced, as with `import_asset`.
+- Only assets whose package (after redirectors) is in the destination folder are overridden and saved
+  by this call; anything else the importer reports is listed in `outside_assets` and excluded from those
+  writes, though the importer itself may have changed it.
+- Unlike `import_asset`, an Interchange import that logs an error is `IMPORT_FAILED` even when it made
+  assets. Where Interchange stores the pipelines it ran in an asset's import data, a reimport uses those
+  stored pipelines. Refused during Play In Editor.
 
 ### ⚠️ Asset Paths Must Be Content Browser Paths
 

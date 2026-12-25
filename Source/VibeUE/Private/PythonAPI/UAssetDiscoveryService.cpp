@@ -14,6 +14,15 @@
 #include "InterchangeManager.h"
 #include "InterchangeResult.h"
 #include "InterchangeResultsContainer.h"
+#include "InterchangeProjectSettings.h"     // ImportAssetWithOptions: the default pipeline stack for a file
+#include "InterchangePipelineBase.h"
+#include "InterchangeSourceData.h"
+#include "Materials/MaterialInstance.h"     // ImportAssetWithOptions report: a material instance's parent
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "Misc/ScopeExit.h"
+#include "Misc/StringOutputDevice.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget.h"     // ExportTexture: render targets have no source and are still exportable
 #include "VT/VirtualTextureBuilder.h"        // ExportTexture: a builder exports its UVirtualTexture2D
@@ -88,6 +97,25 @@ namespace
 		return 2;
 	}
 
+	// A synchronous AssetTools import must run on the game thread, and not from inside a game-thread task (see
+	// ImportThroughAssetTools). Returns true and sets OutError when the call must be refused.
+	bool RefuseSynchronousImport(FString& OutError)
+	{
+		if (!IsInGameThread())
+		{
+			OutError = TEXT("import_asset must run on the game thread");
+			return true;
+		}
+
+		if (FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread))
+		{
+			OutError = TEXT("Refused: this call runs inside a game-thread task, where a synchronous import would ")
+				TEXT("assert (TaskGraph RecursionGuard). Call import_asset from execute_python_code or a tool call.");
+			return true;
+		}
+		return false;
+	}
+
 	// Every non-image format (FBX, OBJ, glTF, ...) goes through Epic's AssetImportTask, run synchronously.
 	// Interchange waits for the import by pumping the game thread's task queue (ProcessThreadUntilIdle), which asserts
 	// (TaskGraph RecursionGuard) only when the caller is itself running as a game-thread task. MCP tool calls and
@@ -96,17 +124,19 @@ namespace
 	// bReplaceExisting replaces an asset of the requested name, and also any same-named asset in the folder that a
 	// multi-asset file brings along (an FBX's materials and textures). The names of those are only known once the
 	// importer ran, so there is no pre-check; the asset-management skill tells callers to use a dedicated folder.
-	FString ImportThroughAssetTools(const FString& SourceFilePath, const FString& Folder, const FString& FinalName, FString& OutError, TArray<FString>* FreshImportPaths = nullptr)
+	// Extras (ImportAssetWithOptions): task options (an Interchange pipeline stack override), replacement with the
+	// save left to the caller, and whether Interchange ran the import.
+	struct FAssetToolsImportExtras
 	{
-		if (!IsInGameThread())
-		{
-			OutError = TEXT("import_asset must run on the game thread");
-			return FString();
-		}
+		UObject* Options = nullptr;
+		bool bUsedInterchange = false;
+	};
 
-		if (FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread))
+	FString ImportThroughAssetTools(const FString& SourceFilePath, const FString& Folder, const FString& FinalName,
+		FString& OutError, TArray<FString>* FreshImportPaths = nullptr, FAssetToolsImportExtras* Extras = nullptr)
+	{
+		if (RefuseSynchronousImport(OutError))
 		{
-			OutError = TEXT("Refused: this call runs inside a game-thread task, where a synchronous import would assert (TaskGraph RecursionGuard). Call import_asset from execute_python_code or a tool call.");
 			return FString();
 		}
 
@@ -116,10 +146,14 @@ namespace
 		Task->DestinationPath = Folder;
 		Task->DestinationName = FinalName;
 		Task->bAutomated = true;  // no option dialogs, unattended for the import's scope
-		Task->bReplaceExisting = FreshImportPaths == nullptr;
+		Task->bReplaceExisting = FreshImportPaths == nullptr || Extras != nullptr;
 		// Fresh imports save only after the caller has inspected the actual output paths.
 		Task->bSave = FreshImportPaths == nullptr;
 		Task->bAsync = false;
+		if (Extras)
+		{
+			Task->Options = Extras->Options;
+		}
 
 		IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get();
 		// Syncing the browser can hold Slate's throttle indefinitely under -nullrhi.
@@ -151,6 +185,10 @@ namespace
 					break;
 				}
 			}
+		}
+		if (Extras)
+		{
+			Extras->bUsedInterchange = Task->AsyncResults.IsValid();
 		}
 		Task->RemoveFromRoot();
 		if (FreshImportPaths)
@@ -190,6 +228,482 @@ namespace
 		}
 		return Best;
 	}
+
+	// Image formats take the texture factory's direct binary path in ImportAsset and ImportAssetWithOptions.
+	bool IsImageImportExtension(const FString& Ext)
+	{
+		static const TSet<FString> ImageExts = {
+			TEXT("png"), TEXT("jpg"), TEXT("jpeg"), TEXT("bmp"), TEXT("tga"),
+			TEXT("dds"), TEXT("exr"), TEXT("hdr"), TEXT("tiff"), TEXT("tif"),
+			TEXT("psd"), TEXT("pcx")
+		};
+		return ImageExts.Contains(Ext);
+	}
+
+	// The argument rules ImportAsset has always applied: both paths given, the file exists, the asset name sanitized
+	// (derived from the file name when empty), the folder a content path without a trailing slash.
+	bool ResolveImportArguments(const FString& SourceFilePath, const FString& DestinationFolder,
+		const FString& AssetName, FString& OutName, FString& OutFolder, FString& OutError)
+	{
+		if (SourceFilePath.IsEmpty() || DestinationFolder.IsEmpty())
+		{
+			OutError = TEXT("SourceFilePath and DestinationFolder are both required");
+			return false;
+		}
+
+		if (!FPaths::FileExists(SourceFilePath))
+		{
+			OutError = FString::Printf(TEXT("Source file does not exist: %s"), *SourceFilePath);
+			return false;
+		}
+
+		// Resolve the asset name (derive from the file name when not provided) and sanitize it.
+		OutName = AssetName.IsEmpty() ? FPaths::GetBaseFilename(SourceFilePath) : AssetName;
+		{
+			FString Sanitized;
+			for (TCHAR Ch : OutName)
+			{
+				Sanitized.AppendChar((FChar::IsAlnum(Ch) || Ch == TEXT('_')) ? Ch : TEXT('_'));
+			}
+			OutName = Sanitized;
+		}
+		if (OutName.IsEmpty())
+		{
+			OutError = TEXT("Could not derive a valid asset name");
+			return false;
+		}
+
+		// Normalize the destination folder into a content path.
+		OutFolder = DestinationFolder;
+		OutFolder.RemoveFromEnd(TEXT("/"));
+		if (!OutFolder.StartsWith(TEXT("/")))
+		{
+			OutError = FString::Printf(TEXT("DestinationFolder must be a content path like /Game/...: '%s'"),
+				*DestinationFolder);
+			return false;
+		}
+		return true;
+	}
+
+	// Read the file into memory and feed it straight to the texture factory. bSave: save the texture (ImportAsset);
+	// ImportAssetWithOptions saves after its asset overrides.
+	UObject* ImportImageWithTextureFactory(const FString& SourceFilePath, const FString& Folder,
+		const FString& FinalName, const FString& Ext, bool bSave, FString& OutError)
+	{
+		TArray<uint8> FileData;
+		if (!FFileHelper::LoadFileToArray(FileData, *SourceFilePath) || FileData.Num() == 0)
+		{
+			OutError = FString::Printf(TEXT("Failed to read file: %s"), *SourceFilePath);
+			return nullptr;
+		}
+
+		const FString PackageName = Folder / FinalName;
+		UPackage* Package = CreatePackage(*PackageName);
+		if (!Package)
+		{
+			OutError = FString::Printf(TEXT("Failed to create package: %s"), *PackageName);
+			return nullptr;
+		}
+		Package->FullyLoad();
+
+		UTextureFactory* Factory = NewObject<UTextureFactory>();
+		Factory->AddToRoot();
+		UTextureFactory::SuppressImportOverwriteDialog();
+
+		const uint8* BufferStart = FileData.GetData();
+		const uint8* BufferEnd   = BufferStart + FileData.Num();
+
+		UObject* NewObj = Factory->FactoryCreateBinary(
+			UTexture2D::StaticClass(),
+			Package,
+			FName(*FinalName),
+			RF_Public | RF_Standalone,
+			nullptr,
+			*Ext,
+			BufferStart,
+			BufferEnd,
+			GWarn);
+
+		Factory->RemoveFromRoot();
+
+		if (!NewObj)
+		{
+			OutError = FString::Printf(TEXT("Texture factory failed to import '%s'"), *SourceFilePath);
+			return nullptr;
+		}
+
+		FAssetRegistryModule::AssetCreated(NewObj);
+		Package->MarkPackageDirty();
+		if (bSave && !UEditorAssetLibrary::SaveLoadedAsset(NewObj, false))
+		{
+			OutError = FString::Printf(TEXT("Failed to save imported asset '%s'"), *NewObj->GetPathName());
+			return nullptr;
+		}
+		return NewObj;
+	}
+
+	// A property named by a dotted path of C++ property names: the leaf, the top-level property of the object that
+	// holds it (for PreEditChange / PostEditChangeProperty), the memory the leaf lives in and that object.
+	struct FResolvedProperty
+	{
+		FProperty* Leaf = nullptr;
+		FProperty* Member = nullptr;
+		void* Container = nullptr;
+		UObject* Owner = nullptr;
+	};
+
+	// Why ResolvePropertyPath refused a path. A pipeline override tries every pipeline of the stack: NoProperty and
+	// CannotStep mean "not this pipeline"; NotEditable, ObjectValue and LeafType refuse the override outright.
+	enum class EPropertyPathMiss : uint8
+	{
+		None,
+		NoProperty,
+		CannotStep,
+		NotEditable,
+		ObjectValue,
+		LeafType,
+	};
+
+	// The leaf kinds an override sets: a bool, number (byte enums included), enum, name, string or soft reference, and
+	// a hard object reference where allowed. A struct, container or static array leaf would take the whole value as
+	// text (e.g. NaniteSettings=(...)), past the per-member checks a dotted path gets.
+	bool IsOverrideLeafKind(const FProperty* Property, bool bAllowHardObjectLeaf)
+	{
+		if (Property->ArrayDim != 1)
+		{
+			return false;
+		}
+		if (CastField<FBoolProperty>(Property) || CastField<FNumericProperty>(Property)
+			|| CastField<FEnumProperty>(Property) || CastField<FNameProperty>(Property)
+			|| CastField<FStrProperty>(Property) || CastField<FSoftObjectProperty>(Property))
+		{
+			return true;
+		}
+		return bAllowHardObjectLeaf && (CastField<FObjectProperty>(Property)
+			|| CastField<FWeakObjectProperty>(Property) || CastField<FLazyObjectProperty>(Property));
+	}
+
+	// AssetTools rewrites the destination before importing (AssetTools.cpp ~4319: ObjectTools::SanitizeObjectPath, which
+	// replaces INVALID_OBJECTPATH_CHARACTERS with '_' (ObjectTools.cpp ~4962-4986), then
+	// TryConvertFilenameToLongPackageName and IsValidPath), so /Game/Props(1) imports into /Game/Props_1_. Refuse any
+	// folder that step would change or reject, so the import goes exactly where the caller asked.
+	bool ValidateImportDestination(const FString& Folder, FString& OutError)
+	{
+		const FString Sanitized = ObjectTools::SanitizeObjectPath(Folder);
+		FString Converted;
+		if (Sanitized != Folder)
+		{
+			OutError = FString::Printf(TEXT("DestinationFolder '%s' has characters AssetTools would replace (it would "
+				"import into '%s')"), *Folder, *Sanitized);
+			return false;
+		}
+		if (!FPackageName::TryConvertFilenameToLongPackageName(Folder, Converted) || Converted != Folder
+			|| !FPackageName::IsValidPath(Folder) || !FPackageName::IsValidLongPackageName(Folder))
+		{
+			OutError = FString::Printf(TEXT("DestinationFolder '%s' is not a mounted content folder AssetTools imports "
+				"into unchanged"), *Folder);
+			return false;
+		}
+		return true;
+	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	// Test seams for ImportAssetWithOptions (scripts/tests/import_asset_options_regression.py): states a blank editor
+	// cannot produce on demand. "0" (the default) is off. They act only in an editor started with -VibeUETestSeams AND
+	// for a DestinationFolder under /Game/VibeUETests/ (ImportOptionsTestSeamsActive), so a stray setting in an ordinary
+	// Development editor cannot change a real import.
+	TAutoConsoleVariable<FString> CVarImportOptionsTestExtraPath(TEXT("VibeUE.Test.ImportOptions.ExtraImportedPath"),
+		TEXT("0"), TEXT("Test only: an object path ImportAssetWithOptions adds to what the importer reported"));
+	TAutoConsoleVariable<FString> CVarImportOptionsTestMainAsset(TEXT("VibeUE.Test.ImportOptions.MainAsset"),
+		TEXT("0"), TEXT("Test only: replaces the main asset path the import returned"));
+	TAutoConsoleVariable<int32> CVarImportOptionsTestFail(TEXT("VibeUE.Test.ImportOptions.Fail"), 0,
+		TEXT("Test only: 1 = report an import error after the import, 2 = fail setting the first asset override"));
+
+	// True when a seam is set AND may act for this import. A set seam that may not act is ignored, logged once per call.
+	bool ImportOptionsTestSeamsActive(const FString& Folder)
+	{
+		if (CVarImportOptionsTestExtraPath.GetValueOnGameThread() == TEXT("0")
+			&& CVarImportOptionsTestMainAsset.GetValueOnGameThread() == TEXT("0")
+			&& CVarImportOptionsTestFail.GetValueOnGameThread() == 0)
+		{
+			return false;
+		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("VibeUETestSeams"))
+			&& Folder.StartsWith(TEXT("/Game/VibeUETests/"), ESearchCase::CaseSensitive))
+		{
+			return true;
+		}
+		UE_LOG(LogTemp, Warning, TEXT("UAssetDiscoveryService::ImportAssetWithOptions: test seams are set but ignored "
+			"for '%s' (they need -VibeUETestSeams and a folder under /Game/VibeUETests/)"), *Folder);
+		return false;
+	}
+#endif
+
+	// Walk Path from Struct. A struct property steps into the struct. An object property steps into the object it
+	// holds only when Owner is given and owns that object (a pipeline's instanced sub-objects such as MeshPipeline);
+	// without Owner (checking a class before the import) there is no object to step into. Container may be null when
+	// only the path is checked.
+	// Every segment must carry CPF_Edit. The leaf and every struct segment must also not carry CPF_EditConst: the
+	// Details panel makes the members of a read-only struct read-only, but not the properties of an instanced
+	// sub-object shown inline (FPropertyNode::IsEditConst walks up struct and container parents only), which is how
+	// the import dialog edits MeshPipeline's settings although MeshPipeline is VisibleAnywhere. These flag rules are
+	// not full Details panel parity: EditCondition, CanEditChange and property customizations are not evaluated. A
+	// leaf holding instanced sub-objects is refused (setting it would put another object's sub-objects in this one),
+	// and so is a hard object reference unless bAllowHardObjectLeaf (pipelines: an override must not repoint a
+	// sub-object that a later path steps into); other leaves must be an IsOverrideLeafKind.
+	EPropertyPathMiss ResolvePropertyPath(const UStruct* Struct, void* Container, UObject* Owner, const FString& Path,
+		bool bAllowHardObjectLeaf, FResolvedProperty& Out, FString& OutError)
+	{
+		TArray<FString> Segments;
+		Path.ParseIntoArray(Segments, TEXT("."), false);
+		if (Segments.IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Empty property path in '%s'"), *Path);
+			return EPropertyPathMiss::NoProperty;
+		}
+		FProperty* Member = nullptr;
+		bool bAtObjectLevel = true;
+		for (int32 Index = 0; Index < Segments.Num(); ++Index)
+		{
+			FProperty* Property = Segments[Index].IsEmpty()
+				? nullptr : FindFProperty<FProperty>(Struct, *Segments[Index]);
+			if (!Property)
+			{
+				OutError = FString::Printf(TEXT("%s has no property '%s' (in '%s')"), *Struct->GetName(),
+					*Segments[Index], *Path);
+				return EPropertyPathMiss::NoProperty;
+			}
+			if (bAtObjectLevel)
+			{
+				Member = Property;
+			}
+			const bool bLeaf = Index == Segments.Num() - 1;
+			const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+			if (!Property->HasAnyPropertyFlags(CPF_Edit)
+				|| ((bLeaf || StructProperty) && Property->HasAnyPropertyFlags(CPF_EditConst)))
+			{
+				OutError = FString::Printf(
+					TEXT("'%s' in '%s' is not editable (not a Details panel setting, or read-only)"),
+					*Segments[Index], *Path);
+				return EPropertyPathMiss::NotEditable;
+			}
+			if (bLeaf)
+			{
+				const bool bInstanced = Property->HasAnyPropertyFlags(
+					CPF_InstancedReference | CPF_ContainsInstancedReference | CPF_PersistentInstance);
+				const bool bHardObject = CastField<FObjectProperty>(Property) || CastField<FWeakObjectProperty>(Property)
+					|| CastField<FLazyObjectProperty>(Property);
+				if (bInstanced || (bHardObject && !bAllowHardObjectLeaf))
+				{
+					OutError = FString::Printf(TEXT("'%s' holds %s, which an override does not set"), *Path,
+						bInstanced ? TEXT("instanced sub-objects")
+							: TEXT("an object reference (pipeline overrides take soft references only)"));
+					return EPropertyPathMiss::ObjectValue;
+				}
+				if (!IsOverrideLeafKind(Property, bAllowHardObjectLeaf))
+				{
+					OutError = FString::Printf(TEXT("'%s' is a %s: an override sets a bool, number, enum, name, string or "
+						"object reference (set a struct's members by a dotted path)"), *Path, *Property->GetCPPType());
+					return EPropertyPathMiss::LeafType;
+				}
+				Out = { Property, Member, Container, Owner };
+				return EPropertyPathMiss::None;
+			}
+			if (StructProperty)
+			{
+				Container = Container ? StructProperty->ContainerPtrToValuePtr<void>(Container) : nullptr;
+				Struct = StructProperty->Struct;
+				bAtObjectLevel = false;
+				continue;
+			}
+			const FObjectProperty* ObjectProperty = CastField<FObjectProperty>(Property);
+			UObject* SubObject = (ObjectProperty && Owner && Container)
+				? ObjectProperty->GetObjectPropertyValue_InContainer(Container) : nullptr;
+			if (!SubObject || !SubObject->IsIn(Owner))
+			{
+				OutError = FString::Printf(TEXT("'%s' in '%s' is not a struct or a sub-object this path can step into"),
+					*Segments[Index], *Path);
+				return EPropertyPathMiss::CannotStep;
+			}
+			Owner = SubObject;
+			Container = SubObject;
+			Struct = SubObject->GetClass();
+			bAtObjectLevel = true;
+		}
+		checkNoEntry();  // the last segment returns above
+		return EPropertyPathMiss::NoProperty;
+	}
+
+	// The engine's text import of Value into Data (the leaf's value), refusing text it stops short of and any text
+	// the parser reported (OutDiagnostic gets it: e.g. EnumProperty.cpp ~78 "... with an invalid value of ...").
+	bool ImportPropertyText(const FProperty* Leaf, const FString& Value, void* Data, UObject* Owner,
+		FString& OutDiagnostic)
+	{
+		FStringOutputDevice Errors;  // a refused value is reported by the caller, not logged as a warning
+		Errors.SetAutoEmitLineTerminator(true);
+		const TCHAR* End = Leaf->ImportText_Direct(*Value, Data, Owner, PPF_None, &Errors);
+		OutDiagnostic = Errors.TrimStartAndEnd().Replace(LINE_TERMINATOR, TEXT("; "));
+		if (!End)
+		{
+			return false;
+		}
+		while (FChar::IsWhitespace(*End))
+		{
+			++End;
+		}
+		return *End == TEXT('\0') && OutDiagnostic.IsEmpty();
+	}
+
+	bool CanImportPropertyText(const FProperty* Leaf, const FString& Value, FString& OutDiagnostic)
+	{
+		void* Buffer = Leaf->AllocateAndInitializeValue();
+		const bool bParsed = ImportPropertyText(Leaf, Value, Buffer, nullptr, OutDiagnostic);
+		Leaf->DestroyAndFreeValue(Buffer);
+		return bParsed;
+	}
+
+	// "Override 'X': 'V' is not a valid value for P", plus what the parser said.
+	FString BadValueMessage(const FString& Raw, const FString& Value, const FProperty* Leaf, const FString& Diagnostic)
+	{
+		return FString::Printf(TEXT("Override '%s': '%s' is not a valid value for %s%s"), *Raw, *Value, *Leaf->GetName(),
+			*(Diagnostic.IsEmpty() ? FString() : TEXT(" (") + Diagnostic + TEXT(")")));
+	}
+
+	FString ExportPropertyText(const FResolvedProperty& Resolved)
+	{
+		FString Text;
+		// Data == Delta: export the value even when it equals the property's zero default (a null Delta skips it).
+		const void* Value = Resolved.Leaf->ContainerPtrToValuePtr<void>(Resolved.Container);
+		Resolved.Leaf->ExportText_Direct(Text, Value, Value, Resolved.Owner, PPF_None);
+		return Text;
+	}
+
+	// "Path=Value" (pipelines) or "Class:Path=Value" (assets).
+	struct FParsedOverride
+	{
+		FString Raw;
+		UClass* Class = nullptr;
+		FString Path;
+		FString Value;
+		bool bMatched = false;
+	};
+
+	bool ParseOverride(const FString& Raw, bool bWithClass, FParsedOverride& Out, FString& OutError)
+	{
+		Out.Raw = Raw;
+		FString Target;
+		if (!Raw.Split(TEXT("="), &Target, &Out.Value) || Target.TrimStartAndEnd().IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Override '%s' is not %s"), *Raw,
+				bWithClass ? TEXT("Class:Path=Value") : TEXT("Path=Value"));
+			return false;
+		}
+		Target.TrimStartAndEndInline();
+		Out.Value.TrimStartAndEndInline();
+		if (!bWithClass)
+		{
+			Out.Path = Target;
+			return true;
+		}
+		FString ClassName;
+		if (!Target.Split(TEXT(":"), &ClassName, &Out.Path) || ClassName.IsEmpty() || Out.Path.IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Override '%s' is not Class:Path=Value"), *Raw);
+			return false;
+		}
+		// A short name (Texture2D) or a class path (/Script/Engine.Texture2D), the path checked before the lookup.
+		if (!ClassName.Contains(TEXT("/")))
+		{
+			Out.Class = UClass::TryFindTypeSlow<UClass>(ClassName);
+		}
+		else if (FPackageName::IsValidObjectPath(ClassName))
+		{
+			Out.Class = FindObject<UClass>(nullptr, *ClassName);
+		}
+		if (!Out.Class)
+		{
+			OutError = FString::Printf(TEXT("Override '%s': no class named '%s'"), *Raw, *ClassName);
+			return false;
+		}
+		return true;
+	}
+
+	FString EnumName(const UEnum* Enum, int64 Value)
+	{
+		return Enum ? Enum->GetNameStringByValue(Value) : FString::FromInt(static_cast<int32>(Value));
+	}
+
+	FString JoinMaterials(const TArray<UMaterialInterface*>& Materials)
+	{
+		TArray<FString> Paths;
+		for (const UMaterialInterface* Material : Materials)
+		{
+			Paths.Add(Material ? Material->GetPathName() : TEXT("None"));
+		}
+		return FString::Join(Paths, TEXT(","));
+	}
+
+	// The settings the report lists for one asset (FVibeUEImportedAsset::Settings).
+	TArray<FString> ImportedAssetSettings(UObject* Asset)
+	{
+		TArray<FString> Settings;
+		auto Add = [&Settings](const TCHAR* Name, const FString& Value)
+		{
+			Settings.Add(FString::Printf(TEXT("%s=%s"), Name, *Value));
+		};
+		auto Bool = [](bool bValue) { return FString(bValue ? TEXT("True") : TEXT("False")); };
+		if (UStaticMesh* Mesh = Cast<UStaticMesh>(Asset))
+		{
+			TArray<UMaterialInterface*> Materials;
+			for (const FStaticMaterial& Slot : Mesh->GetStaticMaterials())
+			{
+				Materials.Add(Slot.MaterialInterface);
+			}
+			Add(TEXT("LODs"), FString::FromInt(Mesh->GetNumSourceModels()));
+			Add(TEXT("Nanite"), Bool(Mesh->IsNaniteEnabled()));
+			Add(TEXT("LODGroup"), Mesh->GetLODGroup().ToString());
+			Add(TEXT("RecomputeNormals"), Mesh->GetNumSourceModels() > 0
+				? Bool(Mesh->GetSourceModel(0).BuildSettings.bRecomputeNormals) : FString());
+			Add(TEXT("Materials"), JoinMaterials(Materials));
+		}
+		else if (USkeletalMesh* Skeletal = Cast<USkeletalMesh>(Asset))
+		{
+			TArray<UMaterialInterface*> Materials;
+			for (const FSkeletalMaterial& Slot : Skeletal->GetMaterials())
+			{
+				Materials.Add(Slot.MaterialInterface);
+			}
+			const FSkeletalMeshLODInfo* Lod0 = Skeletal->GetLODInfo(0);
+			Add(TEXT("LODs"), FString::FromInt(Skeletal->GetLODNum()));
+			Add(TEXT("Nanite"), Bool(Skeletal->IsNaniteEnabled()));
+			Add(TEXT("RecomputeNormals"), Lod0 ? Bool(Lod0->BuildSettings.bRecomputeNormals) : FString());
+			Add(TEXT("Skeleton"), GetPathNameSafe(Skeletal->GetSkeleton()));
+			Add(TEXT("PhysicsAsset"), GetPathNameSafe(Skeletal->GetPhysicsAsset()));
+			Add(TEXT("Materials"), JoinMaterials(Materials));
+		}
+		else if (UTexture* Texture = Cast<UTexture>(Asset))
+		{
+			Add(TEXT("SRGB"), Bool(Texture->SRGB));
+			Add(TEXT("CompressionSettings"),
+				EnumName(StaticEnum<TextureCompressionSettings>(), Texture->CompressionSettings));
+			Add(TEXT("LODGroup"), EnumName(StaticEnum<TextureGroup>(), Texture->LODGroup));
+			Add(TEXT("FlipGreenChannel"), Bool(Texture->bFlipGreenChannel));
+		}
+		else if (UMaterialInstance* Instance = Cast<UMaterialInstance>(Asset))
+		{
+			Add(TEXT("Parent"), GetPathNameSafe(Instance->Parent));
+		}
+		return Settings;
+	}
+
+	FVibeUEImportedAsset DescribeImportedAsset(UObject* Asset)
+	{
+		FVibeUEImportedAsset Entry;
+		Entry.Path = Asset->GetPathName();
+		Entry.AssetClass = Asset->GetClass()->GetName();
+		Entry.Settings = ImportedAssetSettings(Asset);
+		return Entry;
+	}
 }
 
 // ========== Texture Operations ==========
@@ -203,51 +717,16 @@ FString UAssetDiscoveryService::ImportAsset(
 	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.import_asset");
 	OutError.Empty();
 
-	if (SourceFilePath.IsEmpty() || DestinationFolder.IsEmpty())
+	FString FinalName;
+	FString Folder;
+	if (!ResolveImportArguments(SourceFilePath, DestinationFolder, AssetName, FinalName, Folder, OutError))
 	{
-		OutError = TEXT("SourceFilePath and DestinationFolder are both required");
-		return FString();
-	}
-
-	if (!FPaths::FileExists(SourceFilePath))
-	{
-		OutError = FString::Printf(TEXT("Source file does not exist: %s"), *SourceFilePath);
-		return FString();
-	}
-
-	// Resolve the asset name (derive from the file name when not provided) and sanitize it.
-	FString FinalName = AssetName.IsEmpty() ? FPaths::GetBaseFilename(SourceFilePath) : AssetName;
-	{
-		FString Sanitized;
-		for (TCHAR Ch : FinalName)
-		{
-			Sanitized.AppendChar((FChar::IsAlnum(Ch) || Ch == TEXT('_')) ? Ch : TEXT('_'));
-		}
-		FinalName = Sanitized;
-	}
-	if (FinalName.IsEmpty())
-	{
-		OutError = TEXT("Could not derive a valid asset name");
-		return FString();
-	}
-
-	// Normalize the destination folder into a content path.
-	FString Folder = DestinationFolder;
-	Folder.RemoveFromEnd(TEXT("/"));
-	if (!Folder.StartsWith(TEXT("/")))
-	{
-		OutError = FString::Printf(TEXT("DestinationFolder must be a content path like /Game/...: '%s'"), *DestinationFolder);
 		return FString();
 	}
 
 	// Image formats take the fast texture-factory path; everything else goes through AssetImportTask.
 	const FString Ext = FPaths::GetExtension(SourceFilePath).ToLower();
-	static const TSet<FString> ImageExts = {
-		TEXT("png"), TEXT("jpg"), TEXT("jpeg"), TEXT("bmp"), TEXT("tga"),
-		TEXT("dds"), TEXT("exr"), TEXT("hdr"), TEXT("tiff"), TEXT("tif"),
-		TEXT("psd"), TEXT("pcx")
-	};
-	if (!ImageExts.Contains(Ext))
+	if (!IsImageImportExtension(Ext))
 	{
 		const FString Imported = ImportThroughAssetTools(SourceFilePath, Folder, FinalName, OutError);
 		if (!Imported.IsEmpty())
@@ -257,60 +736,315 @@ FString UAssetDiscoveryService::ImportAsset(
 		return Imported;
 	}
 
-	// Read the file into memory and feed it straight to the texture factory (images keep this
-	// path, which saves each texture itself; other formats take AssetImportTask above).
-	TArray<uint8> FileData;
-	if (!FFileHelper::LoadFileToArray(FileData, *SourceFilePath) || FileData.Num() == 0)
-	{
-		OutError = FString::Printf(TEXT("Failed to read file: %s"), *SourceFilePath);
-		return FString();
-	}
-
-	const FString PackageName = Folder / FinalName;
-	UPackage* Package = CreatePackage(*PackageName);
-	if (!Package)
-	{
-		OutError = FString::Printf(TEXT("Failed to create package: %s"), *PackageName);
-		return FString();
-	}
-	Package->FullyLoad();
-
-	UTextureFactory* Factory = NewObject<UTextureFactory>();
-	Factory->AddToRoot();
-	UTextureFactory::SuppressImportOverwriteDialog();
-
-	const uint8* BufferStart = FileData.GetData();
-	const uint8* BufferEnd   = BufferStart + FileData.Num();
-
-	UObject* NewObj = Factory->FactoryCreateBinary(
-		UTexture2D::StaticClass(),
-		Package,
-		FName(*FinalName),
-		RF_Public | RF_Standalone,
-		nullptr,
-		*Ext,
-		BufferStart,
-		BufferEnd,
-		GWarn);
-
-	Factory->RemoveFromRoot();
-
+	// Images keep this path, which saves each texture itself; other formats take AssetImportTask above.
+	UObject* NewObj = ImportImageWithTextureFactory(SourceFilePath, Folder, FinalName, Ext, true, OutError);
 	if (!NewObj)
 	{
-		OutError = FString::Printf(TEXT("Texture factory failed to import '%s'"), *SourceFilePath);
 		return FString();
 	}
 
-	FAssetRegistryModule::AssetCreated(NewObj);
-	Package->MarkPackageDirty();
-	if (!UEditorAssetLibrary::SaveLoadedAsset(NewObj, false))
-	{
-		OutError = FString::Printf(TEXT("Failed to save imported asset '%s'"), *NewObj->GetPathName());
-		return FString();
-	}
-
-	UE_LOG(LogTemp, Log, TEXT("UAssetDiscoveryService::ImportAsset: imported '%s' -> '%s'"), *SourceFilePath, *NewObj->GetPathName());
+	UE_LOG(LogTemp, Log, TEXT("UAssetDiscoveryService::ImportAsset: imported '%s' -> '%s'"), *SourceFilePath,
+		*NewObj->GetPathName());
 	return NewObj->GetPathName();
+}
+
+FVibeUEImportReport UAssetDiscoveryService::ImportAssetWithOptions(
+	const FString& SourceFilePath,
+	const FString& DestinationFolder,
+	const FString& AssetName,
+	const TArray<FString>& PipelineOverrides,
+	const TArray<FString>& AssetOverrides)
+{
+	VIBEUE_REFUSE_ASSET_WRITE_DURING_PIE("AssetDiscoveryService.import_asset_with_options");
+	FVibeUEImportReport Report;
+	auto Fail = [&Report](const TCHAR* Code, const FString& Message)
+	{
+		Report.ErrorCode = Code;
+		Report.ErrorMessage = Message;
+		return Report;
+	};
+
+	FString FinalName;
+	FString Folder;
+	FString ArgumentError;
+	if (!ResolveImportArguments(SourceFilePath, DestinationFolder, AssetName, FinalName, Folder, ArgumentError))
+	{
+		return Fail(TEXT("INVALID_ARGUMENTS"), ArgumentError);
+	}
+	if (!ValidateImportDestination(Folder, ArgumentError))
+	{
+		return Fail(TEXT("INVALID_ARGUMENTS"), ArgumentError);
+	}
+	const FString Ext = FPaths::GetExtension(SourceFilePath).ToLower();
+	const bool bImage = IsImageImportExtension(Ext);
+	FString ThreadError;
+	if (!bImage && RefuseSynchronousImport(ThreadError))
+	{
+		return Fail(TEXT("REFUSED"), ThreadError);
+	}
+
+	// Every override is checked before anything is imported.
+	TArray<FParsedOverride> ParsedAssetOverrides;
+	for (const FString& Raw : AssetOverrides)
+	{
+		FParsedOverride& Parsed = ParsedAssetOverrides.AddDefaulted_GetRef();
+		FResolvedProperty Resolved;
+		FString OverrideError;
+		if (!ParseOverride(Raw, true, Parsed, OverrideError))
+		{
+			return Fail(TEXT("BAD_OVERRIDE"), OverrideError);
+		}
+		if (ResolvePropertyPath(Parsed.Class, nullptr, nullptr, Parsed.Path, true, Resolved, OverrideError)
+			!= EPropertyPathMiss::None)
+		{
+			return Fail(TEXT("BAD_OVERRIDE"), FString::Printf(TEXT("Override '%s': %s"), *Raw, *OverrideError));
+		}
+		FString Diagnostic;
+		if (!CanImportPropertyText(Resolved.Leaf, Parsed.Value, Diagnostic))
+		{
+			return Fail(TEXT("BAD_OVERRIDE"), BadValueMessage(Raw, Parsed.Value, Resolved.Leaf, Diagnostic));
+		}
+	}
+
+	// Pipeline overrides go on duplicates of the default stack for this file (GetPipelineStackFromSourceData copies),
+	// handed to the import as a UInterchangePipelineStackOverride. Kept rooted until the import is done.
+	UInterchangePipelineStackOverride* StackOverride = nullptr;
+	TArray<UObject*> Rooted;
+	ON_SCOPE_EXIT
+	{
+		for (UObject* Object : Rooted)
+		{
+			Object->RemoveFromRoot();
+		}
+	};
+	if (PipelineOverrides.Num() > 0)
+	{
+		if (bImage)
+		{
+			return Fail(TEXT("NOT_INTERCHANGE"), FString::Printf(TEXT("'%s' is an image: images are imported with the "
+				"texture factory, not Interchange, so pipeline overrides do not apply. Use asset overrides such as "
+				"Texture2D:SRGB=False"), *SourceFilePath));
+		}
+		UInterchangeSourceData* SourceData = UInterchangeManager::CreateSourceData(SourceFilePath);
+		if (SourceData)
+		{
+			SourceData->AddToRoot();
+			Rooted.Add(SourceData);
+		}
+		if (!SourceData || !UInterchangeManager::IsInterchangeImportEnabled()
+			|| !UInterchangeManager::GetInterchangeManager().CanTranslateSourceData(SourceData))
+		{
+			return Fail(TEXT("NOT_INTERCHANGE"), FString::Printf(TEXT("Interchange does not import '%s' in this editor "
+				"(a legacy importer would), so pipeline overrides would be ignored"), *SourceFilePath));
+		}
+		TArray<UInterchangePipelineBase*> Pipelines =
+			UInterchangeProjectSettingsScript::GetPipelineStackFromSourceData(false, SourceData);
+		Pipelines.Remove(nullptr);
+		if (Pipelines.IsEmpty())
+		{
+			return Fail(TEXT("NOT_INTERCHANGE"),
+				FString::Printf(TEXT("No default Interchange pipeline stack for '%s'"), *SourceFilePath));
+		}
+		for (UInterchangePipelineBase* Pipeline : Pipelines)
+		{
+			Pipeline->AddToRoot();
+			Rooted.Add(Pipeline);
+		}
+		for (const FString& Raw : PipelineOverrides)
+		{
+			FParsedOverride Parsed;
+			FString OverrideError;
+			if (!ParseOverride(Raw, false, Parsed, OverrideError))
+			{
+				return Fail(TEXT("BAD_OVERRIDE"), OverrideError);
+			}
+			TArray<FString> Misses;
+			for (UInterchangePipelineBase* Pipeline : Pipelines)
+			{
+				FResolvedProperty Resolved;
+				FString Miss;
+				const EPropertyPathMiss Kind =
+					ResolvePropertyPath(Pipeline->GetClass(), Pipeline, Pipeline, Parsed.Path, false, Resolved, Miss);
+				if (Kind == EPropertyPathMiss::NotEditable || Kind == EPropertyPathMiss::ObjectValue
+					|| Kind == EPropertyPathMiss::LeafType)
+				{
+					return Fail(TEXT("BAD_OVERRIDE"), FString::Printf(TEXT("Override '%s': %s"), *Raw, *Miss));
+				}
+				if (Kind != EPropertyPathMiss::None)
+				{
+					Misses.Add(Miss);
+					continue;
+				}
+				void* Data = Resolved.Leaf->ContainerPtrToValuePtr<void>(Resolved.Container);
+				FString Diagnostic;
+				if (!ImportPropertyText(Resolved.Leaf, Parsed.Value, Data, Resolved.Owner, Diagnostic))
+				{
+					return Fail(TEXT("BAD_OVERRIDE"), BadValueMessage(Raw, Parsed.Value, Resolved.Leaf, Diagnostic));
+				}
+				Parsed.bMatched = true;
+				Report.AppliedPipelineOverrides.Add(FString::Printf(TEXT("%s.%s=%s"), *Pipeline->GetName(),
+					*Parsed.Path, *ExportPropertyText(Resolved)));
+			}
+			if (!Parsed.bMatched)
+			{
+				return Fail(TEXT("BAD_OVERRIDE"),
+					FString::Printf(TEXT("Override '%s' matches no pipeline of the stack: %s"),
+					*Raw, *FString::Join(Misses, TEXT("; "))));
+			}
+		}
+		StackOverride = NewObject<UInterchangePipelineStackOverride>();
+		StackOverride->AddToRoot();
+		Rooted.Add(StackOverride);
+		for (UInterchangePipelineBase* Pipeline : Pipelines)
+		{
+			StackOverride->AddPipeline(Pipeline);
+		}
+	}
+
+	// The import, with replacement and without its own save.
+	FString ImportError;
+	TArray<FString> ImportedPaths;
+	if (bImage)
+	{
+		Report.Importer = TEXT("TextureFactory");
+		if (UObject* Texture = ImportImageWithTextureFactory(SourceFilePath, Folder, FinalName, Ext, false, ImportError))
+		{
+			Report.MainAsset = Texture->GetPathName();
+			ImportedPaths.Add(Report.MainAsset);
+		}
+	}
+	else
+	{
+		FAssetToolsImportExtras Extras;
+		Extras.Options = StackOverride;
+		Report.MainAsset = ImportThroughAssetTools(SourceFilePath, Folder, FinalName, ImportError, &ImportedPaths,
+			&Extras);
+		Report.Importer = Extras.bUsedInterchange ? TEXT("Interchange") : TEXT("Factory");
+	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	const bool bTestSeams = ImportOptionsTestSeamsActive(Folder);
+	if (bTestSeams && CVarImportOptionsTestExtraPath.GetValueOnGameThread() != TEXT("0"))
+	{
+		ImportedPaths.Add(CVarImportOptionsTestExtraPath.GetValueOnGameThread());
+	}
+	if (bTestSeams && CVarImportOptionsTestMainAsset.GetValueOnGameThread() != TEXT("0"))
+	{
+		Report.MainAsset = CVarImportOptionsTestMainAsset.GetValueOnGameThread();
+	}
+	if (bTestSeams && CVarImportOptionsTestFail.GetValueOnGameThread() == 1)
+	{
+		ImportError = TEXT("Test seam: injected import error");
+	}
+#endif
+
+	// Only assets whose package is in DestinationFolder are overridden, described and saved by this call; anything else
+	// the importer reports (an existing asset it reused or changed elsewhere) is listed in OutsideAssets and excluded.
+	// Scope is the package of the object a path resolves to (ResolveObject follows redirectors, SoftObjectPath.cpp
+	// ~924), so an in-folder redirector to an asset elsewhere is outside too.
+	ImportedPaths.Sort();
+	const FString Prefix = Folder + TEXT("/");
+	TArray<UObject*> Assets;
+	TArray<FString> Unresolved;
+	for (const FString& Path : ImportedPaths)
+	{
+		UObject* Asset = FSoftObjectPath(Path).ResolveObject();
+		const FString Package = Asset ? Asset->GetPackage()->GetName() : FPackageName::ObjectPathToPackageName(Path);
+		if (!Package.StartsWith(Prefix))
+		{
+			Report.OutsideAssets.Add(Path);
+			continue;
+		}
+		if (Asset)
+		{
+			Assets.AddUnique(Asset);
+		}
+		else
+		{
+			Unresolved.Add(Path);
+		}
+	}
+	// Assets is described now, so every failure from here on lists what the import made, and again after the overrides.
+	auto DescribeAssets = [&Report, &Assets]()
+	{
+		Report.Assets.Reset();
+		for (UObject* Asset : Assets)
+		{
+			Report.Assets.Add(DescribeImportedAsset(Asset));
+		}
+	};
+	DescribeAssets();
+	if (!ImportError.IsEmpty() || Report.MainAsset.IsEmpty())
+	{
+		return Fail(TEXT("IMPORT_FAILED"), ImportError.IsEmpty()
+			? FString::Printf(TEXT("Nothing was imported from '%s'"), *SourceFilePath) : ImportError);
+	}
+	// Success needs the main asset itself in scope: resolved, and one of Assets.
+	if (!Assets.Contains(FSoftObjectPath(Report.MainAsset).ResolveObject()))
+	{
+		return Fail(TEXT("IMPORT_FAILED"), FString::Printf(TEXT("The main asset '%s' is not an imported asset in '%s' "
+			"(unresolved, or its package is elsewhere)"), *Report.MainAsset, *Folder));
+	}
+	// A reported path in the folder that resolves to nothing could be neither described nor saved: not a success.
+	if (!Unresolved.IsEmpty())
+	{
+		return Fail(TEXT("IMPORT_FAILED"), FString::Printf(TEXT("The importer reported '%s' in '%s', but it does not "
+			"resolve to an object"), *FString::Join(Unresolved, TEXT("', '")), *Folder));
+	}
+
+	// Asset overrides, with the notifications a Details panel edit sends (PreEditChange / PostEditChangeProperty).
+	for (FParsedOverride& Parsed : ParsedAssetOverrides)
+	{
+		for (UObject* Asset : Assets)
+		{
+			FResolvedProperty Resolved;
+			FString Miss;
+			if (!Asset->IsA(Parsed.Class)
+				|| ResolvePropertyPath(Asset->GetClass(), Asset, nullptr, Parsed.Path, true, Resolved, Miss)
+				!= EPropertyPathMiss::None)
+			{
+				continue;
+			}
+			Resolved.Owner = Asset;
+			Asset->Modify();
+			Asset->PreEditChange(Resolved.Member);
+			FString Diagnostic;
+			bool bSet = ImportPropertyText(Resolved.Leaf, Parsed.Value,
+				Resolved.Leaf->ContainerPtrToValuePtr<void>(Resolved.Container), Asset, Diagnostic);
+#if WITH_DEV_AUTOMATION_TESTS
+			bSet = bSet && !(bTestSeams && CVarImportOptionsTestFail.GetValueOnGameThread() == 2);
+#endif
+			FPropertyChangedEvent Changed(Resolved.Leaf, EPropertyChangeType::ValueSet);
+			Changed.SetActiveMemberProperty(Resolved.Member);
+			Asset->PostEditChangeProperty(Changed);
+			if (!bSet)
+			{
+				DescribeAssets();
+				return Fail(TEXT("OVERRIDE_FAILED"), FString::Printf(TEXT("Override '%s' could not be set on %s%s"),
+					*Parsed.Raw, *Asset->GetPathName(), *(Diagnostic.IsEmpty() ? FString() : TEXT(": ") + Diagnostic)));
+			}
+			Parsed.bMatched = true;
+			Report.AppliedAssetOverrides.Add(FString::Printf(TEXT("%s:%s=%s"), *Asset->GetPathName(), *Parsed.Path,
+				*ExportPropertyText(Resolved)));
+		}
+		if (!Parsed.bMatched)
+		{
+			Report.UnmatchedAssetOverrides.Add(Parsed.Raw);
+		}
+	}
+
+	DescribeAssets();
+	for (UObject* Asset : Assets)
+	{
+		if (!UEditorAssetLibrary::SaveLoadedAsset(Asset, false))
+		{
+			return Fail(TEXT("SAVE_FAILED"),
+				FString::Printf(TEXT("Could not save imported asset: %s"), *Asset->GetPathName()));
+		}
+	}
+	Report.bSaved = true;
+	Report.bSuccess = true;
+	return Report;
 }
 
 FFreshMeshImportResult UAssetDiscoveryService::ImportMeshIntoFreshFolder(const FString& SourceFilePath, const FString& DestinationFolder)
