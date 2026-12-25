@@ -302,6 +302,44 @@ that agents have guessed and that do not exist: `CaptureScene`, `CaptureFromCame
 The same toolset records video: `RecordViewport`, `StartViewportRecording`, `StopViewportRecording`,
 `ListViewportRecordings`.
 
+#### Check a recording for dark edge bands (opt-in)
+
+A recording can come back with near-black rows along an edge on some frames, most often frame 0,
+while the tool reports success. `scripts/check_video_bands.py` reads every frame through `ffmpeg`
+(needs `ffmpeg` and `ffprobe` on PATH; stdlib Python otherwise) and lists them. Recordings land in
+`<Project>/Saved/Recordings/Viewport_*.mp4`; the tool returns that file as `/Saved/Recordings/...`
+(prefix the project folder). Run the check outside the editor:
+
+```bash
+python Plugins/VibeUE/scripts/check_video_bands.py C:/Proj/Saved/Recordings/Viewport_20260101-120000_abc.mp4
+```
+
+Or import it (`sys.path` must hold the plugin's `scripts/` folder):
+
+```python
+import check_video_bands
+report = check_video_bands.check_video_bands("C:/Proj/Saved/Recordings/Viewport_20260101-120000_abc.mp4")
+report["verdict"]       # "clean", "bands" or "inconclusive" (no frame bright enough to judge)
+report["band_frames"]   # [{"frame": 0, "bands": [{"side": "top", "rows": 14, "fraction": 0.0778}]}]
+```
+
+Frames are numbered from 0 and measured at 320x180: `rows` counts analysis lines in from that edge
+(columns for left/right), `fraction` is the approximate share of the height (width). A band must
+cover a whole analysis line to be found: about height/180 source rows (6 at 1080p) at the top or
+bottom, width/320 columns (6 at 1920 wide) at the sides. Not reported, on the frames bright enough
+to judge: a letterbox or pillarbox (equal bars on opposite edges on every judged frame, including
+frames where both bars read up to two lines deeper; a band past one bar, or further, still is)
+and frames dimmed by a fade (listed in `dark_frames`, not judged). A shot whose edge really is
+near-black (night sky) reads as a band, so look at the listed frames before re-recording.
+
+A file that decodes to a different number of frames than its container declares (`nb_frames`; an
+MP4 cut short after its index) is an error, not a verdict; containers without a declared count
+(MKV) are compared with their readable packets, which does not catch a cut at a packet boundary.
+Each `ffprobe`/`ffmpeg` run is killed after `--timeout` seconds (default 600). CLI exit codes:
+0 clean, 2 bands, 3 inconclusive, 64 unreadable, incomplete or timed-out video or bad arguments,
+69 `ffmpeg`/`ffprobe` not found. Thresholds are options (`--dark-level`, `--row-dark-fraction`,
+`--dim-ratio`, `--letterbox-tolerance`).
+
 ### 📸 Epic's `Capture` action: the PNG is not in the text
 
 The off-screen capture action is **`SceneCaptureToolset.SceneCaptureToolset.Capture`** (there is no
