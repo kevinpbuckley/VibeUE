@@ -221,6 +221,27 @@ no reader):
 A mode set through the broader engine enum may read back as something outside this list — treat
 `get_view_mode()` as a label, not a round-trip guarantee.
 
+**Lumen and Virtual Shadow Map visualisations** (measured on UE 5.9.0 in a private `-RenderOffscreen`
+editor on a DX12 SM6 project with Lumen and Virtual Shadow Maps on, read through `capture_with_view`):
+
+- `r.Lumen.Visualize` takes the mode **number** listed in its help text, e.g. `3` Lumen Scene, `5`
+  Surface Cache Coverage, `0` off; a name (`r.Lumen.Visualize LumenScene`) sets it to 0. On its own it
+  turns the level viewport into that view while `get_view_mode()` still reads `lit`. It needs Lumen to
+  render: a project on SM5 (a blank project without RHI settings) drew a red engine warning line
+  instead, the same project on DX12 SM6 drew the visualisation. Put it back to `0` afterwards.
+- A Virtual Shadow Map view needs the `VisualizeVirtualShadowMap` view mode (it sets the show flag)
+  **and** an active visualisation mode. `r.Shadow.Virtual.Visualize <name>` (e.g. `mask`) sets that
+  mode. While the cvar is empty, or `none` / `off`, it selects nothing, and the mode falls back to the
+  viewport's own saved visualisation setting: `none` does not hide a saved mode. On the fresh viewport
+  tested (no saved mode), both were needed: the cvar without the view mode, and the view mode with the
+  cvar at `none`, each left the picture lit. Set the view mode with
+  `call_tool SetViewportViewMode {"viewMode": "VMI_VisualizeVirtualShadowMap"}`: the console command
+  `viewmode VisualizeVirtualShadowMap` sent through `unreal.SystemLibrary.execute_console_command` left
+  the level viewport in `lit`. Afterwards put both back: the view mode to the exact `EViewModeIndex` it
+  had (`get_view_mode()` is a label, and only `lit` maps one-to-one, onto `VMI_Lit`, so start from a Lit
+  viewport or note the mode yourself) and the cvar to its earlier value
+  (`unreal.SystemLibrary.get_console_variable_string_value("r.Shadow.Virtual.Visualize")`, often empty).
+
 ### ⚠️ Valid Layout Names for `set_viewport_layout`
 
 | Name | Layout |
@@ -410,6 +431,52 @@ res = unreal.ViewportService.capture_scene(
   rotate the map.
 - For flat map labels, a `TextRenderActor` at rotation `(roll=0, pitch=90, yaw=90)` reads correctly in
   this north-up view.
+
+### Hand-built SceneCapture2D: show-only lists and scene depth
+
+`capture_scene` covers a lit picture. For a mask or a depth pass of chosen actors (cover, shade or
+height checks), build the `SceneCapture2D` yourself. Measured on UE 5.9.0 in a private
+`-RenderOffscreen` editor (a renderer is needed; `-nullrhi` cannot capture):
+
+- **`show_only_actors` cannot be set from Python**, not even on a spawned capture:
+  `set_editor_property("show_only_actors", [...])` raises `Property 'ShowOnlyActors' ... cannot be
+  edited on templates`. Call `cc.show_only_actor_components(actor)` per actor (it fills the component
+  list, so `show_only_actors` still reads `[]`) and `cc.clear_show_only_components()` to empty it.
+- **Set `primitive_render_mode` to `PRM_USE_SHOW_ONLY_LIST` yourself.** `show_only_actor_components`
+  switches the mode as a side effect, but only when it is given an actor: with an empty list nothing
+  switches it, the capture keeps rendering the whole scene, and "nothing listed" reads as the floor.
+- **Base colour** (`SCS_BASE_COLOR` into `RTF_RGBA8`) with that list draws the listed actors in flat
+  colour and everything else black, with alpha 0 on every pixel.
+- **Scene depth** (`SCS_SCENE_DEPTH` into `RTF_RGBA16F`) holds the distance along the view axis in cm
+  in R. Read it with `read_render_target_raw(world, rt, False)`: with the default normalisation
+  (`True`) an empty pass and a floor 1000 cm away both read 1.0. A pixel where nothing listed was hit
+  reads **65504** (the largest half-float), not 0, so an empty pass is all 65504.
+
+```python
+import asyncio
+import unreal
+# Inputs: location, rotation (unreal.Rotator(roll=0, pitch=-90, yaw=0) looks straight down), show = [actors]
+world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+cap = actors.spawn_actor_from_class(unreal.SceneCapture2D, location, rotation)
+try:
+    cc = cap.capture_component2d
+    cc.set_editor_property("capture_every_frame", False)
+    cc.set_editor_property("primitive_render_mode",       # explicit: an empty show list switches nothing
+                           unreal.SceneCapturePrimitiveRenderMode.PRM_USE_SHOW_ONLY_LIST)
+    for actor in show:              # not set_editor_property("show_only_actors", ...): Python cannot set it
+        cc.show_only_actor_components(actor)
+    rt = unreal.RenderingLibrary.create_render_target2d(
+        world, 256, 256, unreal.TextureRenderTargetFormat.RTF_RGBA16F)
+    cc.set_editor_property("texture_target", rt)
+    cc.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_SCENE_DEPTH)
+    cc.capture_scene()
+    await asyncio.sleep(0.3)        # let it render (execute_python allows a top-level await)
+    depth = [c.r for c in unreal.RenderingLibrary.read_render_target_raw(world, rt, False)]   # cm, raw
+finally:
+    actors.destroy_actor(cap)
+hit = [d for d in depth if d < 65504.0]   # 65504 = nothing listed was hit at that pixel
+```
 
 ---
 
