@@ -107,6 +107,9 @@ quickly; prove each interactive screen once with `S.Click`.
 
 The PIE world is `unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()` (None
 when no PIE). Do not look worlds up by name; with several clients use `vibeue.pie_worlds()`.
+PIE actors are copies of the editor's: their paths and packages are under `/Memory/UEDPIE_0_<Map>...`, not the
+editor actor's `/Game/__ExternalActors__/...` package. Check what the level saves (external actor package names)
+in the editor world or a fresh `--commandlet` run; in PIE, compare the copies' transforms.
 
 ## PIE control — engine `EditorAppToolset`
 
@@ -131,6 +134,10 @@ call_tool(toolset_name="EditorToolset.EditorAppToolset", tool_name="StopPIE")
 Inside `execute_python`, `await call_tool("EditorToolset.EditorAppToolset.StartPIE", options={...})`
 returns after warmup, so the world exists in the same script; still wait for the player controller
 with `await asyncio.sleep(0.1)` in a loop before touching it (never `time.sleep`).
+The call completes from a ticker after the session has started, so even with `warmupSeconds: 0` the game has
+already ticked when it returns (blank 5.9 host: an observer saw game time 0.19 s, the call returned at 0.31 s). To
+sample the first frames, register `unreal.register_slate_post_tick_callback(fn)` before the call and read
+`get_game_world()` inside `fn`; unregister it afterwards.
 
 **Window size goes in two places.** Before `StartPIE`, set `new_window_width`, `new_window_height`
 (and `new_window_position`, an `unreal.IntPoint`) on BOTH
@@ -723,6 +730,11 @@ reply reports, per entry, `heldTicks`, `handledTicks`, `mappedTo` (what a key is
 `bHasHandler`: `handledTicks: 0` with `bHasHandler: false` means nothing in the player's input stack
 was bound when the press started. Code that polls key or action state is not counted, so verify from
 game state as well, not only from those fields.
+The reply has counts, not times, and the call returns after the hold. To measure a response, sample from a tick
+callback registered before the call and record separately the request time, the first tick on which
+`pc.is_input_key_down(key)` is true and the first tick on which the pawn has moved; never report the request time
+as the response. (Blank 5.9 host: a DefaultPawn held `W` and moved on the first observed tick, 16 ms after the
+request; a game's own acceleration or animation adds delay that only the displacement shows.)
 
 ## Seeing the game — `CaptureGameViewport` (engine-native in 5.9)
 
@@ -778,7 +790,7 @@ unreal.PerformanceService.set_background_throttling(True)    # after
   readings
   ```
   Convert the difference into the engineering unit you expect and check it: 306° → 709° across ~8 s is 48°/s, which is exactly the 8 RPM that was configured — that is a pass, "the number changed" is not.
-- **PIE start is asynchronous, but the tool waits.** `StartPIE` is an async tool: awaited (`await call_tool(...)` in a script, or an MCP `call_tool`), it completes after `PostPIEStarted` plus `warmupSeconds`. A raw `unreal.ToolsetRegistry.execute_tool` or `vibeue.exec_tool` returns before that. Even after warmup the pawn may not be possessed yet: wait for `unreal.GameplayStatics.get_player_controller(world, 0)` with `await asyncio.sleep(0.1)` between checks.
+- **PIE start is asynchronous, but the tool waits.** `StartPIE` is an async tool: awaited (`await call_tool(...)` in a script, or an MCP `call_tool`), it completes after `PostPIEStarted` plus `warmupSeconds`. A raw `unreal.ToolsetRegistry.execute_tool` or `vibeue.exec_tool` returns before that. Even after warmup the pawn may not be possessed yet: wait for `unreal.GameplayStatics.get_player_controller(world, 0)` with `await asyncio.sleep(0.1)` between checks, then confirm possession with `pc.get_controlled_pawn()` (the possessed pawn, or None).
 - **An active session is an error.** `StartPIE` errors if a session is already active or queued, and `StopPIE` errors if none is. Check `IsPIERunning` first; stop, wait for `get_game_world()` to return None, then start for a fresh session.
 - **`StopPIE` tears down the world** via `RequestEndPlayMap`. Spawned PIE widget instances should be removed with `WidgetService.remove_widget_from_pie(handle)` before stopping.
 - **Save before starting.** Dirty asset changes are NOT picked up by PIE unless saved/compiled. Compile (`BlueprintToolsets.BlueprintToolset.CompileBlueprint`) before launching PIE to test Blueprint changes; during PIE the editor refuses widget compiles ("Not supported during PIE").
@@ -803,6 +815,11 @@ unreal.PerformanceService.set_background_throttling(True)    # after
 
 - `StopPIE` then `StartPIE` back to back fails with "A play session is already running" unless the editor ticks between them. Await the `StopPIE` call, then wait (`await asyncio.sleep(0.1)` in a loop) until `get_game_world()` is None before starting again.
 - `EditorAssetLibrary.load_asset` returns None while PIE runs, and downstream calls then return 0/None instead of raising (a fake negative). Load assets before `StartPIE`, or find live objects with `ObjectIterator`. VibeUE's asset-writing service calls refuse during PIE ("PIE_ACTIVE: ... Stop PIE first"); put `vibeue.require_no_pie("what")` at the top of your own asset-writing scripts.
+- A walking `Character` does not touch its floor: CharacterMovement keeps the capsule 1.9-2.4 cm above it
+  (`MIN_FLOOR_DIST` / `MAX_FLOOR_DIST`, CharacterMovementComponent.cpp; a blank 5.9 host rested at 2.15 cm,
+  equal to `character_movement.get_editor_property("current_floor").floor_dist`). Judge "walks on X" by
+  `movement_mode` (`MOVE_WALKING`), `character_movement.get_movement_base_object()` (X's component) and forward
+  progress together, and compare heights with that gap, not with 0.
 - Match PIE worlds by their `/Game/<path>/UEDPIE_0_<Map>` (server/host) and `UEDPIE_1_` (client) object paths, not by name — roughly 100 stale `/Memory/UEDPIE_*` shells match by name. `vibeue.pie_worlds()` returns them keyed by role, and `UnrealEditorSubsystem.get_game_world()` gives the local one.
 - A two-client run is Standalone by default: both worlds read `ROLE_AUTHORITY`, so confirm `get_editor_property("role")` (or `vibeue.role(actor)`) before claiming a host/client result. Read and set the PIE net mode with `get_pie_settings`/`set_pie_settings` (dedicated server = PlayNetMode 2).
 - A Server RPC invoked from Python runs LOCALLY and is silently dropped; never Start/StopFire a client world's weapon from Python (it crashes the editor). Move a client pawn through its server copy; control rotation is client-owned.
