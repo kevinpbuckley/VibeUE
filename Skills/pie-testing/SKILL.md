@@ -877,6 +877,11 @@ unreal.PerformanceService.set_background_throttling(True)    # after
   readings
   ```
   Convert the difference into the engineering unit you expect and check it: 306° → 709° across ~8 s is 48°/s, which is exactly the 8 RPM that was configured — that is a pass, "the number changed" is not.
+- **`await asyncio.sleep(0)` is not one frame.** The engine resumes a script 1-4 times per tick, so a loop
+  that calls `add_movement_input` once per `sleep(0)` adds it several times per frame, and the pawn sums
+  the calls until its movement consumes them (`APawn::Internal_AddMovementInput`), so a frame gets several
+  times the input one call asked for. Step per-frame input with `await next_tick()` (`vibeue` skill, "Once
+  per engine tick"), or use `InputToolset.ApplyInput` with a duration.
 - **PIE start is asynchronous, but the tool waits.** `StartPIE` is an async tool: awaited (`await call_tool(...)` in a script, or an MCP `call_tool`), it completes after `PostPIEStarted` plus `warmupSeconds`. A raw `unreal.ToolsetRegistry.execute_tool` or `vibeue.exec_tool` returns before that. Even after warmup the pawn may not be possessed yet: wait for `unreal.GameplayStatics.get_player_controller(world, 0)` with `await asyncio.sleep(0.1)` between checks, then confirm possession with `pc.get_controlled_pawn()` (the possessed pawn, or None).
 - **An active session is an error.** `StartPIE` errors if a session is already active or queued, and `StopPIE` errors if none is. Check `IsPIERunning` first; stop, wait for `get_game_world()` to return None, then start for a fresh session.
 - **A `StartPIE` timeout can leave PIE running.** After 30 s `StartPIE` fails, but when the session already exists the error starts "PIE is still starting" or "PIE started, but the wait ran out": the session keeps loading. Wait for player 0 instead of stopping it or calling `StartPIE` again (`pie_session` does this). "Timed out waiting for PIE to start." says only that no session existed when the wait ran out: check `IsPIERunning` before starting again.
