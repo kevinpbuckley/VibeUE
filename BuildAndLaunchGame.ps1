@@ -1494,30 +1494,72 @@ if ($WaitForReady) {
     # level as "currentMap"; if it differs from -Map, world edits would land on the wrong level.
     # The signal ("toolsets registered") can be published BEFORE the -Map level finishes loading, and
     # at that instant currentMap is the transient /Temp/Untitled_N world (or empty). Treat that as
-    # "not loaded yet" and re-read the signal for up to ~20s waiting for a real level; only warn when
-    # a genuine /Game (or other mount-point) level is loaded that differs from -Map.
+    # "not loaded yet" and re-read the signal waiting for a real level; only warn when a genuine /Game
+    # (or other mount-point) level is loaded that differs from -Map. A signal with editorInitialized
+    # says when start-up (and so the -Map load) is over: wait for it, up to 120s (and never past
+    # ReadyMaxSec). Latch new-format detection across transient unreadable samples. Older VibeUE builds
+    # lack the field: then wait up to ~20s for a non-/Temp/ map.
     if ($Map) {
-        # Read currentMap, collapsing a full object path (/Game/Maps/L_Foo.L_Foo) to its package part.
-        function Get-CurrentMapPkg {
+        # Read currentMap (package part of /Game/Maps/L_Foo.L_Foo) and bool editorInitialized ($null when
+        # absent or unreadable). ReadOk is $false when the file is transiently missing or invalid JSON.
+        function Get-MapState {
             try {
                 $j = Get-Content -LiteralPath $readySignal -Raw -ErrorAction Stop | ConvertFrom-Json
-                if ($j.currentMap) { return ($j.currentMap -split '\.')[0] }
+                $pkg = if ($j.currentMap) { ($j.currentMap -split '\.')[0] } else { "" }
+                $prop = $j.PSObject.Properties['editorInitialized']
+                $init = if ($prop -and $prop.Value -is [bool]) { [bool]$prop.Value } else { $null }
+                return @{ ReadOk = $true; Map = $pkg; Initialized = $init }
             } catch { }
-            return ""
+            return @{ ReadOk = $false; Map = ""; Initialized = $null }
         }
+        function Test-MapPending($state, $hasInit) {
+            if ($hasInit) { return ($state.Initialized -ne $true) }
+            if (-not $state.ReadOk) { return $true }
+            return ($state.Map -eq "" -or $state.Map -like "/Temp/*")
+        }
+        function Get-MapWaitLimit($hasInit) { if ($hasInit) { 120 } else { 20 } }
 
-        $currentMapPkg = Get-CurrentMapPkg
+        $mapState = Get-MapState
+        $currentMapPkg = ""
+        $hasEditorInitialized = $false
+        if ($mapState.ReadOk) {
+            $currentMapPkg = $mapState.Map
+            if ($null -ne $mapState.Initialized) { $hasEditorInitialized = $true }
+        }
         $mapWaited = 0
-        while (($currentMapPkg -eq "" -or $currentMapPkg -like "/Temp/*") -and $mapWaited -lt 20) {
-            Start-Sleep 1
-            $mapWaited++
-            $currentMapPkg = Get-CurrentMapPkg
+        while ((Test-MapPending $mapState $hasEditorInitialized) `
+                -and $mapWaited -lt (Get-MapWaitLimit $hasEditorInitialized) `
+                -and $total.Elapsed.TotalSeconds -lt $ReadyMaxSec) {
+            if ($editorProcess.HasExited) {
+                $code = $editorProcess.ExitCode
+                Write-Host "Editor exited (code $code) while waiting for -Map '$Map'." -ForegroundColor Red
+                exit 3
+            }
+            # Never sleep past ReadyMaxSec: 1 s, or the time left when that is less.
+            $step = [Math]::Max(0.0, [Math]::Min(1.0, $ReadyMaxSec - $total.Elapsed.TotalSeconds))
+            Start-Sleep -Milliseconds ([int][Math]::Ceiling($step * 1000))
+            $mapWaited += $step
+            $mapState = Get-MapState
+            if ($mapState.ReadOk) {
+                $currentMapPkg = $mapState.Map
+                if ($null -ne $mapState.Initialized) { $hasEditorInitialized = $true }
+            }
+        }
+        if ($editorProcess.HasExited) {
+            $code = $editorProcess.ExitCode
+            Write-Host "Editor exited (code $code) while waiting for -Map '$Map'." -ForegroundColor Red
+            exit 3
         }
 
-        if ($currentMapPkg -eq "" -or $currentMapPkg -like "/Temp/*") {
+        if (Test-MapPending $mapState $hasEditorInitialized) {
             # Still transient after the grace window: the level is loading in the background. Not an
             # error -- just cannot confirm it here.
             Write-Host "NOTE: level still loading at signal time (currentMap '$currentMapPkg'); verify currentMap before world edits." -ForegroundColor Gray
+        }
+        elseif ($currentMapPkg -eq "" -or $currentMapPkg -like "/Temp/*") {
+            # Start-up is over (editorInitialized) and the editor still sits on a never-saved world.
+            Write-Host "WARNING: -Map '$Map' did not open; start-up ended on '$currentMapPkg'." -ForegroundColor Yellow
+            Write-Host "         Verify the level before making world edits." -ForegroundColor Yellow
         }
         elseif ($currentMapPkg -ne $Map) {
             # A real level is loaded and it is not the one requested (-ne is case-insensitive).
@@ -1593,6 +1635,12 @@ if ($WaitForIdle) {
         }
         Start-Sleep 1
     }
+}
+
+# The waits above can end with the editor gone (a crash after the last readiness check, during the MCP wait).
+if (($WaitForReady -or $WaitForIdle) -and $editorProcess.HasExited) {
+    Write-Host "Editor process exited (code $($editorProcess.ExitCode)) before launch completed." -ForegroundColor Red
+    exit 3
 }
 
 Write-Host "=== Launch Complete ===" -ForegroundColor Green

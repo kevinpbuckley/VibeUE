@@ -70,6 +70,15 @@ private:
 	// Re-publishes the readiness signal on map open so its currentMap field stays fresh (issue #554).
 	FDelegateHandle OnMapOpenedHandle;
 
+	// Re-publishes the readiness signal with editorInitialized once the editor finished starting up.
+	FDelegateHandle OnEditorInitializedHandle;
+
+	// Re-publishes the readiness signal when the editor creates a new level (MapChange with NewMap).
+	FDelegateHandle OnMapChangeHandle;
+
+	// Re-publishes the readiness signal when saving the current editor world changes its package name.
+	FDelegateHandle OnPostSaveWorldHandle;
+
 	// FCoreDelegates::GetApplicationWillTerminateDelegate() binding; removed in ShutdownModule.
 	FDelegateHandle OnWillTerminateHandle;
 };

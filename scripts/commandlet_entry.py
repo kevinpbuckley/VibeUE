@@ -6,6 +6,14 @@ Do not run it yourself. It executes the script named by VIBEUE_RUN_SCRIPT under 
 and writes {"ok", "result", "error"} to VIBEUE_RUN_RESULT. It never raises, so the commandlet exits normally and
 the runner reads the outcome from that file. There is no editor tick here: `await` runs plain asyncio (sleeps,
 your own coroutines), not anything that waits for the engine to advance frames.
+
+Like execute_python, it refuses a script before running any of it when the script has an import below its top
+level or a `from module import *`. The checks are the engine's own (editor_toolset's _script_ast, in
+execute_python's order), so for a script file the "error" is execute_python's, e.g. "ValueError: line 4: imports
+must be at the top level of the script.". Neither checks a module-less `from . import *`; it fails when it runs.
+If editor_toolset cannot be imported, the script runs unchecked and a warning names the import error.
+execute_python's refusal of calls that block the game thread (time.sleep, subprocess.run, ...) is not applied: a
+commandlet has no editor frames to hold up.
 """
 
 import ast
@@ -17,6 +25,18 @@ import time
 import traceback
 
 import unreal
+
+try:   # the module execute_python checks scripts with (EditorToolset plugin)
+    from editor_toolset.toolsets import _script_ast
+    _SCRIPT_AST_ERROR = ""
+except ImportError as _exc:
+    _script_ast = None
+    _SCRIPT_AST_ERROR = "{}: {}".format(type(_exc).__name__, _exc)
+    del _exc
+
+
+class _Refused(Exception):
+    """The script was refused before it ran; the message is the "error" as execute_python reports it."""
 
 
 def _json_ready(value):
@@ -52,10 +72,26 @@ def _user_traceback(exc):
     return "".join(tb.format())
 
 
+def _check(tree):
+    """Raise _Refused for what execute_python refuses before running a script: an import below the top level, then a
+    `from module import *` (the engine's functions, in execute_python's order, so the same message names the same
+    line). Without the engine's module, log a warning with the import error and check nothing."""
+    if _script_ast is None:
+        unreal.log_warning("VibeUE commandlet entry: editor_toolset is not available ({}), so the script's imports "
+                           "are not checked as execute_python checks them".format(_SCRIPT_AST_ERROR))
+        return
+    try:
+        _script_ast.assert_top_level_imports_only(tree)
+        _script_ast.import_targets(tree)
+    except ValueError as exc:
+        raise _Refused("ValueError: {}".format(exc)) from None
+
+
 def _run(script_path):
     with open(script_path, "r", encoding="utf-8-sig") as handle:
         source = handle.read()
     tree = ast.parse(source, filename=script_path)
+    _check(tree)
     last = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         last = ast.Expression(tree.body.pop().value)
@@ -92,6 +128,8 @@ def main():
                                "run_isolated_editor.py --commandlet)")
         payload["result"] = _json_ready(_run(script_path))
         payload["ok"] = True
+    except _Refused as exc:
+        payload["error"] = str(exc)
     except BaseException as exc:  # noqa: BLE001 (SystemExit too: the runner reports it, the commandlet still exits)
         payload["error"] = _user_traceback(exc)
     payload["script_s"] = round(time.monotonic() - started, 1)

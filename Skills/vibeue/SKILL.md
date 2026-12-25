@@ -62,9 +62,10 @@ The rules the runner enforces, and what it returns:
 - **Rejected calls**: `time.sleep` (use `await asyncio.sleep(...)`), `subprocess.run` / `call` /
   `check_output` (use `asyncio.create_subprocess_exec`), `requests.*` / `urllib.request.urlopen` (use
   `deep_research` or an async client), and `unreal.ToolsetRegistry.execute_tool` (use `call_tool`).
-- **Top-level `await` works**, and the editor ticks during each await. Yield in long loops with
-  `await asyncio.sleep(0)`. Keep one call well under a minute: the client times out while the script
-  keeps running.
+- **Top-level `await` works**, and the editor ticks while the script awaits. Yield in long loops with
+  `await asyncio.sleep(0)`, but it is not one frame: the engine resumes the script 1-4 times per tick, so
+  pace per-frame work with `next_tick()` ("Once per engine tick" below). Keep one call well under a
+  minute: the client times out while the script keeps running.
 - **Each call has a fresh namespace.** `unreal` and `asyncio` are pre-imported; repeat your other imports
   in every script. Only module state (a module you import) lives on between calls.
 - **Calling a tool from Python**: `await call_tool("<Toolset full name>.<Tool>", **camelCaseArgs)`, already
@@ -220,10 +221,25 @@ Neither exit 8 builds anything.
 
 They print `Editor-PID=<pid>`. Watch the filesystem for
 `<ProjectDir>/Saved/VibeUE/Signals/editor-<pid>-true.json` (at most 180 s, without polling MCP); it is JSON
-written atomically: `signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`, `currentMap`,
-`mcpPort`, `mcpListening`. It is re-published on every map open, so **gate world edits on `currentMap`** (a
+written via `.tmp` then move (complete file, not atomic replacement — a republish deletes the old file
+first, so retry on briefly missing reads): `signal`, `pid`, `createdUtc`, `sessionStartUtc`, `pluginVersion`,
+`currentMap`, `currentMapIsTemp`, `mapOpenedSinceStart`, `editorInitialized`, `mcpPort`, `mcpListening`. It is
+re-published on every map open, new level, and save of the current editor world that changes its package name
+(e.g. saving a new level), so **gate world edits on `currentMap`** (a
 relaunch opens the project default map unless you pass `-Map /Game/Maps/YourMap`). PIDs get recycled: if
 you launched the editor yourself, trust the signal only when `sessionStartUtc` is later than your launch.
+The signal appears before the editor opens its startup map, so `currentMap` first names the never-saved
+start-up world (`/Temp/Untitled_0`). `currentMapIsTemp` (a `/Temp/` package: never saved), `mapOpenedSinceStart`
+(a map was opened since VibeUE loaded, the startup map included) and `editorInitialized` (start-up finished; the
+signal is re-published then) tell it apart: while `editorInitialized` is `false` a temp map may still be
+replaced by the startup map; once it is `true`, a temp map with `mapOpenedSinceStart` `false` is the start-up
+world (no startup map), a new level, or (after a late load) a template map already open before VibeUE loaded.
+A new level re-publishes the signal; it is not a map open. A map load publishes twice: the first snapshot
+carries the new `currentMap` with the previous `mapOpenedSinceStart` value and is not a map-load completion
+guarantee. Exclusion: a first-time late load during engine frame 0 (before the first tick ends and increments
+`GFrameCounter`, e.g. via `-ExecCmds`) misses `OnEditorInitialized` while `GFrameCounter` is still `0`, leaving
+`editorInitialized` `false`.
+A missing field means an older VibeUE: fall back to treating a `/Temp/` `currentMap` as not ready yet.
 `mcpListening` is normally `false` for a moment at startup and then `true`; if it stays `false` past
 ~15 s this editor has no MCP server (usually it lost the port to another editor; see section 6).
 
@@ -267,7 +283,7 @@ async def rebuild(job):                       # takes the job (optional) to repo
     for i, path in enumerate(paths):
         ...                                   # one step
         job.report(i / len(paths), path)
-        await asyncio.sleep(0)                # the editor ticks between steps
+        await asyncio.sleep(0)                # yield (several steps can share one frame)
     return {"done": len(paths)}
 vibeue.start_job(rebuild, "rebuild")          # returns at once; the job keeps running after this call
 # any later call (or `python scripts/vibeue_client.py job rebuild` from a shell):
@@ -282,6 +298,34 @@ is also written to a JSON file of its own under `Saved/VibeUE/Jobs` (the `file` 
 the key); after an editor restart `job_status` reads that file and says `lost` for a job that was still running. A job runs only while it awaits: never `time.sleep` in one.
 `cancel_job(key)`, `jobs()`, `await wait_job(key, timeout_s)`, `editor_busy()` (the counters `wait_idle`
 reads) complete the set.
+
+**Once per engine tick.** The engine polls that asyncio loop from its core ticker and resumes ready tasks
+several times per tick: on UE 5.9 (blank `-nullrhi` editor) 2,000 `await asyncio.sleep(0)` resumes spanned
+892 ticks, 1-4 per tick, and `asyncio.sleep(0.001)` up to 7. So a loop that does one action per
+`sleep(0)` (input, a counter, a spawn) does it several times per frame, and `sleep(0)` cannot wait a frame.
+`unreal.register_ticker_callback(fn, delay=0.0)` calls `fn(delta_seconds)` once per core-ticker tick, which
+was one per engine frame, until `fn` returns False; `unreal.unregister_ticker_callback(handle)` removes it.
+Await it as a future:
+
+```python
+def next_tick():
+    """Resolves on the next core-ticker tick (one engine frame); the callback removes itself."""
+    fut = asyncio.get_running_loop().create_future()
+
+    def _once(delta_s):
+        if not fut.done():
+            fut.set_result(delta_s)
+        return False                  # one-shot
+
+    unreal.register_ticker_callback(_once)
+    return fut
+```
+
+`await next_tick()` in a loop advanced one frame per iteration in the measured runs (resuming in a later frame
+is what is guaranteed). To wait until N frames have passed, compare
+`unreal.SystemLibrary.get_frame_count()` against its start value between awaits.
+A `--commandlet` run does not tick: a registered ticker callback ran 0 times in 1 s, so `next_tick()`
+never resolves there.
 
 **From a shell, or a session whose MCP tools never connected:** `scripts/vibeue_client.py` (standard library
 only) handles the session, runs `py <file>`, `exec "<code>"`, `call <toolset> <tool> '<json>'` and `job

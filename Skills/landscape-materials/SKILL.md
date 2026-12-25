@@ -125,6 +125,33 @@ Each layer name needs a matching `ULandscapeLayerInfoObject` asset:
 
 If `layer_info_paths` contains wrong paths, `assign_material_to_landscape` may return `True` (material set) but layers will be **empty**. Always verify with `get_landscape_info().layers` after assignment.
 
+### ⚠️ `component.set_material` Does Not Rebuild the Landscape
+
+A landscape draws generated material instances, not its `LandscapeMaterial`. `ULandscapeComponent::SetMaterial` only
+writes the owning proxy's `LandscapeMaterial` (UE 5.9.0 `LandscapeEdit.cpp:957-963`, `Landscape.cpp:2097-2100`) and
+rebuilds nothing; `PostEditChangeProperty` on a component's `OverrideMaterial` does (`LandscapeEdit.cpp:6952-6966`).
+Measured in a rendered UE 5.9 editor on an unpartitioned 2 x 2-component landscape (material A red, B blue, C green;
+a top-down `SCS_BASE_COLOR` capture next to `LandscapeService.get_render_materials`; World Partition streaming proxies
+were not tested):
+
+- `comp.set_material(0, B)` on one component: `LandscapeMaterial` on the owning actor and every component's
+  `get_material(0)` read B; every component still draws A; `get_render_materials` reports all 4 stale (0 falling back).
+- Same-value repair via `landscape.set_editor_property("landscape_material", B)`: nothing. It already holds B, so
+  nothing rebuilds. `ObjectToolset.SetProperties` also skips unchanged values and returns `true` without firing
+  `PostEditChangeProperty` (UE 5.9.0 `ToolsetLibraryImpl.cpp:945-951`).
+- Same-value repair via `unreal.LandscapeService.set_landscape_material(label, path)`: fires `PostEditChangeProperty`
+  even when unchanged, so every component rebuilds and draws B (`num_components_stale == 0`, 0 falling back).
+- Different-material change via `landscape.set_editor_property("landscape_material", C)` (from the stale A-assigned /
+  B-drawn state): every component rebuilds and draws C (`num_components_stale == 0`, 0 falling back).
+- `comp.set_editor_property("override_material", A)`: only that component draws A; `None` clears it and rebuilds back
+  to the landscape's material (C).
+
+To **change** a landscape to a different material, use `LandscapeService.set_landscape_material` or
+`ObjectToolset.SetProperties`. To **repair** stale instances when the property already holds the intended material,
+use `LandscapeService.set_landscape_material` (not `set_editor_property` or `ObjectToolset.SetProperties`). Always
+check `get_render_materials(label)` for `num_components_stale == 0`, `num_components_falling_back == 0` and the
+expected `base_material` (`landscape` skill, "What the landscape actually renders").
+
 ### Compile + Save After Changes
 
 Compiling is Epic's (`MaterialService.compile_material` is gone):

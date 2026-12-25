@@ -26,12 +26,14 @@ What a run does:
    mcpListening, and the requested map open), then sends the script through execute_python over MCP, so
    it runs under the usual contract: top-level imports, top-level `await`, the final expression is the
    result. In the script, `vibeue.run_args()` is the --args dict and `vibeue.report(obj)` writes the run's
-   report (atomically: temp file, then rename).
+   report (atomically: temp file, then rename). --args values arrive as given, and the engine makes its own
+   Binaries folder (e.g. Engine/Binaries/Win64) the working directory at start-up, so a relative path in them
+   resolves there, not in your folder: pass absolute paths (--script itself is made absolute for you).
 5. Asks the editor to quit (vibeue.quit_editor(discard=True): a private editor's unsaved packages are
    thrown away; save what you need in the script), kills it if it does not go within --quit-wait seconds,
    copies any crash folder into the run folder, and deletes the UserDir unless --keep-userdir.
 6. Prints ONE JSON line on stdout: {"status", "exit_code", "result", "report", "error", "run_dir", "log",
-   "save_failures", "port", "pid", "timings", ...}. Progress goes to stderr.
+   "save_failures", "log_errors", "port", "pid", "timings", ...}. Progress goes to stderr.
 
 Save failures: a failed save does not raise. unreal.EditorAssetLibrary.save_asset and friends return False and
 the engine logs the reason, so a script that ignores the bool returns normally. After the editor exits, the
@@ -46,14 +48,43 @@ LogSavePackage and not listed: check the bool for those.
 running; the reason is in "notes"). With --strict-saves an otherwise ok run with save failures, or unchecked,
 is a script_error (exit 1). Saves made outside the script (start-up, the discard-quit) are not counted.
 
+Log errors: a run can end ok while the engine logged errors, before the script (a --map whose references are broken)
+or during it (a load that failed). Once the editor has exited, "log_errors" counts the error records in the whole
+editor.log: every record at Error verbosity ("<Category>: Error: ..."), and every LoadErrors record at any
+verbosity, since the engine reports a missing or unloadable reference there at Error, Warning or Info level (a map
+whose mesh file is gone logs an Info line: "a dependent package ... was not available"). Not counted: the English
+Log-verbosity LoadErrors lines a commandlet's message log writes at every map load or new map ("New Page: ...",
+"Set Current Page: ...", "Notify: ...", "Open Log"), and the toolset-not-found error that the runner's own first
+call can cause before the script (the Python toolset registers late). The page-line skip recognises English lines
+only (FBasicMessageLog localises them via LOCTEXT): pass --extra=-language=en for --strict-log-errors commandlets
+on non-English locales. A save failure's LogSavePackage errors are counted; its warnings that report a failed write
+are only in save_failures. {"count", "before_script", "script", "after_script" (by the script markers; null when
+the start marker is missing), "lines" (the first 20 distinct records, without the [time][frame] prefix),
+"lines_omitted"}; null = not read (log unreadable, editor still running; the reason is in "notes"). The exit code
+does not change. With --strict-log-errors an otherwise ok run is a script_error (exit 1) when its log has an error
+record before the script's end marker (those records in "error"), or when that is unknown (the log not read, no
+start marker: the reason in "error"). Records after the end marker never fail it: the discard-quit's, and an error
+the engine queued for the game thread during the script but logged after the script returned (in an editor, await a
+few frames at the end of the script to log it inside).
+
 --commandlet: the same run without a full editor. Steps 2-5 become: start UnrealEditor-Cmd.exe <project>
 -run=pythonscript -script=commandlet_entry.py -nullrhi (same -UserDir, log, pip and -ini overrides; no MCP port, no
 map), which runs your script under the same contract (unreal and asyncio imported, top-level `await`, the final
 expression is the result, vibeue.run_args() / vibeue.report()) and exits by itself. VibeUE's services
 (unreal.<Name>Service) and every ToolsetRegistry toolset, VibeUE's included, are there (vibeue.exec_tool); what needs
 the editor loop is not: no PIE, no viewport or scene capture, no MCP, and `await` does not let frames pass.
+StaticMeshEditorSubsystem is not there either (get_editor_subsystem returns None). The asset registry does no
+start-up search in this commandlet: call AssetRegistry.scan_paths_synchronous([path], True) before listing a
+plugin's content (list_assets returned nothing for /Niagara/DefaultAssets until then). After load_level of a
+World Partition map, the spatially loaded fixture actors were absent until explicitly loaded with
+WorldPartitionBlueprintLibrary.load_actors(<guids of get_actor_descs()>).
 Use it for read-only audits and batch asset work; it does not depend on an editor that someone else may close.
 The JSON line carries "mode": "commandlet", "port": null.
+--commandlet --rhi offscreen passes -AllowCommandletRendering -RenderOffscreen instead of -nullrhi: the commandlet
+then has a renderer (FApp::CanEverRender), so calls that refuse to run without one, such as compiling a material
+(MaterialEditingLibrary.recompile_material, get_statistics), work there. It is still a commandlet: no editor loop,
+PIE, viewport or MCP. It uses the GPU, as an offscreen editor does. "rhi" in the JSON line is the selected RHI mode
+(a -nullrhi or similar switch in --extra overrides it).
 
 Resource limits (opt-in; without them a run waits up to --timeout whatever the editor does). Once a second the
 runner reads the editor process and kills it (its process tree, as at --timeout) when:
@@ -387,6 +418,14 @@ def stall_seconds(sample, max_stall, pid, age_s, script_s):
     return stall if stall >= max_stall else None
 
 
+def rhi_flags(rhi, commandlet):
+    """The editor's renderer switches for --rhi. A commandlet renders only with -AllowCommandletRendering
+    (LaunchEngineLoop.cpp reads it into GAllowCommandletRendering; FApp::CanEverRender needs it in a commandlet)."""
+    if rhi == "null":
+        return ["-nullrhi"]
+    return ["-AllowCommandletRendering", "-RenderOffscreen"] if commandlet else ["-RenderOffscreen"]
+
+
 def _priority_flags(priority):
     if os.name != "nt":
         return 0
@@ -437,35 +476,137 @@ def _rmtree(path):
 
 LOG_STAMP = r"\[[^\]]*\]\[[^\]]*\]"           # [time][frame]
 LOG_PREFIX = r"(" + LOG_STAMP + r")?"           # absent on some lines (e.g. very early ones)
-SAVE_FAILURE_LINE = re.compile(r"^" + LOG_PREFIX + r"LogSavePackage: (Error|Warning): (.*?)\s*$")
+# "<Category>: <message>": (.*) and rstrip, not (.*?)\s*$, which backtracks quadratically on a long run of spaces.
+LOG_RECORD = re.compile(r"^" + LOG_PREFIX + r"([A-Za-z][A-Za-z0-9_]*): (.*)")
 SAVE_FAILURE_WARNINGS = ("Error saving ", "Failed to move ")
 
 
-def save_failures_in_log(text, marker):
-    """LogSavePackage failure lines between the "<marker> script start" and "... script end" records of a log.
+def _log_records(text):
+    """(offset, has_stamp, category, message) of each candidate record line of a log, the message right-stripped.
+    The caller decides whether an unprefixed line is a record or part of a multi-line message (before the script
+    start marker, once a [time][frame] prefix was seen; from the start marker on, by the start marker's own
+    prefix, so a stamped start-up followed by unstamped script markers still counts the script's lines)."""
+    offset = 0
+    for line in text.split("\n"):                 # not splitlines: U+2028 etc.
+        at, offset = offset, offset + len(line) + 1
+        match = LOG_RECORD.match(line)
+        if match is not None:
+            yield at, bool(match.group(1)), match.group(2), match.group(3).rstrip()
 
-    The markers must be whole LogPython records (what unreal.log writes), so a script printing the marker text
-    inside another message does not move them. Every LogSavePackage error counts; a warning only when it reports a
-    failed write (SAVE_FAILURE_WARNINGS), since the category also warns about recoverable things. When the start
-    record has a [time][frame] prefix, failure lines and the end record need one too, so a line inside a multi-line
-    message does not count. No end record: to the end of the text (the script quit the editor, or the run timed out
-    or was interrupted, so the kill or quit phase is included). No start record: None, as nothing can be said about
-    the script's saves (also when log categories are switched off and no record matches).
-    """
+
+def _is_error(message):
+    return message.startswith("Error: ") or message == "Error:"
+
+
+def _script_bounds(text, marker):
+    """(end of the "<marker> script start" record, start of the "... script end" record or None, start_has_stamp)
+    in a log, or None without a start record. The markers must be whole LogPython records (what unreal.log writes),
+    so a script printing the marker text inside another message does not move them; when the start record has a
+    [time][frame] prefix, the end record needs one too."""
     record = r"^{}LogPython: " + re.escape(marker) + r" script {}\s*$"
     start = re.search(record.format(LOG_PREFIX, "start"), text, re.MULTILINE)
     if start is None:
         return None
     stamped = bool(start.group(1))
     end = re.compile(record.format(LOG_STAMP if stamped else LOG_PREFIX, "end"), re.MULTILINE).search(text, start.end())
+    return start.end(), end.start() if end else None, stamped
+
+
+def save_failures_in_log(text, marker):
+    """LogSavePackage failure lines between the "<marker> script start" and "... script end" records of a log.
+
+    Every LogSavePackage error counts; a warning only when it reports a failed write (SAVE_FAILURE_WARNINGS), since
+    the category also warns about recoverable things. Records follow _log_records and the markers _script_bounds
+    (the marker text inside another message is not a marker): when the start record has a [time][frame] prefix,
+    failure lines need one too; when the start record has none, unprefixed failure lines count even after stamped
+    start-up lines. No end record: to the end of the text (the script quit the editor, or the run timed out or was
+    interrupted, so the kill or quit phase is included). No start record: None, as nothing can be said about the
+    script's saves (also when log categories are switched off and no record matches).
+    """
+    bounds = _script_bounds(text, marker)
+    if bounds is None:
+        return None
+    start, end, stamped = bounds
     failures = []
-    for line in text[start.end():end.start() if end else len(text)].split("\n"):   # not splitlines: U+2028 etc.
-        match = SAVE_FAILURE_LINE.match(line)
-        if not match or (stamped and not match.group(1)):
+    for at, has_stamp, category, message in _log_records(text):
+        if at < start or (end is not None and at >= end):
             continue
-        if match.group(2) == "Error" or match.group(3).startswith(SAVE_FAILURE_WARNINGS):
-            failures.append("LogSavePackage: {}: {}".format(match.group(2), match.group(3)))
+        if stamped and not has_stamp:
+            continue
+        if category != "LogSavePackage":
+            continue
+        if _is_error(message) or (message.startswith("Warning: ") and message[9:].startswith(SAVE_FAILURE_WARNINGS)):
+            failures.append("LogSavePackage: " + message)
     return failures
+
+
+LOG_ERRORS_KEPT = 20
+# A commandlet's message log (FBasicMessageLog, MessageLog.cpp) writes its page changes, notifications and opens as
+# Log-verbosity records of its category; LoadErrors gets one at every map load (Map_Load: "New Page: Loading map:
+# ...", EditorServer.cpp), new map and UPackageTools::LoadPackage. They report no error. A full editor binds the
+# Message Log module instead (MessageLogModule.cpp), which shows pages in its window, not in the log.
+# English-only: FBasicMessageLog emits these via LOCTEXT (BasicMessageLog_NewPage, _SetCurrentPageTitle,
+# _SetCurrentPageIndex, _Notify, _Open), so pass --extra=-language=en for --strict-log-errors commandlets.
+MESSAGE_LOG_LINES = ("New Page: ", "Set Current Page: ", "Notify: ")
+# The runner's own wait for the Python toolset (see _mark): logged before the script, not the project's error.
+RUNNER_OWN_ERRORS = ("LogToolsetRegistry: Error: Toolset '{}' not found".format(vibeue_client.PYTHON_TOOLSET),)
+
+
+def _is_error_record(category, message):
+    """Error verbosity, or LoadErrors at any verbosity except the English message log's own page lines."""
+    if category == "LoadErrors":
+        # + " ": a page with an empty title reads "New Page:" once right-stripped.
+        return message != "Open Log" and not (message + " ").startswith(MESSAGE_LOG_LINES)
+    return _is_error(message)
+
+
+def log_errors_in_log(text, marker, keep=LOG_ERRORS_KEPT, before_end=False):
+    """The error records of a whole editor log, counted by part: before, during and after this run's script.
+
+    A record is an error when it is logged at Error verbosity ("<Category>: Error: ...") or in the LoadErrors
+    category at any verbosity: the engine reports failed loads there at Error, Warning or Info level (Linker.cpp
+    LogGetPackageLinkerError; AsyncLoading2.cpp logs a missing dependency of a package as Info). Not errors: the
+    English message log's page lines (MESSAGE_LOG_LINES, "Open Log") and, before the start record, the error the
+    runner's own first marker call can cause (RUNNER_OWN_ERRORS: the Python toolset was not registered yet).
+    Records follow _log_records and the parts _script_bounds: before the start record (or when there is none),
+    unprefixed lines after the first prefixed line are continuations; from the start record on, the start record's
+    own prefix governs, matching save_failures_in_log. Without the start record the parts are None (the count still
+    covers the whole text). before_end: leave out the records after the end record. Returns {"count",
+    "before_script", "script", "after_script", "lines" (the first `keep` distinct records without the prefix),
+    "lines_omitted" (how many more distinct ones)}.
+    """
+    bounds = _script_bounds(text, marker)
+    counts = [0, 0, 0]
+    lines, seen = [], set()
+    stamped_seen = False
+    for at, has_stamp, category, message in _log_records(text):
+        if has_stamp:
+            stamped_seen = True
+        if bounds is None or at < bounds[0]:
+            if not has_stamp and stamped_seen:
+                continue
+            part = 0
+        else:
+            if bounds[2] and not has_stamp:
+                continue
+            if bounds[1] is None or at < bounds[1]:
+                part = 1
+            elif before_end:
+                continue
+            else:
+                part = 2
+        if not _is_error_record(category, message):
+            continue
+        record = "{}: {}".format(category, message)
+        if part == 0 and bounds is not None and record.startswith(RUNNER_OWN_ERRORS):
+            continue
+        counts[part] += 1
+        if record not in seen:
+            seen.add(record)
+            lines.append(record)
+    parts = (None, None, None) if bounds is None else counts
+    return {"count": sum(counts), "before_script": parts[0], "script": parts[1], "after_script": parts[2],
+            "lines": lines[:keep], "lines_omitted": max(0, len(lines) - keep)}
 
 
 def _map_package(path):
@@ -565,7 +706,8 @@ class Run(object):
         self.timings = {}
         self.result_path = os.path.join(self.run_dir, "script_result.json")
         self.marker = "VibeUE run {}".format(os.path.basename(self.run_dir))
-        self.unchecked = ""     # why save_failures stayed null, when known
+        self.unchecked = ""     # why save_failures (and log_errors' parts) stayed null, when known
+        self.log_read, self.log_text = False, None      # editor.log, read once by read_log()
         self.phase = "start"    # "start", "script" (sent, not returned), "after": what the --max-* limits watch
         self.script_wall = None
         self.limit = None       # (status, why) once a --max-* limit killed the editor
@@ -574,12 +716,12 @@ class Run(object):
         self.watch_interval = 1.0
         self.watcher = None
         self.out = {"status": None, "exit_code": None, "result": None, "report": None, "error": "",
-                    "mode": "commandlet" if args.commandlet else "editor",
+                    "mode": "commandlet" if args.commandlet else "editor", "rhi": args.rhi,
                     "run_dir": self.run_dir, "log": self.log_path, "save_failures": None,
                     "report_path": None, "port": None,
                     "pid": None, "map": args.map or "", "userdir_kept": bool(args.keep_userdir),
                     "pip_dir": None, "crash_dir": None, "editor_exit_code": None, "peak_private_gb": None,
-                    "notes": []}
+                    "log_errors": None, "notes": []}
 
     # -- bookkeeping
     def _write_run_json(self, **extra):
@@ -623,22 +765,21 @@ class Run(object):
         _log("pip packages from {} ({}){}".format(
             pip_dir, pip_why, "; installing this run" if args.pip_install else ""))
         if args.commandlet:
-            # No editor loop, no MCP server, no rendering: the commandlet runs the entry script and exits.
+            # No editor loop, no MCP server, no rendering unless --rhi offscreen: it runs the entry script and exits.
             script_file = os.path.abspath(args.script) if args.script else os.path.join(self.run_dir, "script.py")
             if not args.script:
-                with open(script_file, "w", encoding="utf-8") as handle:
+                with open(script_file, "w", encoding="utf-8", newline="") as handle:
                     handle.write(self._script_source())
             self.script_file = script_file
             cmd = [editor_cmd_exe(self.engine), self.uproject, "-run=pythonscript",
                    "-script={}".format(COMMANDLET_ENTRY), "-unattended", "-nosplash", "-NoLiveCoding",
-                   "-NoCompile", "-nullrhi"]
+                   "-NoCompile"] + rhi_flags(args.rhi, True)
         else:
             cmd = [editor_exe(self.engine), self.uproject]
             if args.map:
                 cmd.append(args.map)
-            cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile",
-                    "-nullrhi" if args.rhi == "null" else "-RenderOffscreen",
-                    "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port)]
+            cmd += ["-unattended", "-nosplash", "-NoLiveCoding", "-NoCompile"] + rhi_flags(args.rhi, False) + [
+                "-ModelContextProtocolStartServer", "-ModelContextProtocolPort={}".format(port)]
         cmd += ["-UserDir={}".format(self.userdir), "-abslog={}".format(self.log_path),
                 "-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup={}".format(
                     "True" if args.pip_install else "False"),
@@ -657,7 +798,8 @@ class Run(object):
         if args.commandlet:
             env["VIBEUE_RUN_SCRIPT"] = self.script_file
             env["VIBEUE_RUN_RESULT"] = self.result_path
-        # The run folder is the editor's working directory, so files a plugin writes there stay in the run.
+        # Started in the run folder (unreal.Paths.launch_dir()); the engine then makes its Binaries folder the
+        # working directory (FPlatformProcess::SetCurrentWorkingDirectoryToBaseDir): relative paths resolve there.
         kwargs = {"env": env, "cwd": self.run_dir, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                   "stderr": subprocess.DEVNULL}
         if os.name == "nt":
@@ -896,14 +1038,24 @@ class Run(object):
         if what == "start":
             self.unchecked = "the script start marker could not be logged ({})".format(why)
 
+    def read_log(self):
+        """The whole editor.log, read once and kept for both checks; None when it cannot be read (the reason in
+        unchecked and notes). Call it once the editor has exited: before that the log may not be flushed."""
+        if not self.log_read:
+            self.log_read = True
+            try:
+                with open(self.log_path, "r", encoding="utf-8-sig", errors="replace") as handle:
+                    self.log_text = handle.read()
+            except OSError as exc:
+                self.out["notes"].append("could not read {}: {}".format(self.log_path, exc))
+                self.unchecked = "{} could not be read ({})".format(self.log_path, exc)
+        return self.log_text
+
     def check_saves(self):
-        """Fill "save_failures" from the script's part of editor.log (read once the editor has exited)."""
-        try:
-            with open(self.log_path, "r", encoding="utf-8-sig", errors="replace") as handle:
-                self.out["save_failures"] = save_failures_in_log(handle.read(), self.marker)
-        except OSError as exc:
-            self.out["notes"].append("could not read {} for save failures: {}".format(self.log_path, exc))
-            self.unchecked = "{} could not be read ({})".format(self.log_path, exc)
+        """Fill "save_failures" from the script's part of editor.log (read_log)."""
+        text = self.read_log()
+        if text is not None:
+            self.out["save_failures"] = save_failures_in_log(text, self.marker)
         if self.out["save_failures"] is None and not self.unchecked:
             self.unchecked = "this run's script markers are not in {} (log categories switched off?)".format(
                 self.log_path)
@@ -912,6 +1064,18 @@ class Run(object):
         if failures:
             self.out["notes"].append("{} save-failure log line(s) during the script; see save_failures".format(
                 len(failures)))
+
+    def check_log_errors(self):
+        """Fill "log_errors" from the whole editor.log (read_log; null when it cannot be read)."""
+        text = self.read_log()
+        if text is None:
+            return
+        errors = self.out["log_errors"] = log_errors_in_log(text, self.marker)
+        if errors["count"]:
+            self.out["notes"].append("{} error record(s) in the editor log{}; see log_errors".format(
+                errors["count"], "" if errors["script"] is None else
+                " ({} before the script, {} during it, {} after it)".format(
+                    errors["before_script"], errors["script"], errors["after_script"])))
 
     def _after_lost_editor(self, what):
         """The call ended because the editor went away: a quit in the script (ok) or a crash."""
@@ -997,7 +1161,8 @@ def parse_args(argv):
     source.add_argument("--exec", dest="exec_code", help="inline Python to run instead of --script")
     parser.add_argument("--map", default="", help="map to open, e.g. /Game/Maps/Test (default: the project's)")
     parser.add_argument("--args", nargs="*", default=[], metavar="KEY=VALUE",
-                        help="values for the script: vibeue.run_args() returns them as a dict")
+                        help="values for the script: vibeue.run_args() returns them as a dict, as given. Make "
+                             "paths absolute: the editor's working directory is the engine's Binaries folder")
     parser.add_argument("--timeout", type=float, default=600.0, help="seconds the script may run (default 600)")
     parser.add_argument("--start-timeout", type=float, default=900.0,
                         help="seconds the editor may take to become ready (default 900: a first start "
@@ -1007,8 +1172,9 @@ def parse_args(argv):
     parser.add_argument("--port", default="auto", help="MCP port, or auto (default)")
     parser.add_argument("--port-range", default=DEFAULT_PORT_RANGE, help="where auto looks (default 8100-8999)")
     parser.add_argument("--avoid-ports", default="", help="comma-separated ports auto must not take (8000 never is)")
-    parser.add_argument("--rhi", choices=("offscreen", "null"), default="offscreen",
-                        help="offscreen = -RenderOffscreen (renders; default), null = -nullrhi (no GPU)")
+    parser.add_argument("--rhi", choices=("offscreen", "null"),
+                        help="offscreen = -RenderOffscreen (renders; the editor's default), null = -nullrhi (no GPU; "
+                             "the default with --commandlet, where offscreen adds -AllowCommandletRendering)")
     parser.add_argument("--sound", action="store_true", help="leave sound on (default -nosound)")
     parser.add_argument("--priority", choices=("normal", "below", "idle"), default="normal")
     parser.add_argument("--keep-userdir", action="store_true", help="keep <run>/UserDir (Saved, Intermediate)")
@@ -1024,6 +1190,11 @@ def parse_args(argv):
     parser.add_argument("--strict-saves", action="store_true",
                         help="a run whose script logged a save failure (LogSavePackage), or whose saves could not "
                              "be checked, is a script_error, even when the script returned")
+    parser.add_argument("--strict-log-errors", action="store_true",
+                        help="a run whose editor log has an error record (Error verbosity, or LoadErrors) before the "
+                             "script's end, or where that is unknown (log not read, no start marker), is a "
+                             "script_error, even when the script returned (English page lines only; pass "
+                             "--extra=-language=en for strict commandlets)")
     parser.add_argument("--max-private-gb", type=float, metavar="GB",
                         help="kill the editor when its private memory (commit charge) goes above GB, from launch "
                              "until the script returns (Windows, 64-bit Python; status memory_limit, exit 2)")
@@ -1032,8 +1203,11 @@ def parse_args(argv):
                              "with no slow task or modal dialog open (VibeUE health signal; status stalled, exit 2)")
     parser.add_argument("--commandlet", action="store_true",
                         help="run the script in UnrealEditor-Cmd -run=pythonscript instead of a full editor: no MCP "
-                             "server, no rendering, no editor tick; same script contract and output")
+                             "server, no editor tick, no rendering unless --rhi offscreen; same script contract and "
+                             "output")
     args = parser.parse_args(argv)
+    if args.rhi is None:
+        args.rhi = "null" if args.commandlet else "offscreen"
     for flag, value in (("--max-private-gb", args.max_private_gb), ("--max-stall", args.max_stall)):
         if value is not None and not (math.isfinite(value) and value > 0):
             parser.error("{} takes a number above 0".format(flag))
@@ -1127,6 +1301,7 @@ def main(argv=None):
             code = EXIT_TIMEOUT
         if run.proc is not None and run.proc.poll() is not None:
             run.check_saves()      # only once the editor is gone: before that the log may not be flushed
+            run.check_log_errors()
         elif run.proc is not None:
             run.unchecked = "the editor was still running at the end, so its log was not read"
             run.out["notes"].append(run.unchecked)
@@ -1137,6 +1312,16 @@ def main(argv=None):
                                 "\n{}".format(len(failures), "\n".join(failures)) if failures else
                                 "--strict-saves: the script's saves are unchecked: {}".format(
                                     run.unchecked or "this run's script markers are not in " + run.log_path))
+        errors = run.out["log_errors"]
+        if args.strict_log_errors and code == EXIT_OK and (errors is None or errors["before_script"] is None):
+            code = EXIT_SCRIPT       # check_saves set unchecked for both: the log was not read, or no start marker
+            run.out["error"] = "--strict-log-errors: the error records before the script's end are unknown: {}".format(
+                run.unchecked)
+        elif args.strict_log_errors and code == EXIT_OK and errors["before_script"] + errors["script"]:
+            code = EXIT_SCRIPT
+            early = log_errors_in_log(run.read_log(), run.marker, before_end=True)    # the records it fails on
+            run.out["error"] = ("the script returned, but the editor log has {} error record(s) before the script's "
+                                "end (--strict-log-errors):\n{}".format(early["count"], "\n".join(early["lines"])))
     finally:
         run.out["exit_code"] = code
         limited = run.limit is not None and code == EXIT_TIMEOUT

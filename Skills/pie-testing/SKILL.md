@@ -107,6 +107,9 @@ quickly; prove each interactive screen once with `S.Click`.
 
 The PIE world is `unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()` (None
 when no PIE). Do not look worlds up by name; with several clients use `vibeue.pie_worlds()`.
+PIE actors are copies of the editor's: their paths and packages are under `/Memory/UEDPIE_0_<Map>...`, not the
+editor actor's `/Game/__ExternalActors__/...` package. Check what the level saves (external actor package names)
+in the editor world or a fresh `--commandlet` run; in PIE, compare the copies' transforms.
 
 ## PIE control — engine `EditorAppToolset`
 
@@ -131,6 +134,10 @@ call_tool(toolset_name="EditorToolset.EditorAppToolset", tool_name="StopPIE")
 Inside `execute_python`, `await call_tool("EditorToolset.EditorAppToolset.StartPIE", options={...})`
 returns after warmup, so the world exists in the same script; still wait for the player controller
 with `await asyncio.sleep(0.1)` in a loop before touching it (never `time.sleep`).
+The call completes from a ticker after the session has started, so even with `warmupSeconds: 0` the game has
+already ticked when it returns (blank 5.9 host: an observer saw game time 0.19 s, the call returned at 0.31 s). To
+sample the first frames, register `unreal.register_slate_post_tick_callback(fn)` before the call and read
+`get_game_world()` inside `fn`; unregister it afterwards.
 
 **Window size goes in two places.** Before `StartPIE`, set `new_window_width`, `new_window_height`
 (and `new_window_position`, an `unreal.IntPoint`) on BOTH
@@ -174,14 +181,23 @@ async with vibeue.pie_session(1280, 720) as s:          # hide_screen_messages=T
   (0: any) makes a smaller or unreadable one raise `RuntimeError` after the session is undone. Use it
   for shots judged on detail. On exit, on every path including an exception: `EnableAllScreenMessages`,
   `StopPIE` and a wait until the PIE world is gone, then the window, throttling and net-mode settings
-  put back. It raises `RuntimeError` at once if PIE is already running. The world and controller in the
+  put back. It raises `RuntimeError` at once if PIE is already running. `StartPIE` waits at most 30 s,
+  warmup included; when that wait runs out after its session exists (its "PIE is still starting" or
+  "PIE started, but the wait ran out" error), the session is kept, `StartPIE` is not called again, `notes`
+  says so, and the wait for player 0 runs as usual; a later failure, timeout or cancellation of the start
+  still stops it, also before its world exists. Any other `StartPIE` error raises and leaves a running PIE
+  alone: it may be another caller's ("A play session is already running."). A `warmup_s` near 30 s or more
+  makes that timeout likely. Tested live for the "PIE started" error (after about 30 s); the "still
+  starting" one only offline. The world and controller in the
   dict are dropped on exit; do not keep them elsewhere.
-- **`await vibeue.capture_game(path, max_res=None, world=None)`** calls
+- **`await vibeue.capture_game(path, max_res=None, world=None, *, overwrite=True)`** calls
   `SceneCaptureToolset.SceneCaptureToolset.CaptureGameViewport` (scene plus UMG), writes the PNG
   (folders created) and returns `path`. `world` defaults to the PIE world (`vibeue.game_world()`);
   pass a client world from `vibeue.pie_worlds()` for another window. `max_res=None` captures 1:1 at the
   viewport's own size instead of the tool's 1024 default. It raises `RuntimeError` with no game
-  world or an empty image.
+  world, an empty image, image data that is not strict base64, or one that is not a complete PNG; a file
+  already at `path` is then kept ("Old images survive a failed capture" below). A `path` naming a folder (ending in
+  a separator, or a folder is there) raises `IsADirectoryError`. It returns `path` as given.
 - The whole block runs in one `execute_python` call, so keep it well under a minute; split a long run
   into several sessions.
 - When PIE ends, the engine writes the floating window's last size and position to the play
@@ -213,7 +229,7 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   signal with `mcpListening` (and `--map` open), sends the script through `execute_python` (top-level `await`
   works; the final expression is `result`), asks the editor to quit (unsaved packages are discarded: save in
   the script), and deletes the UserDir. One JSON line on stdout: `status`, `exit_code`, `result`, `report`,
-  `error` (the traceback), `log`, `save_failures`, `run_dir`, `port`, `timings`.
+  `error` (the traceback), `log`, `save_failures`, `log_errors`, `run_dir`, `port`, `timings`.
 - **A failed save does not fail the run by itself.** `save_asset()` and friends return `False` and the engine only
   logs why (read-only file, a file another process holds open), so a script that ignores the bool exits 0. The
   runner logs a marker before and after the script and, once the editor has exited, lists in `save_failures` every
@@ -225,12 +241,32 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   outside the markers. `--strict-saves` turns an otherwise ok run with save failures, or unchecked, into
   `script_error`, exit 1, the lines in `error`. Check each save's bool in the script first; this catches failed
   writes a script forgot to check.
+- **Errors in the log do not fail the run either.** A `--map` whose references are broken logs `LoadErrors` at
+  start-up, before the script; an asset that fails to load during the script logs them too, and the script still
+  returns. `log_errors` counts the error records of the whole `editor.log`: every line at Error verbosity
+  (`<Category>: Error: ...`) and every `LoadErrors` line at any verbosity (a map whose mesh file is gone logs a
+  plain `LoadErrors: While trying to load package ..., a dependent package ... was not available` line, no
+  `Error:`), except the English page lines a commandlet's message log writes at every map load (`LoadErrors: New
+  Page: Loading map: ...`). That skip is English-only: localised commandlet logs count translated page lines as
+  errors, so pass `--extra=-language=en` for `--strict-log-errors` commandlets on non-English locales. A failed
+  save's `LogSavePackage: Error` lines count; its warnings are only in `save_failures`. `{"count", "before_script",
+  "script", "after_script", "lines", "lines_omitted"}`: the parts by the script markers (`null` without them), the
+  first 20 distinct records. `null` = not read (the reason is in `notes`). The exit code is unchanged;
+  `--strict-log-errors` makes an otherwise ok run a `script_error`, exit 1, when an error record comes before the
+  script's end (those records in `error`) or that is unknown (log not read, no start marker). Records after the end
+  marker never fail it, including an error the engine queued for the game thread during the script and logged after
+  it returned: in an editor, `await asyncio.sleep(0.05)` a few times at the end of the script to log it inside. A
+  project that logs errors at every start fails every strict run: read `before_script` first.
 - In the script: `vibeue.run_args()` is the `--args` dict; `vibeue.report(obj)` writes the run's report
   atomically (temp file, then rename), so the runner never reads half a file; the last report wins.
 - Exit codes: 0 ok, 1 the script raised, 2 timeout or a resource limit (the editor is killed, its log kept), 3 the
   editor crashed or exited during the script (log and `Crashes/` copied into the run folder), 4 it could not start,
   64 usage.
   A script that calls `quit_editor()` itself counts as ok when the editor exits cleanly.
+- **Pass absolute paths in `--args`.** The values arrive as given, and the engine makes its own Binaries folder
+  (`Engine/Binaries/Win64`) the working directory at start-up, so `--args data=in/x.json` looks for
+  `Engine/Binaries/Win64/in/x.json`, not in your folder. `--script` is made absolute by the runner;
+  `unreal.Paths.launch_dir()` is the run folder.
 - **Resource limits (opt-in).** `--timeout` alone lets a script that leaks memory grow the editor until the machine
   pages, and a hung script hold it for the whole timeout. `--max-private-gb GB` kills the editor (only its own
   process tree) when its private memory (commit charge) goes above GB, from launch until the script returns
@@ -247,14 +283,39 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   (same run folder, UserDir, pip and `-ini` overrides, `--args`, `vibeue.report()`, JSON line and exit codes;
   `"mode": "commandlet"`, `"port": null`). The bundled `scripts/commandlet_entry.py` gives the script the
   `execute_python` contract (`unreal` and `asyncio` imported, top-level `await`, final expression = result) and
-  the traceback without its own frames. Every `unreal.<Name>Service`, the asset registry, Blueprint loading and
+  the traceback without its own frames. Like `execute_python`, it refuses a script with an import below the top
+  level or a `from module import *` before running any of it; for a `--script` file the error is the same
+  (`ValueError: line 4: imports must be at the top level of the script.`). Neither mode checks a module-less
+  `from . import *` (it fails when it runs). If the engine's `editor_toolset` module cannot be imported, the
+  script runs unchecked and the log gets a warning naming the import error. `execute_python`'s refusal of
+  blocking calls (`time.sleep`, `subprocess.run`) does not apply, as a commandlet has no editor frames to hold up.
+  Every `unreal.<Name>Service`, the asset registry, Blueprint loading and
   every ToolsetRegistry toolset, VibeUE's own included (`vibeue.exec_tool("VibeUE.WorkflowService",
   "GetEnvironment")`), are there: VibeUE registers its toolsets in any non-cook commandlet, without the MCP bridge,
   signals or journal. Not there: MCP, PIE, viewport or scene captures, `--map` (refused with exit 64; load a level
-  in the script if you must), and anything waiting for editor frames (`await` is plain asyncio). The process
+  in the script if you must), and anything waiting for editor frames (`await` is plain asyncio). Also missing:
+  `StaticMeshEditorSubsystem` (`get_editor_subsystem` returns None; the class exists): use the mesh's own methods
+  (`mesh.get_num_lods()`), and switch Nanite by writing the struct back (`ns = mesh.get_editor_property(
+  "nanite_settings")`, `ns.set_editor_property("enabled", True)`, `mesh.set_editor_property("nanite_settings",
+  ns)`; tested in an editor, and the saved setting read back in a commandlet). The asset registry does no
+  start-up search (`-run=pythonscript` is not in `CommandletsUsingAR`):
+  `list_assets` of an engine plugin's content (`/Niagara/DefaultAssets`) returned nothing until
+  `unreal.AssetRegistryHelpers.get_asset_registry().scan_paths_synchronous([path], True)`; saved `/Game` content
+  was listed. After `load_level` of a World Partition map, the spatially loaded fixture actors were absent
+  until explicitly loaded: load them with
+  `wpl = unreal.WorldPartitionBlueprintLibrary`, `wpl.load_actors([d.get_editor_property("guid") for d in
+  wpl.get_actor_descs()])`. The process
   exits by itself; a hang is killed at `--start-timeout + --timeout`. Measured on a 11k-asset game project beside
   its open GUI editor: 16-19 s for a whole run (warm), 134 s on the first cold start. Use it for read-only audits
   and batch asset work: it does not depend on a shared editor that another agent may close mid-run.
+  `--commandlet --rhi offscreen` passes `-AllowCommandletRendering -RenderOffscreen` instead of `-nullrhi`: the
+  commandlet gets a renderer, so a check that refuses without one (compiling a material:
+  `MaterialEditingLibrary.recompile_material`, `get_statistics`, which otherwise raise "this editor has no
+  renderer") runs there; still no editor loop, PIE, viewport or MCP, and it uses the GPU. `rhi` in the JSON line
+  is the selected RHI mode (a `-nullrhi` or similar switch in `--extra` overrides it). Before this, `--rhi` was
+  ignored with `--commandlet` (always `-nullrhi`): a caller that passed `--commandlet --rhi offscreen` now gets
+  the GPU and a slower run. On a blank 5.9 host such a run took 367 s on its first, cold start and 25-73 s after
+  that, against 9-21 s for a `-nullrhi` commandlet run.
 - **No pip install per run.** A new UserDir used to re-run the engine's pip install (250-400 MB each; 28.5 GB
   after a day of agents). UE 5.9 has no `-NoPipInstall` switch: the runner passes
   `-ini:Engine:[/Script/PythonScriptPlugin.PythonScriptPluginSettings]:bRunPipInstallOnStartup=False` and points
@@ -273,8 +334,10 @@ python Plugins/VibeUE/scripts/run_isolated_editor.py --project C:/Proj/Proj.upro
   nearly black. `r = await vibeue.capture_scene_warm(location, rotation, path, 1280, 720, warmup_frames=16)`
   captures every frame with a persistent view state for `warmup_frames` rendered frames, writes the last to a PNG
   and reports `mean_luma` (0-255) so a black shot is caught without opening it; `ev100=` fixes the exposure (an
-  EV100 target as in `capture_scene`: lower is brighter, about `-5` for daylight). It leaves the level clean. On
-  the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image (mean luma 89.9). The black
+  EV100 target as in `capture_scene`: lower is brighter, about `-5` for daylight). It leaves the level clean. A
+  failed capture keeps the file already at `path` (a readback that fails or a capture actor that cannot be removed
+  count as failures); `overwrite=False` refuses an existing `path`.
+  On the blank host (lit ground and sphere) 1 and 30 warm-up frames gave the same image (mean luma 89.9). The black
   case was reproduced later on a Lumen map with a real-time sky light: a one-shot capture WITHOUT a view state
   left every surface outside direct sunlight pure black (0.1 of 255 against 83), whatever the frame count.
   `ViewportService.capture_scene` now renders with a view state as well and lights them; Epic's
@@ -303,7 +366,7 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
 ```
 
 - **`await vibeue.capture_poses(poses, folder, size=(1920, 1080), hide_ui=True, settle=2.0, buffers=(), *,
-  screen_percentage=100.0, run_up_frames=8, world=None)`** returns the PNG paths: `<folder>/<name>.png`
+  screen_percentage=100.0, run_up_frames=8, world=None, overwrite=True)`** returns the PNG paths: `<folder>/<name>.png`
   for each pose, then `<folder>/<name>_<buffer>.png` for each buffer. `poses` is a dict (or a list of
   `(name, pose)` pairs); a pose is `(location, yaw, pitch)`, `(location, yaw, pitch, fov)` or a dict
   with `location` / `yaw` / `pitch` / `roll` / `fov`. Per pose: the camera moves there, the game runs
@@ -314,6 +377,36 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   mode given twice, and names that become one file name (`a b` / `a_b`). Names are compared **without
   regard to case on every platform**, so `Ridge` and `ridge` conflict on Linux too. `buffers` must be a
   list or tuple of mode names (a generator is read once and serves every pose); a bare string is refused.
+- **Old images survive a failed capture** (`capture_poses`, `contact_sheet`, `capture_game`,
+  `capture_scene_warm`). Each call makes a private folder beside its targets (`.vibeue-stage-<random>`, made with
+  `os.mkdir`, so it is new and inherits the folder's permissions) and has the engine write there only, to names
+  ending `.vibeue-tmp` (no importer handles them, so a Content folder's auto-reimport ignores them; the engine still
+  writes PNG). Targets naming a folder are refused with `IsADirectoryError` before anything runs.
+  Each finished image is moved at once to a name the engine was
+  never given and checked there: a complete PNG (one IHDR first, consecutive IDATs, an empty IEND last, chunk types of
+  four ASCII letters, the fixed lengths of standard chunks, no unknown critical chunk,
+  CRCs, a zlib stream that inflates to exactly the image's
+  size) of the expected size (`capture_game`: any size, the tool chooses it). The checked images are moved onto
+  their targets only at the very end, after the camera and settings are put back (`capture_poses`; best effort, as
+  before: what cannot be put back is a logged warning) and after the render target, readback and actor removal
+  succeeded. What holds:
+  - A failure or cancellation before that end writes no target: old files keep their bytes, absent ones stay absent.
+    A failure while the images are being moved raises naming those written, the one that failed and those not
+    attempted; nothing is rolled back.
+  - Outside its private folder a call writes only its targets and deletes nothing. Inside it, it deletes only its
+    own file names, and only while the folder is still the one it made (checked by file id right before every
+    delete and every move, including each retry; a folder moved away, replaced or turned into a link or junction
+    is left alone and logged). The folder is removed with
+    everything in it; when a HighResShot had not arrived when the call ended, or a file in it is still open, it is
+    kept and removed by a Slate tick watch (up to a minute). A `.vibeue-stage-*` folder holding only that call's
+    images is the one thing that can be left behind (a shot landing after the watch ended).
+  - **`overwrite=False`** (keyword-only) refuses with `FileExistsError`, naming every target that exists, before
+    anything is touched (no camera, console variable, folder or file; a target whose state cannot be read counts as
+    existing); a target present at the final batch recheck, just before the first image is moved, makes it refuse
+    the whole batch, and no file is ever replaced, even one created after that recheck: Windows moves without
+    replacing, other systems use a hard link and refuse when the file system has none. The default `True`
+    replaces existing files on success, as before.
+  - Not covered: other programs writing inside the private folder.
 - **How the fixed size works.** `CaptureGameViewport` only scales the viewport down. The engine's
   `HighResShot WxH` draws the game viewport into a separate viewport of exactly that size, after
   `r.HighResScreenshotDelay` run-up frames: a 1280x688 PIE viewport (what a 1280x720 floating window
@@ -341,7 +434,8 @@ sheet = vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/pass3/sheet.png")
   running. Start it first ...").
 - **Budget:** about settle + 1 s per pose plus about 1 s per buffer. Eight poses with `settle=1` and
   three buffers took 19 s including PIE start and stop. Keep a call under ~45 s.
-- **`vibeue.contact_sheet(paths, out, labels=None, *, columns=None, tile_width=640)`** tiles images
+- **`vibeue.contact_sheet(paths, out, labels=None, *, columns=None, tile_width=640, overwrite=True)`** tiles
+  images
   into one labelled PNG with the engine (texture import, a Canvas into a render target, export): no
   Python package is needed, and the editor's Python has no imaging library. Labels default to the
   file names; each image is fitted into its tile. The colours match the source (mean RGB 108.7 /
@@ -723,6 +817,11 @@ reply reports, per entry, `heldTicks`, `handledTicks`, `mappedTo` (what a key is
 `bHasHandler`: `handledTicks: 0` with `bHasHandler: false` means nothing in the player's input stack
 was bound when the press started. Code that polls key or action state is not counted, so verify from
 game state as well, not only from those fields.
+The reply has counts, not times, and the call returns after the hold. To measure a response, sample from a tick
+callback registered before the call and record separately the request time, the first tick on which
+`pc.is_input_key_down(key)` is true and the first tick on which the pawn has moved; never report the request time
+as the response. (Blank 5.9 host: a DefaultPawn held `W` and moved on the first observed tick, 16 ms after the
+request; a game's own acceleration or animation adds delay that only the displacement shows.)
 
 ## Seeing the game — `CaptureGameViewport` (engine-native in 5.9)
 
@@ -778,8 +877,14 @@ unreal.PerformanceService.set_background_throttling(True)    # after
   readings
   ```
   Convert the difference into the engineering unit you expect and check it: 306° → 709° across ~8 s is 48°/s, which is exactly the 8 RPM that was configured — that is a pass, "the number changed" is not.
-- **PIE start is asynchronous, but the tool waits.** `StartPIE` is an async tool: awaited (`await call_tool(...)` in a script, or an MCP `call_tool`), it completes after `PostPIEStarted` plus `warmupSeconds`. A raw `unreal.ToolsetRegistry.execute_tool` or `vibeue.exec_tool` returns before that. Even after warmup the pawn may not be possessed yet: wait for `unreal.GameplayStatics.get_player_controller(world, 0)` with `await asyncio.sleep(0.1)` between checks.
+- **`await asyncio.sleep(0)` is not one frame.** The engine resumes a script 1-4 times per tick, so a loop
+  that calls `add_movement_input` once per `sleep(0)` adds it several times per frame, and the pawn sums
+  the calls until its movement consumes them (`APawn::Internal_AddMovementInput`), so a frame gets several
+  times the input one call asked for. Step per-frame input with `await next_tick()` (`vibeue` skill, "Once
+  per engine tick"), or use `InputToolset.ApplyInput` with a duration.
+- **PIE start is asynchronous, but the tool waits.** `StartPIE` is an async tool: awaited (`await call_tool(...)` in a script, or an MCP `call_tool`), it completes after `PostPIEStarted` plus `warmupSeconds`. A raw `unreal.ToolsetRegistry.execute_tool` or `vibeue.exec_tool` returns before that. Even after warmup the pawn may not be possessed yet: wait for `unreal.GameplayStatics.get_player_controller(world, 0)` with `await asyncio.sleep(0.1)` between checks, then confirm possession with `pc.get_controlled_pawn()` (the possessed pawn, or None).
 - **An active session is an error.** `StartPIE` errors if a session is already active or queued, and `StopPIE` errors if none is. Check `IsPIERunning` first; stop, wait for `get_game_world()` to return None, then start for a fresh session.
+- **A `StartPIE` timeout can leave PIE running.** After 30 s `StartPIE` fails, but when the session already exists the error starts "PIE is still starting" or "PIE started, but the wait ran out": the session keeps loading. Wait for player 0 instead of stopping it or calling `StartPIE` again (`pie_session` does this). "Timed out waiting for PIE to start." says only that no session existed when the wait ran out: check `IsPIERunning` before starting again.
 - **`StopPIE` tears down the world** via `RequestEndPlayMap`. Spawned PIE widget instances should be removed with `WidgetService.remove_widget_from_pie(handle)` before stopping.
 - **Save before starting.** Dirty asset changes are NOT picked up by PIE unless saved/compiled. Compile (`BlueprintToolsets.BlueprintToolset.CompileBlueprint`) before launching PIE to test Blueprint changes; during PIE the editor refuses widget compiles ("Not supported during PIE").
 - **Don't leave PIE running between tasks.** Subsequent edits (recompiles, asset moves, hot reload) can fail or behave oddly while a PIE world is alive. Call `StopPIE` before returning control to the user.
@@ -803,12 +908,22 @@ unreal.PerformanceService.set_background_throttling(True)    # after
 
 - `StopPIE` then `StartPIE` back to back fails with "A play session is already running" unless the editor ticks between them. Await the `StopPIE` call, then wait (`await asyncio.sleep(0.1)` in a loop) until `get_game_world()` is None before starting again.
 - `EditorAssetLibrary.load_asset` returns None while PIE runs, and downstream calls then return 0/None instead of raising (a fake negative). Load assets before `StartPIE`, or find live objects with `ObjectIterator`. VibeUE's asset-writing service calls refuse during PIE ("PIE_ACTIVE: ... Stop PIE first"); put `vibeue.require_no_pie("what")` at the top of your own asset-writing scripts.
+- A walking `Character` does not touch its floor: CharacterMovement keeps the capsule 1.9-2.4 cm above it
+  (`MIN_FLOOR_DIST` / `MAX_FLOOR_DIST`, CharacterMovementComponent.cpp; a blank 5.9 host rested at 2.15 cm,
+  equal to `character_movement.get_editor_property("current_floor").floor_dist`). Judge "walks on X" by
+  `movement_mode` (`MOVE_WALKING`), `character_movement.get_movement_base_object()` (X's component) and forward
+  progress together, and compare heights with that gap, not with 0.
 - Match PIE worlds by their `/Game/<path>/UEDPIE_0_<Map>` (server/host) and `UEDPIE_1_` (client) object paths, not by name — roughly 100 stale `/Memory/UEDPIE_*` shells match by name. `vibeue.pie_worlds()` returns them keyed by role, and `UnrealEditorSubsystem.get_game_world()` gives the local one.
 - A two-client run is Standalone by default: both worlds read `ROLE_AUTHORITY`, so confirm `get_editor_property("role")` (or `vibeue.role(actor)`) before claiming a host/client result. Read and set the PIE net mode with `get_pie_settings`/`set_pie_settings` (dedicated server = PlayNetMode 2).
 - A Server RPC invoked from Python runs LOCALLY and is silently dropped; never Start/StopFire a client world's weapon from Python (it crashes the editor). Move a client pawn through its server copy; control rotation is client-owned.
 - `slomo 0.1` stretches a 2 s timer to 20 s of wall time so a transient state survives between calls; restore `slomo 1` after. PIE time restarts each run.
 - Never leave an automation test run queued before starting PIE — it wakes on PIE activity and tears the session down. That includes a run started with `AutomationTestToolset.RunTests`: `StopTests` it (and confirm with `GetTestStatus`) before you drive your own PIE session.
 - Don't hand-roll waits with `time.sleep()` or your own post-tick callback. Inside one script, loop on `await asyncio.sleep(0.1)` with a deadline. Across calls, `vibeue.wait_for(pred, timeout_s)` and `vibeue.wait_for_players(n)` poll between calls against a wall-clock deadline (PIE world time restarts each session), and `vibeue.cancel_all_waits()` purges their handles. `with vibeue.gate_session(clients=3, net_mode="ListenServer"):` turns background throttling off, sets the PIE settings and restores both afterwards. See the `vibeue` skill.
+- **Look trials: copy volume settings before editing them.** `volume.get_editor_property("settings")` (any
+  struct property) returns a view into the actor: setting a field on it changes the editor's PostProcessVolume,
+  also during PIE, the change stays after `StopPIE`, and the volume's package is not marked dirty, so nothing
+  shows it. Take `s = volume.get_editor_property("settings").copy()`, edit `s`, and give it to the PIE camera or
+  the PIE copy of the volume.
 - Script globals do NOT persist across `execute_python` calls (each call has a fresh namespace): repeat your imports in every script, keep state that must span calls in a module of your own (it must do nothing at import), and release PIE object references held there before `StopPIE`. Prefer one script with top-level `await` over state spread across calls.
 
 ## Reference pages

@@ -1,7 +1,7 @@
 ---
 name: viewport
 display_name: Viewport Control
-description: Control the Unreal Editor level viewport — viewport type, view mode, FOV, exposure, clip planes, layout, realtime and off-screen captures. VibeUE's ViewportService owns the setters for FOV/exposure/type/layout and the capture paths; camera transform, view-mode setting and viewport/FOV read-back are Epic's EditorAppToolset / SceneCaptureToolset. Use when the user asks to move the editor camera, change the view mode (Lit/Unlit/Wireframe), set FOV/exposure, switch viewport layout, or frame the level for a screenshot.
+description: Control the Unreal Editor level viewport — viewport type, view mode, FOV, exposure, clip planes, layout, realtime and off-screen captures. VibeUE's ViewportService owns the setters for FOV/exposure/type/layout/realtime (set_realtime also reports the override that decides it) and the capture paths; camera transform, view-mode setting and viewport/FOV read-back are Epic's EditorAppToolset / SceneCaptureToolset. Use when the user asks to move the editor camera, change the view mode (Lit/Unlit/Wireframe), set FOV/exposure, switch viewport layout, or frame the level for a screenshot.
 vibeue_classes:
   - ViewportService
 unreal_classes:
@@ -42,7 +42,7 @@ half the other lacks. The table in "What moved to the engine" says which is whic
 
 | Method | Description |
 |--------|-------------|
-| `get_viewport_info()` | Get full viewport state (type, camera, FOV, exposure, layout) |
+| `get_viewport_info()` | Get full viewport state (type, camera, FOV, exposure, layout, realtime and the override that decides it) |
 | `set_viewport_type(type)` | Switch perspective/orthographic views |
 | `get_view_mode()` | Get current rendering mode (**the setter is Epic's** — see below) |
 | `set_fov(degrees)` | Set field of view (5-170, default 90). ⚠️ PERSISTS into the user's editor settings (**the getter is Epic's** — see below) |
@@ -55,7 +55,7 @@ half the other lacks. The table in "What moved to the engine" says which is whic
 | `set_editor_window_state(state)` | `"restore"` / `"front"` / `"minimize"` / `"maximize"` the main editor window (JSON reply) |
 | `set_game_view(enable)` | Toggle Game View (hides editor icons) |
 | `set_allow_cinematic_control(allow)` | Allow Sequencer to control viewport camera |
-| `set_realtime(enable)` | Toggle realtime rendering |
+| `set_realtime(enable)` | Set the viewport's own (saved) realtime flag; returns `False` while another system's override keeps the viewport in the other state (see Realtime Mode) |
 | `set_camera_speed(speed)` | Set camera movement speed (1-8) |
 | `set_viewport_layout(name)` | Switch viewport layout (single, quad, etc.) |
 | `get_viewport_layout()` | Get current layout name |
@@ -77,15 +77,15 @@ Earlier moves still in force: `ViewportService` has no `set_camera_location` /
 (`GetCameraTransform` / `SetCameraTransform`, plus `FocusOnActors` to frame actors).
 
 `ViewportService` still owns: viewport type (set), view mode (get), FOV (set), clip planes,
-exposure, game view, cinematic control, realtime, camera speed, layout get/set, both capture paths,
-and the editor window state.
+exposure, game view, cinematic control, realtime (set, with the override that decides it), camera speed,
+layout get/set, both capture paths, and the editor window state.
 
 ## Critical Rules
 
-### 🛑 `set_exposure` and `set_fov` PERSIST — always snapshot and restore
+### 🛑 `set_exposure`, `set_fov` and `set_realtime` PERSIST — always snapshot and restore
 
-The editor saves the level viewport's FOV and exposure into `EditorPerProjectUserSettings.ini`.
-A script that calls `set_exposure` / `set_fov` and exits leaves the **user's** viewport that way —
+The editor saves the level viewport's FOV, exposure and realtime flag into `EditorPerProjectUserSettings.ini`.
+A script that calls `set_exposure` / `set_fov` / `set_realtime` and exits leaves the **user's** viewport that way —
 and it comes back on **every later launch**. A fixed EV100 tuned for a capture (say 12) on a dim
 map turns the Lit viewport black (only selection outlines and spline points stay visible); a
 capture FOV of 73.8 stays forever. Never change them without putting them back:
@@ -221,6 +221,27 @@ no reader):
 A mode set through the broader engine enum may read back as something outside this list — treat
 `get_view_mode()` as a label, not a round-trip guarantee.
 
+**Lumen and Virtual Shadow Map visualisations** (measured on UE 5.9.0 in a private `-RenderOffscreen`
+editor on a DX12 SM6 project with Lumen and Virtual Shadow Maps on, read through `capture_with_view`):
+
+- `r.Lumen.Visualize` takes the mode **number** listed in its help text, e.g. `3` Lumen Scene, `5`
+  Surface Cache Coverage, `0` off; a name (`r.Lumen.Visualize LumenScene`) sets it to 0. On its own it
+  turns the level viewport into that view while `get_view_mode()` still reads `lit`. It needs Lumen to
+  render: a project on SM5 (a blank project without RHI settings) drew a red engine warning line
+  instead, the same project on DX12 SM6 drew the visualisation. Put it back to `0` afterwards.
+- A Virtual Shadow Map view needs the `VisualizeVirtualShadowMap` view mode (it sets the show flag)
+  **and** an active visualisation mode. `r.Shadow.Virtual.Visualize <name>` (e.g. `mask`) sets that
+  mode. While the cvar is empty, or `none` / `off`, it selects nothing, and the mode falls back to the
+  viewport's own saved visualisation setting: `none` does not hide a saved mode. On the fresh viewport
+  tested (no saved mode), both were needed: the cvar without the view mode, and the view mode with the
+  cvar at `none`, each left the picture lit. Set the view mode with
+  `call_tool SetViewportViewMode {"viewMode": "VMI_VisualizeVirtualShadowMap"}`: the console command
+  `viewmode VisualizeVirtualShadowMap` sent through `unreal.SystemLibrary.execute_console_command` left
+  the level viewport in `lit`. Afterwards put both back: the view mode to the exact `EViewModeIndex` it
+  had (`get_view_mode()` is a label, and only `lit` maps one-to-one, onto `VMI_Lit`, so start from a Lit
+  viewport or note the mode yourself) and the cvar to its earlier value
+  (`unreal.SystemLibrary.get_console_variable_string_value("r.Shadow.Virtual.Visualize")`, often empty).
+
 ### ⚠️ Valid Layout Names for `set_viewport_layout`
 
 | Name | Layout |
@@ -255,6 +276,34 @@ removed), or `get_viewport_info().fov`, which still carries it.
 
 When `set_realtime(False)`, the viewport only repaints on interaction. All ViewportService methods force a redraw after changes, so this is transparent to Python callers — but be aware users won't see continuous animation/particles until realtime is re-enabled.
 
+**An override decides, not the flag.** `set_realtime` sets the viewport's own flag (the saved one,
+`realtime_base`). While a temporary realtime override is active, the most recent one decides
+`is_realtime` instead, and `set_realtime` removes none. It still writes the flag, so the new value
+takes effect by itself once the override goes. While an override disagrees with the request, it returns
+`False` and logs
+`SetRealtime: base flag set to true, but realtime override '<name>' keeps the viewport non-realtime`.
+An override that agrees with the request (`set_realtime(False)` under `Background Process`) returns `True`.
+`get_viewport_info()` names the override in `realtime_override_message` (`realtime_override` is `True`).
+`True` means the flag and the override agree with the request, not that frames are drawing: frames another
+system requested make `is_realtime` read `True` for a while after `set_realtime(False)`.
+
+```python
+import unreal
+if not unreal.ViewportService.set_realtime(True):
+    info = unreal.ViewportService.get_viewport_info()
+    print("still not realtime:", info.realtime_override_message)   # e.g. "Background Process"
+```
+
+Measured in a private `-RenderOffscreen` editor (UE 5.9.0):
+
+| Override (`realtime_override_message`) | Pushed by | Lift it with |
+|---|---|---|
+| `Background Process` (off) | the editor, every tick while it is unfocused and background throttling is on: an offscreen or unattended editor has it from the first call | `unreal.PerformanceService.set_background_throttling(False)`; gone on the next tick |
+| `Level Editor Subsystem Realtime Override` (off) | `LevelEditorSubsystem.editor_set_viewport_realtime(False, key)` | the same call with `True`, only while that override is there: with none, the engine logs an ensure (`No realtime override was found`) |
+| `Stats Display` (on) | a stat display (`stat fps`) | the same stat command again |
+
+PIE, Sequencer and some editor modes push overrides of their own (engine source); the same rule applies.
+
 > ⚠️ **Multi-pane read-back caveat:** `get_viewport_info().is_realtime` reflects the *active* pane.
 > In a multi-pane layout (e.g. `FourPanes2x2`) where the active pane isn't the primary, `set_realtime(True)`
 > can succeed yet `is_realtime` reads back `False`. Verify realtime in `OnePane` layout, or don't rely on
@@ -280,6 +329,44 @@ that agents have guessed and that do not exist: `CaptureScene`, `CaptureFromCame
 
 The same toolset records video: `RecordViewport`, `StartViewportRecording`, `StopViewportRecording`,
 `ListViewportRecordings`.
+
+#### Check a recording for dark edge bands (opt-in)
+
+A recording can come back with near-black rows along an edge on some frames, most often frame 0,
+while the tool reports success. `scripts/check_video_bands.py` reads every frame through `ffmpeg`
+(needs `ffmpeg` and `ffprobe` on PATH; stdlib Python otherwise) and lists them. Recordings land in
+`<Project>/Saved/Recordings/Viewport_*.mp4`; the tool returns that file as `/Saved/Recordings/...`
+(prefix the project folder). Run the check outside the editor:
+
+```bash
+python Plugins/VibeUE/scripts/check_video_bands.py C:/Proj/Saved/Recordings/Viewport_20260101-120000_abc.mp4
+```
+
+Or import it (`sys.path` must hold the plugin's `scripts/` folder):
+
+```python
+import check_video_bands
+report = check_video_bands.check_video_bands("C:/Proj/Saved/Recordings/Viewport_20260101-120000_abc.mp4")
+report["verdict"]       # "clean", "bands" or "inconclusive" (no frame bright enough to judge)
+report["band_frames"]   # [{"frame": 0, "bands": [{"side": "top", "rows": 14, "fraction": 0.0778}]}]
+```
+
+Frames are numbered from 0 and measured at 320x180: `rows` counts analysis lines in from that edge
+(columns for left/right), `fraction` is the approximate share of the height (width). A band must
+cover a whole analysis line to be found: about height/180 source rows (6 at 1080p) at the top or
+bottom, width/320 columns (6 at 1920 wide) at the sides. Not reported, on the frames bright enough
+to judge: a letterbox or pillarbox (equal bars on opposite edges on every judged frame, including
+frames where both bars read up to two lines deeper; a band past one bar, or further, still is)
+and frames dimmed by a fade (listed in `dark_frames`, not judged). A shot whose edge really is
+near-black (night sky) reads as a band, so look at the listed frames before re-recording.
+
+A file that decodes to a different number of frames than its container declares (`nb_frames`; an
+MP4 cut short after its index) is an error, not a verdict; containers without a declared count
+(MKV) are compared with their readable packets, which does not catch a cut at a packet boundary.
+Each `ffprobe`/`ffmpeg` run is killed after `--timeout` seconds (default 600). CLI exit codes:
+0 clean, 2 bands, 3 inconclusive, 64 unreadable, incomplete or timed-out video or bad arguments,
+69 `ffmpeg`/`ffprobe` not found. Thresholds are options (`--dark-level`, `--row-dark-fraction`,
+`--dim-ratio`, `--letterbox-tolerance`).
 
 ### 📸 Epic's `Capture` action: the PNG is not in the text
 
@@ -411,6 +498,52 @@ res = unreal.ViewportService.capture_scene(
 - For flat map labels, a `TextRenderActor` at rotation `(roll=0, pitch=90, yaw=90)` reads correctly in
   this north-up view.
 
+### Hand-built SceneCapture2D: show-only lists and scene depth
+
+`capture_scene` covers a lit picture. For a mask or a depth pass of chosen actors (cover, shade or
+height checks), build the `SceneCapture2D` yourself. Measured on UE 5.9.0 in a private
+`-RenderOffscreen` editor (a renderer is needed; `-nullrhi` cannot capture):
+
+- **`show_only_actors` cannot be set from Python**, not even on a spawned capture:
+  `set_editor_property("show_only_actors", [...])` raises `Property 'ShowOnlyActors' ... cannot be
+  edited on templates`. Call `cc.show_only_actor_components(actor)` per actor (it fills the component
+  list, so `show_only_actors` still reads `[]`) and `cc.clear_show_only_components()` to empty it.
+- **Set `primitive_render_mode` to `PRM_USE_SHOW_ONLY_LIST` yourself.** `show_only_actor_components`
+  switches the mode as a side effect, but only when it is given an actor: with an empty list nothing
+  switches it, the capture keeps rendering the whole scene, and "nothing listed" reads as the floor.
+- **Base colour** (`SCS_BASE_COLOR` into `RTF_RGBA8`) with that list draws the listed actors in flat
+  colour and everything else black, with alpha 0 on every pixel.
+- **Scene depth** (`SCS_SCENE_DEPTH` into `RTF_RGBA16F`) holds the distance along the view axis in cm
+  in R. Read it with `read_render_target_raw(world, rt, False)`: with the default normalisation
+  (`True`) an empty pass and a floor 1000 cm away both read 1.0. A pixel where nothing listed was hit
+  reads **65504** (the largest half-float), not 0, so an empty pass is all 65504.
+
+```python
+import asyncio
+import unreal
+# Inputs: location, rotation (unreal.Rotator(roll=0, pitch=-90, yaw=0) looks straight down), show = [actors]
+world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+cap = actors.spawn_actor_from_class(unreal.SceneCapture2D, location, rotation)
+try:
+    cc = cap.capture_component2d
+    cc.set_editor_property("capture_every_frame", False)
+    cc.set_editor_property("primitive_render_mode",       # explicit: an empty show list switches nothing
+                           unreal.SceneCapturePrimitiveRenderMode.PRM_USE_SHOW_ONLY_LIST)
+    for actor in show:              # not set_editor_property("show_only_actors", ...): Python cannot set it
+        cc.show_only_actor_components(actor)
+    rt = unreal.RenderingLibrary.create_render_target2d(
+        world, 256, 256, unreal.TextureRenderTargetFormat.RTF_RGBA16F)
+    cc.set_editor_property("texture_target", rt)
+    cc.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_SCENE_DEPTH)
+    cc.capture_scene()
+    await asyncio.sleep(0.3)        # let it render (execute_python allows a top-level await)
+    depth = [c.r for c in unreal.RenderingLibrary.read_render_target_raw(world, rt, False)]   # cm, raw
+finally:
+    actors.destroy_actor(cap)
+hit = [d for d in depth if d < 65504.0]   # 65504 = nothing listed was hit at that pixel
+```
+
 ---
 
 ## Workflows
@@ -454,7 +587,7 @@ unreal.ViewportService.set_viewport_layout("OnePane")
 
 ```python
 import unreal
-# ⚠️ FOV and exposure persist into the user's editor settings: snapshot first and call
+# ⚠️ FOV, exposure and realtime persist into the user's editor settings: snapshot first and call
 # unreal.ViewportService.restore_viewport_info(info) when the review is over.
 info = unreal.ViewportService.get_viewport_info()
 # Perspective with narrow FOV for minimal distortion
@@ -462,7 +595,7 @@ unreal.ViewportService.set_viewport_type("perspective")
 unreal.ViewportService.set_fov(60.0)
 unreal.ViewportService.set_game_view(True)
 unreal.ViewportService.set_exposure(True, 1.0)  # Fixed exposure
-unreal.ViewportService.set_realtime(True)
+unreal.ViewportService.set_realtime(True)  # False while an override keeps it off: see Realtime Mode
 ```
 
 ### Wireframe Debugging

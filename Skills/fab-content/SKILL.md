@@ -62,9 +62,29 @@ From a script the image is base64 in the result (`sheet["sheet"]["data"]`): pass
 file with your image viewer / file-reading tool. Then install the pick:
 
 ```python
+import vibeue
 opt = row["installOptions"][0]   # prefer assetFormat "unreal-engine"
+b = vibeue.fab_install_baseline()   # right before the install: dirty packages + a marker in this editor's log
 await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=row["listingId"], title=row["title"], **opt)
+out = await vibeue.wait_for_fab_install(row["listingId"], b, timeout_s=900, save=True)
+problems = {k: out[k] for k in ("save_error", "outside_roots", "missing_on_disk", "unsaved") if out[k]}
+assert out["status"] == "completed" and not problems, out
 ```
+
+`wait_for_fab_install` waits for the Fab plugin's own records for exactly that listing id: its registration
+(`Fab workflow registered for asset <id> (<n> in flight)`) after the baseline, then its end (`completed`,
+`cancelled`). Other statuses: `timeout`; `no_log` (no marker found before the deadline; no log selected);
+`log_replaced` (the log was replaced or truncated, or its marker record overwritten, during the wait). It then lists
+the packages that became dirty since the baseline and, with `save=True` after `completed` only, saves those inside
+`roots` (default `/Game/Fab`) through `safe_save_packages`. A package that a later save of the same pass dirties
+again (saving a Nanite static mesh sets the Nanite usage flag on its material instance) is saved again, in at most
+3 passes in all (`save_passes`). `saved_packages` lists only packages verified on disk and clean
+(`deleted_packages` the empty ones saved by deleting their file). Nothing it saw is left unsaved only
+when the status is `completed` and `save_error`, `outside_roots`, `missing_on_disk` and `unsaved` are all empty.
+Limits: it sees only packages that became dirty, so files an install writes straight to disk are not listed (an
+asset pack; the parent materials a Megascans import copies with autosave, `QuixelImportWorkflow.cpp`); do not
+edit assets while it waits, since anything dirtied meanwhile is counted as the install's; and it was tested with
+stand-in log records, not against a real Fab install.
 
 and once it has landed (see below) look at what came in:
 
@@ -87,6 +107,11 @@ s = unreal.FabPreviewService.pack_sheet("/Game/<PackRoot>/<Pack>", "StaticMesh,S
   straight into the project's `Content/<PackRoot>/` and is done when the log has
   `LogFab: Display: Scanning <N> assets for plugin dependencies...` followed by
   `LogFab: Display: Fab workflow completed for asset <listingId>` (35-100 s per pack of a few hundred MB here).
+- **"Completed" is not "saved" for imports.** A Megascans, glTF or FBX install is imported into
+  `/Game/Fab/...` and the same `Fab workflow completed` record comes right after the import, with the new
+  assets still UNSAVED in memory (source: `QuixelImportWorkflow.cpp`, `GenericImportWorkflow.cpp`): close the
+  editor without saving and they are gone, and the next session finds nothing. An asset pack's files are on
+  disk already. Use `vibeue.wait_for_fab_install(..., save=True)` above, or save the new packages yourself.
   Install one pack at a time: packs of one seller share folders (`<PackRoot>/Shared`) and later packs rewrite
   them. Do not load or open a pack's assets while another install of the same seller runs.
 - **Demo content is most of the bytes.** A typical vehicle pack was 597 MB on disk, 340 MB of it the demo
@@ -109,6 +134,32 @@ s = unreal.FabPreviewService.pack_sheet("/Game/<PackRoot>/<Pack>", "StaticMesh,S
   picture: look at the sheet.
 - Never press a "Missing plugins: Enable and restart" notification for a pack from an unattended agent; record
   it instead.
+
+## What installs, and what an install writes (UE 5.9.0)
+
+Checked offline in a blank project (no sign-in; each call refused before it reached Fab), and in the engine
+source where marked.
+
+- **Installable formats**: `unreal-engine`, `glb`, `gltf`, `fbx`, `converted-files`, `metahuman`; exact
+  lower case. Anything else is refused before a download, e.g. `texture-set` (Megascans surfaces and atlases) or
+  `GLTF`: "assetFormat must be unreal-engine, glb, gltf, fbx, converted-files or metahuman, ...". So an
+  agent cannot install a texture-only listing; that needs a person (the Fab tab or fab.com).
+- **Copy the install option from a search row.** `SearchFabMyLibrary` and `SearchFabListings` rows carry
+  `installOptions` (only the installable formats, with `engineVersion` / `distributionMethod`);
+  `GetFabListingDetails` has only the `assetFormats` codes (source: `FabToolsetJson.cpp`). Refused before any
+  download (source only, `FabToolset.cpp`; not run offline): `unreal-engine` without `engineVersion`, a
+  `fileId` with `unreal-engine`, a malformed `fileId` or one not belonging to this format.
+- **Call it through `call_tool`.** `unreal.FabToolset` has no Python method for the tools
+  (`install_fab_listing` does not exist): use `await call_tool("FabToolset.FabToolset.InstallFabListing", ...)`.
+- **Not in a commandlet.** A `--commandlet` run skips the Fab plugin's editor start-up (no Fab browser and no
+  sign-in set-up, source: `FabModule.cpp`; its log has no `LogFab: Plugin initialized`). The toolset is still
+  registered there and refuses bad arguments the same way, but search and install need a full editor with a
+  signed-in account.
+- **A Megascans import also saves parent materials** (source: `QuixelImportWorkflow.cpp`, not run here): when
+  `Content/Fab/Materials` does not exist, the import first copies Fab's parent materials there and saves them
+  (`AdvancedCopyPackages` with force-autosave), then records them in the Megascans settings config. The asset
+  itself goes to `/Game/Fab/Megascans/<type>/<name>_<id>/<tier>`. Check for `Content/Fab/Materials` before an
+  import that must write nothing else.
 
 ## Rules
 

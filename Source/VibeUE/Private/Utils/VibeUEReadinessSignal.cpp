@@ -13,12 +13,63 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "Containers/Ticker.h"
 #include "Misc/FileHelper.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogVibeUESignal, Log, All);
+
+namespace
+{
+	// Process state behind mapOpenedSinceStart and editorInitialized; set and read on the game thread.
+	bool bReadinessMapOpenedSinceStart = false;
+	bool bReadinessEditorInitialized = false;
+	// Last currentMap written by a successful Publish(), so PostSaveWorld republishes only on package rename.
+	FString LastPublishedCurrentMap;
+	bool bHasPublishedCurrentMap = false;
+	// One pending next-tick re-read of the editor world after a save; Remove() cancels it.
+	FTSTicker::FDelegateHandle PendingMapReconcileHandle;
+}
+
+void FVibeUEReadinessSignal::NoteMapOpened()
+{
+	check(IsInGameThread());
+	bReadinessMapOpenedSinceStart = true;
+}
+
+void FVibeUEReadinessSignal::NoteEditorInitialized()
+{
+	check(IsInGameThread());
+	bReadinessEditorInitialized = true;
+}
+
+void FVibeUEReadinessSignal::PublishIfCurrentMapChanged()
+{
+	check(IsInGameThread());
+	if (!bHasPublishedCurrentMap || GetCurrentMapPackageName() != LastPublishedCurrentMap)
+	{
+		Publish();
+	}
+}
+
+void FVibeUEReadinessSignal::SchedulePublishIfCurrentMapChanged()
+{
+	check(IsInGameThread());
+	if (PendingMapReconcileHandle.IsValid())
+	{
+		return;
+	}
+	// The core ticker runs from FEngineLoop::Tick, never inside the synchronous save that scheduled this.
+	PendingMapReconcileHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float)
+	{
+		PendingMapReconcileHandle.Reset();
+		PublishIfCurrentMapChanged();
+		return false;
+	}));
+}
 
 FString FVibeUEReadinessSignal::GetSignalPathForPid(uint32 ProcessId)
 {
@@ -64,7 +115,8 @@ FString FVibeUEReadinessSignal::GetCurrentMapPackageName()
 }
 
 FString FVibeUEReadinessSignal::BuildSignalJson(uint32 ProcessId, const FDateTime& SessionStartUtc, const FDateTime& CreatedUtc,
-	const FString& CurrentMap, uint32 McpPort, bool bMcpListening)
+	const FString& CurrentMap, uint32 McpPort, bool bMcpListening, bool bMapOpenedSinceStart,
+	bool bEditorInitialized)
 {
 	const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetStringField(TEXT("signal"), TEXT("toolsets-registered"));
@@ -75,6 +127,10 @@ FString FVibeUEReadinessSignal::BuildSignalJson(uint32 ProcessId, const FDateTim
 	Root->SetStringField(TEXT("sessionStartUtc"), SessionStartUtc.ToIso8601());
 	Root->SetStringField(TEXT("pluginVersion"), FVibeUEPaths::GetPluginVersionName());
 	Root->SetStringField(TEXT("currentMap"), CurrentMap);
+	// A /Temp/ package was never saved: the start-up world (/Temp/Untitled_N), a new level or a template copy.
+	Root->SetBoolField(TEXT("currentMapIsTemp"), FPackageName::IsTempPackage(CurrentMap));
+	Root->SetBoolField(TEXT("mapOpenedSinceStart"), bMapOpenedSinceStart);
+	Root->SetBoolField(TEXT("editorInitialized"), bEditorInitialized);
 	// MCP endpoint status (issue B6): port and whether this process's MCP module reports it listening.
 	Root->SetNumberField(TEXT("mcpPort"), static_cast<double>(McpPort));
 	Root->SetBoolField(TEXT("mcpListening"), bMcpListening);
@@ -84,6 +140,12 @@ FString FVibeUEReadinessSignal::BuildSignalJson(uint32 ProcessId, const FDateTim
 	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Payload);
 	FJsonSerializer::Serialize(Root, Writer);
 	return Payload;
+}
+
+FString FVibeUEReadinessSignal::BuildSignalJson(uint32 ProcessId, const FDateTime& SessionStartUtc,
+	const FDateTime& CreatedUtc, const FString& CurrentMap, uint32 McpPort, bool bMcpListening)
+{
+	return BuildSignalJson(ProcessId, SessionStartUtc, CreatedUtc, CurrentMap, McpPort, bMcpListening, false, false);
 }
 
 bool FVibeUEReadinessSignal::Publish()
@@ -107,9 +169,13 @@ bool FVibeUEReadinessSignal::Publish()
 	bool bMcpListening = false;
 	FVibeUEMcpStatus::Query(McpPort, bMcpListening);
 
-	const FString Payload = BuildSignalJson(ProcessId, GetSessionStartUtc(), FDateTime::UtcNow(), GetCurrentMapPackageName(), McpPort, bMcpListening);
+	const FString CurrentMap = GetCurrentMapPackageName();
+	const FString Payload = BuildSignalJson(ProcessId, GetSessionStartUtc(), FDateTime::UtcNow(), CurrentMap, McpPort,
+		bMcpListening, bReadinessMapOpenedSinceStart, bReadinessEditorInitialized);
+	const bool bCurrentMapIsTemp = FPackageName::IsTempPackage(CurrentMap);
 
-	// Write-then-move: an agent watching for the create event must never read a partial file.
+	// Write-then-move: prevents a watcher from seeing a partial file. IFileManager::Move deletes an existing
+	// destination before moving, so a republish can briefly leave the file absent (not atomic replacement).
 	if (!FFileHelper::SaveStringToFile(Payload, *TempPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 	{
 		UE_LOG(LogVibeUESignal, Error, TEXT("VibeUE: failed to stage readiness signal: %s"), *TempPath);
@@ -120,11 +186,20 @@ bool FVibeUEReadinessSignal::Publish()
 	if (!FileManager.Move(*SignalPath, *TempPath, /*Replace=*/true, /*EvenIfReadOnly=*/true))
 	{
 		UE_LOG(LogVibeUESignal, Error, TEXT("VibeUE: failed to publish readiness signal: %s"), *SignalPath);
-		FileManager.Delete(*TempPath, /*RequireExists=*/false, /*EvenReadOnly=*/true, /*Quiet=*/true);
+		FileManager.Delete(*TempPath, /*RequireExists=*/false, /*EvenIfReadOnly=*/true, /*Quiet=*/true);
 		return false;
 	}
 
-	UE_LOG(LogVibeUESignal, Display, TEXT("VibeUE: readiness signal published: %s"), *SignalPath);
+	LastPublishedCurrentMap = CurrentMap;
+	bHasPublishedCurrentMap = true;
+
+	// The map state is logged too, so the start-up sequence of publishes can be read back from the log.
+	UE_LOG(LogVibeUESignal, Display,
+		TEXT("VibeUE: readiness signal published: %s currentMap=%s currentMapIsTemp=%s mapOpenedSinceStart=%s ")
+		TEXT("editorInitialized=%s"),
+		*SignalPath, *CurrentMap, bCurrentMapIsTemp ? TEXT("true") : TEXT("false"),
+		bReadinessMapOpenedSinceStart ? TEXT("true") : TEXT("false"),
+		bReadinessEditorInitialized ? TEXT("true") : TEXT("false"));
 
 	// Cross-check MCP status now that the signal is on disk. During startup the listener has usually
 	// not bound yet, so this opens a bounded grace window that republishes the signal (flipping
@@ -144,6 +219,13 @@ void FVibeUEReadinessSignal::Remove()
 	if (IsInGameThread())
 	{
 		FVibeUEMcpStatus::CancelStartupGraceTicker();
+		if (PendingMapReconcileHandle.IsValid())
+		{
+			FTSTicker::RemoveTicker(PendingMapReconcileHandle);
+			PendingMapReconcileHandle.Reset();
+		}
+		LastPublishedCurrentMap.Empty();
+		bHasPublishedCurrentMap = false;
 	}
 
 	IFileManager& FileManager = IFileManager::Get();

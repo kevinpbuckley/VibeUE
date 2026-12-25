@@ -19,7 +19,7 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | [AnimGraphService](AnimGraphService.md) | `VibeUE.AnimGraphService` | 6 | 6 | Animation Blueprint checks that the engine's own tools do not give. |
 | [AnimMontageService](AnimMontageService.md) | `VibeUE.AnimMontageService` | 55 | 54 | Animation Montage service exposed directly to Python. |
 | [AnimSequenceService](AnimSequenceService.md) | `VibeUE.AnimSequenceService` | 76 | 76 | Animation Sequence service exposed directly to Python. |
-| [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 10 | 7 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
+| [AssetDiscoveryService](AssetDiscoveryService.md) | `VibeUE.AssetDiscoveryService` | 11 | 7 | Asset Service - reimport, texture export, any-format import, and a dialog-free delete. |
 | [BehaviorTreeService](BehaviorTreeService.md) | `VibeUE.BehaviorTreeService` | 1 | 1 | Behavior Tree Service - one repair capability the engine does not provide. |
 | [BlackboardService](BlackboardService.md) | `VibeUE.BlackboardService` | 1 | 1 | One read on Blackboard (UBlackboardData) assets that the engine's tools do not give: which Behavior Tree nodes are bound to a key. |
 | [BlueprintService](BlueprintService.md) | `VibeUE.BlueprintService` | 19 | 19 | Blueprint Service - Timelines, macro graphs, a layout audit and an editor refresh. |
@@ -43,7 +43,7 @@ tool, and its notes. In a live editor `get_symbol` / `search_symbols` show the s
 | [SoundCueService](SoundCueService.md) | `VibeUE.SoundCueService` | 26 | 26 | SoundCue authoring service exposed directly to Python. |
 | [StateTreeService](StateTreeService.md) | `VibeUE.StateTreeService` | 45 | 45 | StateTree Service - the 45 tools the engine's StateTree surface cannot reach. |
 | [TransactionService](TransactionService.md) | `VibeUE.TransactionService` | 9 | 8 | Transaction Service - stepping and clearing the editor's undo buffer (issue #469). |
-| [UVMappingService](UVMappingService.md) | `VibeUE.UVMappingService` | 22 | 22 | UV mapping service exposed directly to Python. |
+| [UVMappingService](UVMappingService.md) | `VibeUE.UVMappingService` | 23 | 23 | UV mapping service exposed directly to Python. |
 | [ViewportService](ViewportService.md) | `VibeUE.ViewportService` | 18 | 18 | Viewport Service - the level-viewport writes and the off-screen capture the engine lacks. |
 | [WidgetService](WidgetService.md) | `VibeUE.WidgetService` | 4 | 4 | Widget Service - the four Widget Blueprint operations the engine's toolsets cannot do. |
 | [WorkflowService](WorkflowService.md) | `VibeUE.WorkflowService` | 1 | 1 | High-level, evidence-producing workflows built from VibeUE's lower-level editor primitives. |

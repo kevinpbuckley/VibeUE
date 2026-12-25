@@ -188,8 +188,18 @@ result = unreal.LandscapeService.create_landscape(
     the area asked for loaded, or every proxy for the whole landscape (`radius <= 0`; both X bounds 0).
   - `find_flat_areas` always needs every proxy: an empty list otherwise, which looks like "none found".
 - **`resize_landscape` needs every proxy loaded too**, and fails without changing anything otherwise. It
-  keeps a streaming landscape split into proxies, with grid cells of about the same size (and a landscape
-  that was never split stays one actor).
+  keeps a streaming landscape split into proxies (and a landscape that was never split stays one actor),
+  with grid cells of about the same size where it can: best effort, at least 1 and at most 16 components
+  per proxy per axis (up to 256 per proxy, the editor's limit). A smaller component size that would need
+  more gets 16 and smaller cells; the log warns `World Partition grid clamped` with both values.
+- **Load proxies outside the undo transaction of an edit** (a precaution; the failing sequence is not
+  verified). Do not open one `unreal.ScopedEditorTransaction` around both `load_actors` / `unload_actors`
+  and an edit or mesh rebuild, then undo it. `ULandscapeInfo::IsRegistered` (`Landscape.cpp`) checks that
+  a proxy whose registered flag is set is in the landscape info's streaming-proxy list, and a failed check
+  takes the editor down. The engine's comment there says undo transacts the landscape actor and
+  streaming-proxy pointers while other landscape info data (the XY maps) is not transacted. The flag is a
+  plain field (`LandscapeProxy.h`), the list a `UPROPERTY` (`LandscapeInfo.h`). Load first, then open the
+  transaction for the edit.
 - **`get_landscape_info`**: `resolution_x/y` cover the whole landscape, unloaded proxies included (an unloaded
   proxy counts as its full grid cell, so a landscape with part-filled edge cells reads a little large);
   `num_components` counts the loaded components, and `unloaded_proxy_count` says how many proxies are not

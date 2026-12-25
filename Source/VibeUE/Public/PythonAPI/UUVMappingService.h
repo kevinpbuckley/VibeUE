@@ -225,6 +225,9 @@ struct FUVLightmapSettings
  * Existence:
  * - mesh_has_uv_channel        : Quick check before reading or writing
  *
+ * Skeletal meshes:
+ * - pack_vertex_colors_to_uvs  : Copy vertex colours into UV channels (Nanite skeletal meshes drop colours)
+ *
  * Python usage:
  *   import unreal
  *
@@ -615,13 +618,61 @@ public:
 	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "VibeUE|UVMapping|Exists")
 	static bool MeshHasUVChannel(const FString& MeshPath, int32 LODIndex, int32 ChannelIndex);
 
+	// =================================================================
+	// Skeletal meshes
+	// =================================================================
+
+	/**
+	 * Copy a skeletal mesh's vertex colours into UV channels, for materials on a Nanite skeletal mesh.
+	 *
+	 * UE 5.9 builds Nanite skeletal meshes without vertex colours (the VertexColor node reads white) but keeps
+	 * every UV channel. This writes each vertex instance's colour into the mesh description: red and green into
+	 * RedGreenChannel (U = R, V = G), blue and alpha into BlueAlphaChannel (U = B, V = A). A material then reads
+	 * TexCoord[RedGreenChannel] and TexCoord[BlueAlphaChannel] instead of VertexColor. The values are the 8-bit
+	 * colours the non-Nanite build stores and the VertexColor node reads: rounded to bytes without sRGB
+	 * conversion, then byte / 255.
+	 *
+	 * The whole request is checked before anything changes; a refusal leaves the mesh untouched. A target
+	 * channel the LOD already has is refused unless bOverwrite is true. Missing channels below a target are
+	 * created and filled with zeros (listed in Message). If every triangle corner of a LOD is opaque black
+	 * (0, 0, 0, 1), UE treats that LOD as having no vertex colours and builds white, so white (1, 1, 1, 1) is
+	 * packed for that LOD and listed in Message. Skeletal meshes keep at most 4 UV channels
+	 * (MAX_TEXCOORDS), so channels are 0-3. Must be called on the game thread; finishes pending compilation
+	 * for the mesh and its dependent assets (blocking the game thread until done) before reading or writing
+	 * mesh descriptions. Opens an undo transaction only after preflight passes. Calls PostEditChange() to
+	 * trigger a rebuild (does not promise synchronous completion) and marks the package dirty; does not save.
+	 * On a partial commit failure, earlier committed LODs stay written, the failing LOD's in-memory mesh
+	 * description has already been modified, the package may be dirty, and there is no rollback.
+	 * A reimport replaces the mesh description, so pack again after every reimport.
+	 * Maps to action="pack_vertex_colors_to_uvs".
+	 *
+	 * @param MeshPath - SkeletalMesh asset path.
+	 * @param LODIndex - LOD to write, or -1 for every editable LOD (LODs with reduction active from an earlier
+	 *                   LOD are rebuilt from it and skipped, even if they retain a mesh description or are not
+	 *                   reduced yet; LODs without a mesh description are skipped separately).
+	 * @param RedGreenChannel - UV channel for red (U) and green (V), 0-3, or -1 to skip.
+	 * @param BlueAlphaChannel - UV channel for blue (U) and alpha (V), 0-3, or -1 to skip.
+	 * @param bOverwrite - Replace target channels that already exist.
+	 * @return Result; Message lists the LODs and channels written, created, replaced, packed white for
+	 *         all-opaque-black LODs, and skipped.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "VibeUE|UVMapping", meta = (AICallable,
+		DisplayName = "Pack Vertex Colors To UVs",
+		ScriptName = "pack_vertex_colors_to_uvs;pack_vertex_colors_to_u_vs"))
+	static FUVMappingResult PackVertexColorsToUVs(
+		const FString& MeshPath,
+		int32 LODIndex,
+		int32 RedGreenChannel,
+		int32 BlueAlphaChannel,
+		bool bOverwrite = false);
+
 private:
 	// Asset loading helpers
 	static class UStaticMesh* LoadStaticMeshAsset(const FString& MeshPath);
 	static class USkeletalMesh* LoadSkeletalMeshAsset(const FString& MeshPath);
 	static bool IsStaticMeshPath(const FString& MeshPath);
 
-	// MeshDescription helpers (StaticMesh only; SkeletalMesh edits go through LODModels directly)
+	// MeshDescription helpers (StaticMesh only; PackVertexColorsToUVs uses SkeletalMesh mesh descriptions directly)
 	static struct FMeshDescription* GetStaticMeshDescription(class UStaticMesh* Mesh, int32 LODIndex);
 	static void CommitStaticMeshDescription(class UStaticMesh* Mesh, int32 LODIndex);
 

@@ -75,6 +75,11 @@ Also provides (agent helpers for PIE, async tools, and asset GC):
   checked: refuses (writing nothing) a package outside roots, one already dirty in `before`, or one whose
   save would also write a package not listed (external actors, map build data; asked of the engine through
   PythonTools.get_package_save_info); names what was saved when a later save fails.
+- fab_install_baseline() / wait_for_fab_install(listing_id, baseline, save=False) — opt-in: wait for the Fab
+  plugin's own registration and end-of-install log records for one listing id, then report the packages that
+  became dirty since the baseline (a Megascans / glTF / FBX import finishes UNSAVED and is gone after a restart)
+  and, with save=True, save just those inside `roots` through safe_save_packages; reports only what it verified
+  on disk and clean.
 - viewport_state() / gate_session() — context managers that restore the viewport camera, FOV and
   exposure, and the background-throttling and PIE net-mode settings (gate_session also has
   enter()/exit() for a gate that spans several calls).
@@ -96,9 +101,11 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import time
+import zlib
 from typing import Any, Callable, Optional
 
 import unreal
@@ -934,6 +941,8 @@ def safe_new_level(level_path, *, template=None, partitioned=False, discard_temp
 #
 # A job shares the game thread with the editor: it runs only while it awaits. Give a long loop an
 # `await asyncio.sleep(0)` per step, or the editor (and every MCP call) waits for the step to finish.
+# That yields to the loop, not for one frame: the engine resumes ready tasks several times per tick (UE 5.9:
+# 1-4 asyncio.sleep(0) resumes per core-ticker tick), so several steps can share one frame.
 
 _JOB_LOG_KEPT = 50
 _JOB_FINISHED_KEPT = 50
@@ -1176,7 +1185,7 @@ def start_job(work, key: Optional[str] = None, *, description: str = "", replace
             for i, path in enumerate(paths):
                 ...                                    # one step of real work
                 job.report(i / len(paths), path)       # progress, message
-                await asyncio.sleep(0)                 # let the editor tick between steps
+                await asyncio.sleep(0)                 # yield (not one frame: see below)
             return {"rebuilt": len(paths)}
         vibeue.start_job(rebuild, "rebuild-materials")
         # ... any later call:
@@ -1189,7 +1198,8 @@ def start_job(work, key: Optional[str] = None, *, description: str = "", replace
     digest of the exact key (so "bake pass" and "bake_pass" never share a record). The result is kept as a JSON-ready copy (objects as paths),
     so a finished job never pins Unreal objects. Inside the work, job_progress() / current_job() reach
     the job without a parameter. A job runs only while it awaits: give long loops an
-    `await asyncio.sleep(0)` per step. Never time.sleep in a job.
+    `await asyncio.sleep(0)` per step. Never time.sleep in a job. A step is not a frame: the engine resumes a
+    job several times per tick, so pace once-per-frame work with unreal.register_ticker_callback.
     """
     reg = _job_registry()
     if key is None:
@@ -1382,6 +1392,27 @@ def report_path() -> str:
     return os.path.normpath(os.path.join(saved, "VibeUE", "Reports", "report.json"))
 
 
+def _retry_while_locked(func, *args, check=None):
+    """func(*args), retried for up to 2 s on PermissionError: on Windows a program that has a file open without
+    FILE_SHARE_DELETE (a viewer, a virus scanner) blocks a rename onto or of it for a moment. check(), when given,
+    runs right before every attempt (a capture's stage folder is rechecked each time) and its error is not retried."""
+    for attempt in range(40):
+        try:
+            if check is not None:
+                check()
+            return func(*args)
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
+
+
+def _replace_file(source, target, check=None) -> None:
+    """os.replace(source, target), retried while a reader holds target open (_retry_while_locked; check() before
+    every attempt)."""
+    _retry_while_locked(os.replace, source, target, check=check)
+
+
 def report(obj, path: Optional[str] = None) -> str:
     """Write obj as JSON for whoever runs this script, atomically, and return the file's path.
 
@@ -1403,16 +1434,7 @@ def report(obj, path: Optional[str] = None) -> str:
         json.dump(_json_safe(obj), handle, indent=1)
         handle.flush()
         os.fsync(handle.fileno())
-    # A reader that has the old report open without FILE_SHARE_DELETE blocks the rename on Windows for a
-    # moment; retry briefly instead of failing the script.
-    for attempt in range(40):
-        try:
-            os.replace(temp, target)
-            return target
-        except PermissionError:
-            if attempt == 39:
-                raise
-            time.sleep(0.05)
+    _replace_file(temp, target)
     return target
 
 
@@ -1485,7 +1507,7 @@ def quit_editor(*, discard: bool = False, delay_s: float = 0.5, expected_pid: Op
 
 async def capture_scene_warm(location, rotation, path: str, width: int = 1280, height: int = 720, *,
                              fov: float = 90.0, warmup_frames: int = 16, ev100: Optional[float] = None,
-                             timeout_s: float = 30.0, world=None) -> dict:
+                             timeout_s: float = 30.0, world=None, overwrite: bool = True) -> dict:
     """A scene capture of the editor world that has rendered warmup_frames frames before the shot.
 
     A one-shot capture (ViewportService.capture_scene, SceneCaptureToolset.Capture) renders one frame
@@ -1497,59 +1519,74 @@ async def capture_scene_warm(location, rotation, path: str, width: int = 1280, h
     automatic one, with capture_scene's meaning: the exposure target in EV100, so HIGHER is DARKER and
     negative brightens, about one stop per unit (a daylit scene: about -5).
 
+    A file already at path is replaced only when the whole call has succeeded: the image is a complete PNG of
+    width x height, the render target was read back, and the actor was removed (destroy_actor returned True; it
+    returns False while PIE runs). Otherwise RuntimeError, and the file at path is as it was. A path that names a
+    folder (it ends in a separator, or a folder is there) is refused with IsADirectoryError. overwrite=False refuses
+    with FileExistsError, before anything is spawned or written, when path exists.
+
     Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
     sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
     """
+    _check_target(path, "capture_scene_warm")       # before ".png" is added: "shots/" stays a folder
+    path = os.path.normpath(os.path.abspath(path if path.lower().endswith(".png") else path + ".png"))
+    stage = _ImageStage([path], overwrite, "capture_scene_warm")    # overwrite=False: refuses an existing file
     world = world or unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
     if world is None:
         raise RuntimeError("capture_scene_warm: no editor world")
-    path = os.path.normpath(os.path.abspath(path if path.lower().endswith(".png") else path + ".png"))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     t0 = time.monotonic()
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     actor = actors.spawn_actor_from_class(unreal.SceneCapture2D, location, rotation, True)
     if actor is None:
         raise RuntimeError("capture_scene_warm: could not spawn a SceneCapture2D")
-    try:
-        target = unreal.RenderingLibrary.create_render_target2d(
-            world, int(width), int(height), unreal.TextureRenderTargetFormat.RTF_RGBA8)
-        comp = actor.capture_component2d
-        comp.set_editor_property("texture_target", target)
-        comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-        comp.set_editor_property("fov_angle", float(fov))
-        comp.set_editor_property("always_persist_rendering_state", True)
-        comp.set_editor_property("capture_every_frame", True)
-        if ev100 is not None:
-            settings = comp.get_editor_property("post_process_settings")
-            settings.set_editor_property("override_auto_exposure_method", True)
-            settings.set_editor_property("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL)
-            settings.set_editor_property("override_auto_exposure_apply_physical_camera_exposure", True)
-            settings.set_editor_property("auto_exposure_apply_physical_camera_exposure", False)
-            settings.set_editor_property("override_auto_exposure_bias", True)
-            # The engine's bias is a compensation of pow(2, bias): positive brightens. ev100 is a target,
-            # where higher is darker, so it is negated. (It was passed as it was until capture_scene got a
-            # view state: ev100=-4 then gave a black frame here, mean luma 0.1, and +4 a lit one, 65.)
-            settings.set_editor_property("auto_exposure_bias", -float(ev100))
-            comp.set_editor_property("post_process_settings", settings)
-        start = unreal.SystemLibrary.get_frame_count()
-        deadline = time.monotonic() + float(timeout_s)
-        while unreal.SystemLibrary.get_frame_count() - start < max(1, int(warmup_frames)):
-            if time.monotonic() > deadline:
-                raise RuntimeError("capture_scene_warm: only {} of {} frames in {} s".format(
-                    unreal.SystemLibrary.get_frame_count() - start, warmup_frames, timeout_s))
-            await asyncio.sleep(0.01)
-        frames = unreal.SystemLibrary.get_frame_count() - start
-        comp.set_editor_property("capture_every_frame", False)
-        comp.capture_scene()
-        unreal.RenderingLibrary.export_render_target(world, target, os.path.dirname(path), os.path.basename(path))
-        mean = None
-        samples = unreal.RenderingLibrary.read_render_target(world, target, False)
-        if samples:
+    with stage:
+        try:
+            target = unreal.RenderingLibrary.create_render_target2d(
+                world, int(width), int(height), unreal.TextureRenderTargetFormat.RTF_RGBA8)
+            comp = actor.capture_component2d
+            comp.set_editor_property("texture_target", target)
+            comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
+            comp.set_editor_property("fov_angle", float(fov))
+            comp.set_editor_property("always_persist_rendering_state", True)
+            comp.set_editor_property("capture_every_frame", True)
+            if ev100 is not None:
+                settings = comp.get_editor_property("post_process_settings")
+                settings.set_editor_property("override_auto_exposure_method", True)
+                settings.set_editor_property("auto_exposure_method", unreal.AutoExposureMethod.AEM_MANUAL)
+                settings.set_editor_property("override_auto_exposure_apply_physical_camera_exposure", True)
+                settings.set_editor_property("auto_exposure_apply_physical_camera_exposure", False)
+                settings.set_editor_property("override_auto_exposure_bias", True)
+                # The engine's bias is a compensation of pow(2, bias): positive brightens. ev100 is a target,
+                # where higher is darker, so it is negated. (It was passed as it was until capture_scene got a
+                # view state: ev100=-4 then gave a black frame here, mean luma 0.1, and +4 a lit one, 65.)
+                settings.set_editor_property("auto_exposure_bias", -float(ev100))
+                comp.set_editor_property("post_process_settings", settings)
+            start = unreal.SystemLibrary.get_frame_count()
+            deadline = time.monotonic() + float(timeout_s)
+            while unreal.SystemLibrary.get_frame_count() - start < max(1, int(warmup_frames)):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("capture_scene_warm: only {} of {} frames in {} s".format(
+                        unreal.SystemLibrary.get_frame_count() - start, warmup_frames, timeout_s))
+                await asyncio.sleep(0.01)
+            frames = unreal.SystemLibrary.get_frame_count() - start
+            comp.set_editor_property("capture_every_frame", False)
+            comp.capture_scene()
+            slot = stage.slot(path)
+            unreal.RenderingLibrary.export_render_target(world, target, os.path.dirname(slot), os.path.basename(slot))
+            stage.freeze(path, (width, height))
+            samples = unreal.RenderingLibrary.read_render_target(world, target, False)
+            if not samples:     # ReadRenderTarget returns false (None here) for a format it cannot read
+                raise RuntimeError("capture_scene_warm: the render target could not be read back ({!r}); {} was left "
+                                   "as it was".format(samples, path))
             step = max(1, len(samples) // 4096)
             picked = [samples[i] for i in range(0, len(samples), step)]   # unreal.Array slices take no step
             mean = round(sum(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b for c in picked) / len(picked), 2)
-    finally:
-        actors.destroy_actor(actor)
+        finally:
+            removed = actors.destroy_actor(actor)
+        if not removed:         # DestroyActors returns false while PIE runs or when the world refuses to delete it
+            raise RuntimeError("capture_scene_warm: the capture actor could not be removed (destroy_actor returned "
+                               "{!r}); {} was left as it was".format(removed, path))
+        stage.publish()
     return {"path": path, "width": int(width), "height": int(height), "frames": int(frames),
             "seconds": round(time.monotonic() - t0, 2), "mean_luma": mean}
 
@@ -3073,6 +3110,346 @@ def safe_save_packages(packages, *, roots, before) -> dict:
     return result
 
 
+# --- Fab installs ------------------------------------------------------------------------------
+
+# UE 5.9 Fab plugin, FabActiveWorkflowRegistry.cpp:
+#   TryAddWorkflow (:59):         FAB_LOG("Fab workflow registered for asset %s (%d in flight)", *AssetId, Num)
+#   HandleWorkflowFinished (:30): FAB_LOG("Fab workflow %s for asset %s", bCancelled ? "cancelled" : "completed", ...)
+# FAB_LOG is UE_LOG(LogFab, Display, ...) (FabLog.h), so the records read "LogFab: Display: Fab workflow ...". The
+# registry is private to the plugin (no FAB_API), so these records are the only signal a script can read.
+_FAB_LOG_PREFIX = "LogFab: Display: "
+_FAB_REGISTERED = re.compile(r"Fab workflow registered for asset (.+) \(\d+ in flight\)")
+_FAB_END = re.compile(r"Fab workflow (completed|cancelled) for asset (.+)")
+_LOG_STAMP = re.compile(r"\[[^\]\r\n]*\]\[[ \d]*\]")            # "[2026.12.20-10.00.00:123][ 42]"
+_LOG_ARG = re.compile(r'(?<![A-Za-z0-9])(?:abslog|log|logfilename)=(?:"([^"]+)"|(\S+))', re.I)
+_FAB_READ_CAP = 4 * 1024 * 1024        # bytes read from one log file per poll
+
+
+def _log_records(data: bytes):
+    """(line, end offset) of each complete line of `data`, decoded; the incomplete tail is left out."""
+    start = 0
+    while True:
+        end = data.find(b"\n", start)
+        if end < 0:
+            return
+        yield data[start:end].decode("utf-8", "replace").rstrip("\r").lstrip("\ufeff"), end + 1
+        start = end + 1
+
+
+def _record_body(line: str, stamped: bool):
+    """The record without its time stamp; None for a line that is no record (no stamp when the log has them: a
+    later line of a multi-line message)."""
+    m = _LOG_STAMP.match(line)
+    if m:
+        return line[m.end():]
+    return None if stamped else line
+
+
+def _fab_find_marker(data: bytes, marker: str):
+    """((start of the marker's record, offset just past it, whether it is stamped) or None, bytes of complete lines
+    read). An incomplete last line is not consumed."""
+    start = 0
+    for line, end in _log_records(data):
+        m = _LOG_STAMP.match(line)
+        if (line[m.end():] if m else line) == "LogPython: " + marker:
+            return (start, end, bool(m)), end
+        start = end
+    return None, start
+
+
+def _fab_scan(data: bytes, listing_id: str, stamped: bool, registered: bool, prefix: str = None):
+    """("completed" / "cancelled" / None, bytes consumed, registered) over the complete lines of `data`.
+
+    The end record of exactly `listing_id` counts only after that id's own registration record (`registered`
+    carries it across reads): an end record with no registration after the baseline belongs to an earlier install.
+    Other ids, other categories or verbosities, and unstamped lines in a stamped log are not records. An incomplete
+    last line is not consumed: read it again with what follows.
+    """
+    prefix = _FAB_LOG_PREFIX if prefix is None else prefix
+    consumed = 0
+    for line, end in _log_records(data):
+        consumed = end
+        body = _record_body(line, stamped)
+        if body is None or not body.startswith(prefix):
+            continue
+        body = body[len(prefix):]
+        if not registered:
+            m = _FAB_REGISTERED.fullmatch(body)
+            registered = bool(m and m.group(1) == listing_id)
+            continue
+        m = _FAB_END.fullmatch(body)
+        if m and m.group(2) == listing_id:
+            return m.group(1), consumed, True
+    return None, consumed, registered
+
+
+def _log_candidates() -> list:
+    """Files this editor may be logging to: -abslog= / -log= / -logfilename= of its command line, and every *.log
+    in the project's log folder (a second editor of a project writes <Project>_2.log, OutputDeviceFile.cpp)."""
+    log_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_log_dir())
+    paths = []
+    for m in _LOG_ARG.finditer(unreal.SystemLibrary.get_command_line() or ""):
+        value = m.group(1) or m.group(2)
+        paths.append(value if os.path.isabs(value) else os.path.join(log_dir, value))
+    try:
+        paths += [os.path.join(log_dir, n) for n in sorted(os.listdir(log_dir)) if n.lower().endswith(".log")]
+    except OSError:
+        pass
+    return list({os.path.normcase(os.path.abspath(p)): os.path.abspath(p) for p in paths}.values())
+
+
+def _file_identity(st) -> tuple:
+    """What stays the same while a log file is only appended to: device and file id (Windows fills st_ino from the
+    file index) and, on Windows, the creation time."""
+    birth = getattr(st, "st_birthtime", None)
+    if birth is None and os.name == "nt":
+        birth = st.st_ctime
+    return (st.st_dev, st.st_ino, birth)
+
+
+def _read_chunk(path: str, offset: int):
+    """(at most _FAB_READ_CAP bytes from offset, identity of the file read) or (b"", None) when it cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            identity = _file_identity(os.fstat(handle.fileno()))
+            handle.seek(offset)
+            return handle.read(_FAB_READ_CAP), identity
+    except OSError:
+        return b"", None
+
+
+def _read_pinned(pin: dict, offset: int):
+    """(bytes from offset, None), or (b"", reason) when the file is no longer the one that held the marker: another
+    file id, shorter than what was read, or other bytes where the marker record was. Checked on the handle read."""
+    try:
+        with open(pin["path"], "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if _file_identity(st) != pin["identity"]:
+                return b"", "replaced by another file"
+            if st.st_size < offset:
+                return b"", "truncated"
+            handle.seek(pin["marker_at"])
+            if handle.read(len(pin["marker_bytes"])) != pin["marker_bytes"]:
+                return b"", "marker record overwritten"
+            handle.seek(offset)
+            return handle.read(_FAB_READ_CAP), None
+    except FileNotFoundError:
+        return b"", "removed"
+    except OSError:
+        return b"", None
+
+
+def fab_install_baseline() -> dict:
+    """Take the "before" for wait_for_fab_install(): call it right BEFORE FabToolset InstallFabListing.
+
+    Records the dirty packages (unreal.PythonTools.get_dirty_packages(True)) and the size of each log file this
+    editor may be writing, then logs a unique marker record; wait_for_fab_install() reads the log that holds the
+    marker, from the marker on. Returns a plain dict {"marker", "dirty", "logs"}; keep it unchanged.
+
+    Example:
+        b = vibeue.fab_install_baseline()
+        await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=row["listingId"], ...)
+        out = await vibeue.wait_for_fab_install(row["listingId"], b, timeout_s=900, save=True)
+    """
+    logs = {}
+    for path in _log_candidates():
+        try:
+            logs[path] = os.path.getsize(path)
+        except FileNotFoundError:
+            logs[path] = 0
+        except OSError:
+            continue
+    dirty = sorted(str(p) for p in unreal.PythonTools.get_dirty_packages(True))
+    marker = "vibeue.fab_install_baseline {}".format(os.urandom(8).hex())
+    unreal.log(marker)
+    return {"marker": marker, "dirty": dirty, "logs": logs}
+
+
+def _check_baseline(baseline) -> None:
+    if not isinstance(baseline, dict) or set(baseline) != {"marker", "dirty", "logs"}:
+        raise TypeError("baseline must be the dict fab_install_baseline() returned, got {!r}".format(
+            type(baseline).__name__ if not isinstance(baseline, dict) else sorted(baseline)))
+    marker, dirty, logs = baseline["marker"], baseline["dirty"], baseline["logs"]
+    if not (isinstance(marker, str) and marker.startswith("vibeue.fab_install_baseline ")
+            and isinstance(dirty, list) and all(isinstance(p, str) for p in dirty)
+            and isinstance(logs, dict) and all(isinstance(k, str) and isinstance(n, int) for k, n in logs.items())):
+        raise ValueError("baseline is not a fab_install_baseline() result (marker, dirty list, logs dict)")
+
+
+_FAB_SAVE_PASSES = 3     # wait_for_fab_install: a first save pass, then passes for packages it dirtied again
+
+
+async def wait_for_fab_install(listing_id: str, baseline: dict, *, timeout_s: float = 600.0, save: bool = False,
+                               roots=("/Game/Fab",), poll_s: float = 0.5) -> dict:
+    """Wait for ONE Fab install to end, and tell a finished workflow apart from an install that is on disk.
+
+    FabToolset InstallFabListing returns at once ("handed-to-editor"). The Fab plugin logs
+    `LogFab: Display: Fab workflow registered for asset <listing id> (<n> in flight)` when it starts an install and
+    `LogFab: Display: Fab workflow completed for asset <listing id>` (or `cancelled`) when it ends
+    (FabActiveWorkflowRegistry.cpp). For an asset pack the files are on disk by then. For a Megascans / glTF / FBX
+    import the end record comes right after the import, with the new assets still UNSAVED in memory: closing the
+    editor without saving loses them, and the next session finds nothing.
+
+    This helper (opt-in; needs a top-level `await`, as in scripts run by run_isolated_editor.py):
+    1. reads the log that holds `baseline`'s marker, from the marker on, for the registration record of exactly
+       `listing_id` and then its end record (records of other ids, copies of the text in other categories, lines
+       that are not records, and an end record with no registration after the marker are ignored). The log file
+       is pinned when the marker is found (file id, creation time on Windows, the marker's bytes at its offset)
+       and checked on every read: a log replaced or truncated, or with its marker record overwritten, ends the
+       wait as "log_replaced";
+    2. lists the packages dirty now that were not dirty in `baseline` (anything else that became dirty during
+       the wait is listed too: do not edit packages while waiting);
+    3. with save=True and status "completed" only, saves those of them inside `roots` (default the Fab import
+       root /Game/Fab; pass a narrower folder when you know it) with safe_save_packages(..., before=baseline's
+       dirty set), so nothing that was dirty before, nothing outside `roots` and nothing unlisted is written. A
+       later save of the pass can dirty a package the pass already saved (saving a Nanite static mesh sets the
+       Nanite usage flag on its material instance), so those are saved again, in at most 3 passes in all (none
+       after a save error);
+    4. checks each new package on disk and in memory, and reports as saved only what it verified.
+
+    It sees ONLY packages that became dirty since the baseline. Files an install writes straight to disk are not
+    listed: an asset pack's files, and the parent materials a Megascans import copies with autosave
+    (QuixelImportWorkflow.cpp, AdvancedCopyPackages with bForceAutosave=true). Tested against stand-in records
+    written to the log, not against a real Fab install (that needs a signed-in account and the network).
+
+    listing_id: the `listingId` passed to InstallFabListing (compared exactly).
+    baseline: fab_install_baseline(), taken before the install call.
+    timeout_s: seconds to wait (a number, finite, >= 0); an end record read after it is not accepted.
+    save: True or False (a real bool). poll_s: seconds between log reads (a number > 0; capped to the time left).
+
+    Arguments are checked before anything is read; TypeError / ValueError otherwise (`roots` as for
+    safe_save_packages, also with save=False).
+
+    Returns {
+      "status": "completed" | "cancelled" | "timeout" | "no_log" (no marker found before the deadline; no log
+                selected) | "log_replaced" (the marked log was replaced or truncated, or its marker record was
+                overwritten),
+      "log_path": the log read (None for "no_log"),
+      "dirty_packages": new dirty packages (sorted),
+      "saved_packages": new packages safe_save_packages reported saved AND now on disk and clean ([] without save),
+      "deleted_packages": new packages safe_save_packages saved by deleting their file (empty packages), file gone
+                          and clean,
+      "outside_roots": new dirty packages left unsaved because they are outside `roots` (save=True only),
+      "missing_on_disk": new packages with no file on disk, other than deleted_packages (lost on restart),
+      "unsaved": new packages still dirty (also one that each pass dirtied again),
+      "save_error": the PackageSaveError text when the save refused or failed (else ""),
+      "save_passes": the save passes made (0 when nothing was saved, at most 3)}.
+    Nothing this helper saw is left unsaved only when status is "completed" and save_error, outside_roots,
+    missing_on_disk and unsaved are all empty.
+
+    Example:
+        b = vibeue.fab_install_baseline()
+        await call_tool("FabToolset.FabToolset.InstallFabListing", listingId=lid, title=title, **opt)
+        out = await vibeue.wait_for_fab_install(lid, b, timeout_s=900, save=True)
+        problems = {k: out[k] for k in ("save_error", "outside_roots", "missing_on_disk", "unsaved") if out[k]}
+        assert out["status"] == "completed" and not problems, out
+    """
+    if not isinstance(listing_id, str):
+        raise TypeError("listing_id must be a string, got {}".format(type(listing_id).__name__))
+    if not listing_id or any(c.isspace() or ord(c) < 32 for c in listing_id):
+        raise ValueError("listing_id must be a non-empty id without spaces: {!r}".format(listing_id))
+    _check_baseline(baseline)
+    if not isinstance(save, bool):
+        raise TypeError("save must be True or False, got {!r}".format(save))
+    for name, value in (("timeout_s", timeout_s), ("poll_s", poll_s)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("{} must be a number, got {!r}".format(name, value))
+    timeout_s, poll_s = float(timeout_s), float(poll_s)
+    if not (math.isfinite(timeout_s) and timeout_s >= 0):
+        raise ValueError("timeout_s must be finite and >= 0, got {!r}".format(timeout_s))
+    if not (math.isfinite(poll_s) and poll_s > 0):
+        raise ValueError("poll_s must be finite and > 0, got {!r}".format(poll_s))
+    if isinstance(roots, (str, bytes, dict)):
+        raise ValueError("roots must be a list of folders such as ['/Game/Fab'], got {}".format(
+            type(roots).__name__))
+    clean_roots = [_clean_root(r) for r in roots]
+    if not clean_roots:
+        raise ValueError("roots is empty")
+    if save:
+        require_no_pie("wait_for_fab_install(save=True)")
+
+    result = {"status": None, "log_path": None, "dirty_packages": [], "saved_packages": [], "deleted_packages": [],
+              "outside_roots": [], "missing_on_disk": [], "unsaved": [], "save_error": "", "save_passes": 0}
+    deadline = time.monotonic() + timeout_s
+    search = {path: [size, b""] for path, size in baseline["logs"].items()}    # read offset, incomplete last line
+    pin, offset, pending, registered = None, 0, b"", False
+    while True:
+        if pin is None:
+            for path, cursor in search.items():
+                data, identity = _read_chunk(path, cursor[0])
+                buf = cursor[1] + data
+                found, used = _fab_find_marker(buf, baseline["marker"])
+                at = cursor[0] - len(cursor[1])                  # file offset of buf[0]
+                if found:
+                    start, end, stamped = found
+                    pin = {"path": path, "identity": identity, "marker_at": at + start, "marker_bytes": buf[start:end],
+                           "stamped": stamped}
+                    offset = at + end
+                    break
+                cursor[0] += len(data)
+                cursor[1] = buf[used:]
+        if pin is not None:
+            data, problem = _read_pinned(pin, offset)
+            if problem:
+                unreal.log_warning("wait_for_fab_install: log {} {}".format(pin["path"], problem))
+                result["status"] = "log_replaced"
+                break
+            offset += len(data)
+            status, used, registered = _fab_scan(pending + data, listing_id, pin["stamped"], registered)
+            pending = (pending + data)[used:]
+            if status and time.monotonic() <= deadline:
+                result["status"] = status
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            result["status"] = "timeout" if pin is not None else "no_log"
+            break
+        await asyncio.sleep(min(poll_s, remaining))
+    result["log_path"] = pin["path"] if pin else None
+
+    before = {_fold(p) for p in baseline["dirty"]}
+    new = sorted(str(p) for p in unreal.PythonTools.get_dirty_packages(True) if _fold(str(p)) not in before)
+    result["dirty_packages"] = new
+    claimed_saved, claimed_deleted = set(), set()
+    if save and result["status"] == "completed" and new:
+        infos = {p: _package_save_info(p) for p in new}
+        inside = [p for p in new if _in_scope(p, str(getattr(infos[p], "owner_package", "") or ""), clean_roots)]
+        result["outside_roots"] = [p for p in new if p not in inside]
+        batch = inside
+        while batch and result["save_passes"] < _FAB_SAVE_PASSES:
+            result["save_passes"] += 1
+            try:
+                saved = safe_save_packages(batch, roots=clean_roots, before=set(baseline["dirty"]))
+            except PackageSaveError as exc:
+                saved = exc.result or {}
+                result["save_error"] = str(exc)
+            claimed_saved |= {_fold(str(p)) for p in saved.get("saved", [])}
+            claimed_deleted |= {_fold(str(p)) for p in saved.get("deleted", [])}
+            if result["save_error"]:
+                break
+            # A later save can dirty a package this pass already saved (saving a Nanite static mesh sets the Nanite
+            # usage flag on its material instance): save those again. Only packages of `inside` are ever saved.
+            batch = [p for p in inside if _fold(p) in claimed_saved and _fab_is_dirty(p)]
+    for p in new:
+        filename = str(_package_save_info(p).filename or "")
+        on_disk = bool(filename) and os.path.isfile(filename)
+        dirty = _fab_is_dirty(p)
+        if dirty:
+            result["unsaved"].append(p)
+        if _fold(p) in claimed_deleted and not on_disk and not dirty:
+            result["deleted_packages"].append(p)
+        elif not on_disk:
+            result["missing_on_disk"].append(p)
+        elif _fold(p) in claimed_saved and not dirty:
+            result["saved_packages"].append(p)
+    return result
+
+
+def _fab_is_dirty(name: str) -> bool:
+    package = unreal.find_package(name)
+    return package is not None and bool(unreal.EditorLoadingAndSavingUtils.is_package_dirty(package))
+
+
 # --- Editor-state brackets -------------------------------------------------------------------
 
 @contextlib.contextmanager
@@ -3368,6 +3745,18 @@ def _pie_running() -> bool:
         return game_world() is not None
 
 
+# StartPIE gives up after its own 30 s. When its play session exists by then, its error says so and asks not to call
+# StartPIE again (GetStartupTimeoutError, EditorAppToolset.cpp, UE 5.9: phases Starting and WarmingUp).
+_PIE_STILL_COMING_UP = ("PIE is still starting:", "PIE started, but the wait ran out")
+# StopPIE's error when no play session is left (EditorAppToolset.cpp, UE 5.9).
+_PIE_NOT_RUNNING = "A play session is not currently running"
+
+
+def _pie_outlived_start(error) -> bool:
+    """Whether StartPIE's error is one of the engine's two that say its play session exists and keeps loading."""
+    return any(text in str(error) for text in _PIE_STILL_COMING_UP)
+
+
 # A measured game viewport smaller than the window asked for by more than this (pixels) is reported.
 _VIEWPORT_SLACK_PX = 8
 # Room around a floating PIE window for its frame and title bar (about 6 x 40 px in UE 5.9), with spare.
@@ -3461,15 +3850,17 @@ def _fit_offscreen_display(width: int, height: int):
 
 async def _await_until(predicate, timeout_s: float, step_s: float = 0.1):
     """Poll predicate() with await asyncio.sleep(step_s) until it is truthy or the wall-clock deadline
-    passes; returns the truthy value or None. The editor ticks during each await."""
+    passes; returns the truthy value or None. A value predicate() returns after the deadline is not
+    taken, and no sleep runs past it. The editor ticks during each await."""
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
         value = predicate()
+        remaining = deadline - time.monotonic()
+        if remaining < 0:
+            return None
         if value:
             return value
-        if time.monotonic() >= deadline:
-            return None
-        await asyncio.sleep(step_s)
+        await asyncio.sleep(min(step_s, remaining))
 
 
 class PieSession(object):
@@ -3503,8 +3894,11 @@ class PieSession(object):
         self._setres_before = None    # r.SetRes before _fit_offscreen_display raised it, and the value written
         self._setres_written = None
         self._requested_pie = False   # StartPIE was sent (it may have raised after PIE came up)
+        self._pie_confirmed = False   # StartPIE's error said its session exists (it may have no world yet)
         self._started = False
         self._stopped = False
+        self._pie_done = False        # stop() finished its StopPIE step (a failed one is retried)
+        self._force_pending = False   # a failed start asked for StopPIE: kept until a StopPIE step succeeds
 
     def _apply_window(self):
         position = self.position
@@ -3618,8 +4012,19 @@ class PieSession(object):
                 # The editor's own GameModeOverride (in-process PIE, new windows); raises on a bad class.
                 self.state["game_mode"] = unreal.EngineSettingsService.start_pie_with_game_mode(self.game_mode)
             else:
-                await exec_tool_await(_EDITOR_APP, "StartPIE", {
-                    "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
+                try:
+                    await exec_tool_await(_EDITOR_APP, "StartPIE", {
+                        "options": {"playMode": self.play_mode, "warmupSeconds": self.warmup_s}})
+                except RuntimeError as exc:
+                    if not _pie_outlived_start(exc):
+                        # Not this call's session (e.g. "A play session is already running." for one that began
+                        # after the check above): stop() leaves whatever runs alone.
+                        self._requested_pie = False
+                        raise
+                    # The session exists: keep it and never call StartPIE again; the wait below covers the rest.
+                    self._pie_confirmed = True
+                    self.state["notes"].append("StartPIE stopped waiting while PIE was still coming up; waited for "
+                                               "player 0 instead ({})".format(exc))
             self.state["started_pie"] = True
 
             def _player():
@@ -3637,36 +4042,69 @@ class PieSession(object):
             if self.hide_screen_messages:
                 unreal.SystemLibrary.execute_console_command(world, "DisableAllScreenMessages")
                 self._hid_messages = True
+            # Enter awaited since player 0 was found: hand out only a session that is still up.
+            world, pc = game_world(), _player()
+            if world is None or pc is None or not _pie_running():
+                raise RuntimeError("vibeue.pie_session: PIE ended while the session was starting")
             self.state["world"] = world
             self.state["player_controller"] = pc
             return self.state
         except BaseException:
-            await self.stop()
+            await self.stop(force=True)
             raise
 
-    async def stop(self) -> dict:
+    async def stop(self, force: bool = False) -> dict:
         """StopPIE (if this session started it), then put back messages, window size and settings."""
-        if self._stopped or not self._started:
+        if not self._started or (self._stopped and self._pie_done):
             return self.state
+        first = not self._stopped
         self._stopped = True
         # Drop PIE object references first: one kept past StopPIE asserts on PIE teardown.
         self.state["world"] = None
         self.state["player_controller"] = None
+        if first:
+            try:
+                if self._hid_messages:
+                    unreal.SystemLibrary.execute_console_command(None, "EnableAllScreenMessages")
+                    self._hid_messages = False
+            except Exception as exc:
+                unreal.log_warning("vibeue.pie_session: could not re-enable screen messages: {}".format(exc))
+        # A forced stop (a failed start) stays required until its StopPIE step succeeds, so a later plain stop()
+        # retries it even with stop_on_exit=False.
+        self._force_pending = self._force_pending or bool(force)
         try:
-            if self._hid_messages:
-                unreal.SystemLibrary.execute_console_command(None, "EnableAllScreenMessages")
-                self._hid_messages = False
-            # PIE was not running when start() began, so one that runs now is this session's, also
-            # when StartPIE itself raised (its 30 s limit) after the session came up.
-            if (self.state["started_pie"] or self._requested_pie) and self.stop_on_exit and _pie_running():
-                await exec_tool_await(_EDITOR_APP, "StopPIE")
-                if await _await_until(lambda: game_world() is None, 10.0) is None:
-                    self.state["notes"].append("the PIE world was still alive 10 s after StopPIE")
+            await self._stop_pie(self._force_pending)
+            self._pie_done = True
+            self._force_pending = False
         finally:
-            self._restore_window()
-            self._restore_offscreen_display()
-            self._gate.exit()
+            if first:
+                self._restore_window()
+                self._restore_offscreen_display()
+                self._gate.exit()
         return self.state
+
+    async def _stop_pie(self, force: bool):
+        """StopPIE for this session's PIE. PIE was not running when start() began, so one that runs now is
+        this session's when StartPIE returned or was cut short; not after a StartPIE error other than the two
+        that name its session. A failed start stops it even with stop_on_exit=False."""
+        if not ((self.state["started_pie"] or self._requested_pie) and (self.stop_on_exit or force)):
+            return
+        if self._pie_confirmed:
+            # StartPIE's error said the session exists, but it may have no world yet and IsPIERunning can be
+            # refused while it loads: StopPIE directly (it waits for the world itself).
+            try:
+                await exec_tool_await(_EDITOR_APP, "StopPIE")
+            except RuntimeError as exc:
+                if _PIE_NOT_RUNNING not in str(exc):
+                    raise
+                self.state["notes"].append("StopPIE found no play session left to stop")
+                return
+        elif _pie_running():
+            await exec_tool_await(_EDITOR_APP, "StopPIE")
+        else:
+            return
+        if await _await_until(lambda: game_world() is None, 10.0) is None:
+            self.state["notes"].append("the PIE world was still alive 10 s after StopPIE")
 
     async def __aenter__(self) -> dict:
         return await self.start()
@@ -3714,7 +4152,17 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
     On exit, on every path (exceptions included): EnableAllScreenMessages, StopPIE and a wait until
     the PIE world is gone (skipped with stop_on_exit=False), the window settings and the throttling /
     net-mode settings put back. Raises RuntimeError at once if PIE is already running. A failure
-    half-way through enter undoes what was done.
+    half-way through enter undoes what was done, and stops this call's PIE even with
+    stop_on_exit=False; if that StopPIE fails, the next stop() sends it again.
+
+    StartPIE waits at most 30 s, warmup included. When that wait runs out after its play session
+    exists, its error says so ("PIE is still starting: ..." or "PIE started, but the wait ran out
+    ..."): the session is kept, StartPIE is not called again, a note says so, and the wait for
+    player 0 runs as above; a later failure, timeout or cancellation of enter still sends StopPIE,
+    also before the PIE world exists. Any other StartPIE error raises and leaves a running PIE
+    alone, since it may not be this call's ("A play session is already running."). Before enter
+    returns, PIE, its world and player 0 are checked once more. Tested live for the "PIE started"
+    error (after about 30 s); the "still starting" one is tested offline only.
 
     When PIE ends, the engine itself writes the floating window's last size and position to the
     LevelEditorPlaySettings CDO and saves EditorPerProjectUserSettings.ini (PlayLevel.cpp). The
@@ -3736,7 +4184,7 @@ def pie_session(width: int = 1280, height: int = 720, hide_screen_messages: bool
                       stop_on_exit=stop_on_exit, game_mode=game_mode, min_viewport=min_viewport)
 
 
-async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> str:
+async def capture_game(path: str, max_res: Optional[int] = None, world=None, *, overwrite: bool = True) -> str:
     """Capture the running game viewport, UMG included, to a PNG file and return its path.
 
     Calls SceneCaptureToolset.SceneCaptureToolset.CaptureGameViewport (as Slate draws it: scene plus
@@ -3744,11 +4192,18 @@ async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> 
     world defaults to game_world(); pass one of pie_worlds()["clients"] for a client window.
     max_res caps the longest edge; None uses the viewport's own longest edge (a 1:1 shot; the tool's
     default would be 1024), capped by the toolset's configured maximum. Raises RuntimeError when
-    there is no game world or the capture comes back empty. Return the path, not the image, from
-    your script, then open the PNG with your file-reading tool.
+    there is no game world or the capture comes back empty, not base64, or not a complete PNG; a file already at
+    `path` is then as it was (the image is written to a private folder beside it and moved onto it only once it is
+    complete; its size is not checked: the tool chooses it). A `path` that names a folder (it ends in a separator,
+    or a folder is there) is refused with IsADirectoryError, and overwrite=False refuses with FileExistsError when
+    `path` exists, both before capturing. The file goes where `path` pointed when the call started, even if the
+    working folder changes meanwhile; `path` is returned as given. Return the path, not the image, from your script,
+    then open the PNG with your file-reading tool.
 
         path = await vibeue.capture_game("C:/Proj/Saved/Shots/hud.png")
     """
+    stage = _ImageStage([path], overwrite, "vibeue.capture_game")    # refuses a folder; overwrite=False: a file
+    target = stage.targets[0]       # absolute now: the working folder may change while the capture is awaited
     if world is None:
         world = game_world()
     if world is None:
@@ -3768,11 +4223,12 @@ async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> 
     if not data:
         warnings = result.get("warnings") if isinstance(result, dict) else result
         raise RuntimeError("vibeue.capture_game: the capture came back empty ({})".format(warnings))
-    folder = os.path.dirname(os.path.abspath(path))
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    with open(path, "wb") as handle:
-        handle.write(base64.b64decode(data))
+    image = _decode_base64(data, "vibeue.capture_game", RuntimeError)
+    with stage:
+        with open(stage.slot(target), "xb") as handle:
+            handle.write(image)
+        stage.freeze(target)
+        stage.publish()
     return path
 
 
@@ -3871,6 +4327,434 @@ def _png_trim(path) -> int:
                 return len(data) - pos
             return 0
     return 0
+
+
+# --- Replacing an image only with a complete new one ------------------------------------------------------------
+#
+# The capture helpers used to delete or truncate the file at the target before the new image existed (os.remove
+# before HighResShot and export_render_target, open(path, "wb") before decoding), so a capture that then failed lost
+# the image that was there; ExportRenderTarget (KismetRenderingLibrary.cpp) even creates the file before it encodes
+# and leaves it empty when encoding fails. Now every call writes its images in a private folder of its own beside
+# its targets (_ImageStage) and moves each finished, checked image onto its target only at the very end.
+
+_STAGE_PREFIX = ".vibeue-stage-"
+_SLOT_EXT = ".vibeue-tmp"   # no importer handles it: the auto-reimport of a /Game folder leaves the images alone
+_LATE_TEMP_S = 60.0     # how long a stage folder is kept for a HighResShot that had not arrived when its call ended
+_LATE_QUIET_S = 2.0     # ... and, once that shot has arrived, how long with nothing new before the folder goes
+_LATE_WATCHES = set()   # handles of the watches still running
+
+
+_PNG_CHANNELS = {0: 1, 2: 3, 4: 2, 6: 4}    # PNG colour type -> channels: grey, RGB, grey + alpha, RGBA
+_PNG_CRITICAL = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
+_PNG_LENGTHS = {b"IHDR": 13, b"IEND": 0, b"pHYs": 9, b"gAMA": 4, b"sRGB": 1, b"cHRM": 32, b"tIME": 7}
+_INFLATE_STEP = 1 << 20
+
+
+def _png_complete(path):
+    """(width, height) when path holds one complete PNG image, else None. Checked from the file's own bytes: the
+    signature; exactly one IHDR, first, with a width and height above 0, a colour type and bit depth PNG allows for
+    grey, RGB, grey + alpha or RGBA (the engine's PNG writer produces grey or RGBA, 8 or 16 bits:
+    PngImageWrapper.cpp; palette images are refused), and no interlacing; every chunk inside the file with a
+    matching CRC, a chunk type of four ASCII letters, the length the PNG specification fixes for IHDR, IEND, pHYs,
+    gAMA, sRGB, cHRM and tIME (PLTE: 1-256 entries of 3 bytes), and no critical chunk (first letter upper case)
+    other than IHDR, PLTE, IDAT and IEND; the IDAT
+    chunks one after another; an empty IEND last, at the very end; and the IDAT data one zlib stream that ends, with
+    nothing after it, and inflates to exactly height * (1 + bytes per row), every row starting with a filter type
+    0-4. Inflating works in 1 MB steps and stops as soon as it passes that size, so memory stays bounded and a
+    stream that inflates far beyond it costs no more than one step past it."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, kinds, idat, idat_ended = 8, [], [], False
+    while pos + 12 <= len(data) and (not kinds or kinds[-1] != b"IEND"):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        end = pos + 12 + length
+        kind = data[pos + 4:pos + 8]
+        if end > len(data) or zlib.crc32(data[pos + 4:end - 4]) != int.from_bytes(data[end - 4:end], "big"):
+            return None
+        if (kind == b"IHDR") != (not kinds) or not kind.isalpha():      # one IHDR, the first chunk; ASCII letters
+            return None
+        if not kind[0] & 0x20 and kind not in _PNG_CRITICAL or _PNG_LENGTHS.get(kind, length) != length:
+            return None
+        if kind == b"PLTE" and (not length or length % 3 or length > 768):
+            return None
+        if kind == b"IDAT":
+            if idat_ended:          # IDAT chunks must follow one another
+                return None
+            idat.append(data[pos + 8:end - 4])
+        elif idat:
+            idat_ended = True
+        kinds.append(kind)
+        pos = end
+    if pos != len(data) or not kinds or kinds[-1] != b"IEND" or not idat:
+        return None
+    width, height, depth, colour, compression, filtering, interlace = struct.unpack(">IIBBBBB", data[16:29])
+    channels = _PNG_CHANNELS.get(colour)
+    if (width < 1 or height < 1 or channels is None or depth not in ((1, 2, 4, 8, 16) if colour == 0 else (8, 16))
+            or compression or filtering or interlace):
+        return None
+    stride = 1 + (width * channels * depth + 7) // 8
+    expected, got = stride * height, 0
+    inflater, rest = zlib.decompressobj(), b"".join(idat)
+    while True:
+        try:
+            out = inflater.decompress(rest, _INFLATE_STEP)
+        except zlib.error:
+            return None
+        filters = out[(-got) % stride::stride]      # the first byte of every row that starts in this piece
+        if filters and max(filters) > 4:
+            return None
+        got += len(out)
+        rest = inflater.unconsumed_tail
+        if got > expected:
+            return None
+        if not rest and (inflater.eof or len(out) < _INFLATE_STEP):
+            break
+    if not inflater.eof or inflater.unused_data or got != expected:
+        return None
+    return width, height
+
+
+def _decode_base64(data, who, error):
+    """The bytes of a tool's base64 image text; `error` (saying "base64") when it is not strict base64."""
+    try:
+        return base64.b64decode(data, validate=True)
+    except (ValueError, TypeError) as exc:      # binascii.Error is a ValueError
+        raise error("{}: the image data is not valid base64 ({}); nothing was written".format(who, exc)) from exc
+
+
+def _check_target(path, who) -> None:
+    """ValueError for an empty path; IsADirectoryError when path names a folder: it ends in a path separator, or a
+    folder is there."""
+    text = os.fspath(path)
+    if not text:
+        raise ValueError("{}: the path is empty; nothing was captured or written".format(who))
+    if text.endswith(tuple(sep for sep in (os.sep, os.altsep) if sep)) or os.path.isdir(text):
+        raise IsADirectoryError("{}: {} names a folder, not an image file; nothing was captured or written".format(
+            who, path))
+
+
+def _absent(path) -> bool:
+    """True only when nothing is at path (os.lstat raises FileNotFoundError, or a folder on the way is a file).
+    Any other error (access denied) is raised: a state that cannot be read counts as present."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    return False
+
+
+def _stage_identity(path):
+    """(device, file id, creation time) of the plain folder at path; None when path is missing or is not a plain
+    folder (a file, a link, a junction). A folder moved there later has another identity."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    return info.st_dev, info.st_ino, getattr(info, "st_birthtime", None)
+
+
+class _StageLost(OSError):
+    """A stage folder is gone, was replaced, or became a link or junction (or its identity cannot be read)."""
+
+
+def _require_stage(path, identity) -> None:
+    """_StageLost unless path is still the folder whose identity was recorded (an unreadable identity never is)."""
+    if identity is None or _stage_identity(path) != identity:
+        raise _StageLost("{} is gone or is no longer the folder this call made".format(path))
+
+
+def _make_stage(folder):
+    """(path, identity) of a new folder .vibeue-stage-<random> in folder (made when missing). os.mkdir fails on a
+    name that exists, so the folder is this call's alone. Not tempfile.mkdtemp: its mode 0o700 becomes, on Windows
+    with Python 3.13+, an access list that every image published from the folder would keep instead of the
+    permissions the target folder passes on."""
+    os.makedirs(folder, exist_ok=True)
+    for _attempt in range(100):
+        path = os.path.join(folder, _STAGE_PREFIX + os.urandom(6).hex())
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            continue
+        identity = _stage_identity(path)
+        if identity is None:        # without it no later clean-up or move could be proved to be ours
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+            raise OSError("vibeue: the identity of the new folder {} cannot be read".format(path))
+        return path, identity
+    raise FileExistsError("vibeue: could not make a new folder in {}".format(folder))
+
+
+def _clear_stage(path, identity, names, who):
+    """Delete the files `names` in the stage folder, then the folder, but only while path is still the folder the
+    call made (same identity, not a link or junction), rechecked right before each removal and before the folder's.
+    True: removed; False: still there (a file in it is still open, or holds a file the call did not name), try again
+    later; None: path is gone or is another folder: nothing more was deleted (logged)."""
+    def lost():
+        if identity is None or _stage_identity(path) != identity:
+            unreal.log_warning("{}: {} is gone or is no longer the folder this call made; nothing more in it was "
+                               "deleted".format(who, path))
+            return True
+        return False
+
+    for name in names:
+        if lost():
+            return None
+        try:
+            os.remove(os.path.join(path, name))
+        except OSError:
+            pass                # not there, or still open: then the folder stays
+    if lost():
+        return None
+    try:
+        os.rmdir(path)          # only an empty folder
+    except OSError:
+        return False
+    return True
+
+
+def _watch_stage(path, identity, names, pending, who) -> None:
+    """Finish the clean-up of a stage folder later: its call ended while a HighResShot it asked for had not arrived
+    (`pending`: the file names the engine was given), or the folder could not be removed at once (a file in it still
+    open).
+
+    On every Slate post-tick, while path is still the folder the call made (_stage_identity, rechecked before each
+    removal), it deletes the call's own files in it (`names`; an arriving shot is deleted at once). Once every
+    pending shot has arrived and _LATE_QUIET_S has passed with nothing new, or after _LATE_TEMP_S, it removes the
+    folder and stops. It never deletes anything else: not a file it did not name, and nothing more once path is
+    gone or is another folder, a link or a junction (then it stops and logs it). A tick queued before the watch
+    stopped does nothing. Left behind can be a .vibeue-stage-* folder (logged): a shot that lands after the watch
+    ended (the engine re-creates the folder: FileManagerGeneric.cpp, CreateFileWriterInternal), a file still open
+    after _LATE_TEMP_S, a file the call did not name, or a folder that was moved or replaced.
+    """
+    start = time.monotonic()
+    state = {"active": True, "handle": None, "waiting": set(pending), "last": start}
+
+    def stop(note):
+        state["active"] = False
+        if note:
+            unreal.log_warning("{}: {}".format(who, note))
+        _unregister_handle(state["handle"])
+        _LATE_WATCHES.discard(state["handle"])
+
+    def _tick(_delta_seconds):
+        if not state["active"]:
+            return              # queued before the watch stopped
+        now = time.monotonic()
+        for name in names:
+            if identity is None or _stage_identity(path) != identity:
+                stop("{} is gone or is no longer the folder this call made; nothing more in it was "
+                     "deleted".format(path))
+                return
+            try:
+                os.remove(os.path.join(path, name))
+            except OSError:
+                continue        # not there (yet), or still open
+            state["waiting"].discard(name)
+            state["last"] = now
+        late = now - start >= _LATE_TEMP_S
+        if not state["waiting"] and now - state["last"] >= _LATE_QUIET_S or late:
+            removed = _clear_stage(path, identity, names, who)
+            if removed is not False or late:
+                stop(None if removed is not False else "could not remove {}; it holds no file of anyone else's "
+                     "this call knows of".format(path))
+
+    state["handle"] = unreal.register_slate_post_tick_callback(_tick)
+    _LATE_WATCHES.add(state["handle"])
+
+
+def _publish_new(source, target, check=None) -> None:
+    """Put source at target only when target does not exist, with no window between the check and the write;
+    FileExistsError otherwise. Windows: os.rename (MoveFileEx without MOVEFILE_REPLACE_EXISTING). POSIX: os.link,
+    which refuses an existing name; source stays where it is (its stage folder goes later). Any other failure, a
+    file system without hard links for one, raises and writes nothing: there is no other way to write without the
+    risk of replacing a file created meanwhile. check(), when given, runs right before the move."""
+    if check is not None:
+        check()
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target)
+
+
+class _ImageStage(object):
+    """A capture call's private folder: an image already at a target is replaced only by a complete new one.
+
+        stage = _ImageStage([out], overwrite, "contact_sheet")   # overwrite=False: FileExistsError if out exists
+        with stage:
+            write_png(stage.slot(out))          # the only name the engine (or the helper) is given for out's image
+            stage.freeze(out, (width, height))  # moved to a name nobody was given, then checked
+            stage.publish()                     # every frozen image onto its target, in target order
+        # leaving the block removes the stage folder and the call's files in it
+
+    The targets must be distinct files in one folder; a target that names a folder (a trailing separator, or a
+    folder is there) is refused with IsADirectoryError. The first slot() makes that folder when missing and in it a
+    new folder .vibeue-stage-<random> with os.mkdir, which fails on an existing name, so the folder is this call's;
+    its identity (device, file id) is recorded. Slots are named <index>.vibeue-tmp, an extension no importer
+    handles, so the editor's auto-reimport of a Content folder ignores them; the engine writers still write PNG
+    there (export_render_target writes PNG for an 8-bit target whatever the name; HighResShot keeps a name that has
+    an extension and its image writer falls back to PNG for one it does not know). What is guaranteed:
+    - Outside the stage folder only the targets are ever written, by publish(), and nothing is ever deleted.
+    - Inside it only the call's own file names are ever deleted, and only while the folder is still the one the call
+      made: once it is gone, moved, replaced or turned into a link or junction (or its identity cannot be read),
+      nothing is deleted (logged), and freeze() and publish() refuse. The folder is rechecked right before every
+      move out of or inside it, including each retry while a reader holds a file; what remains is the moment
+      between that check and the rename itself (another process swapping the folder in that moment is not covered).
+    - A published image passed _png_complete (and has the expected size, when one was given) as the file that is
+      published: freeze() moves it from its slot first (retried while a reader holds it), and nothing writes to the
+      frozen name. (The engine writes a HighResShot or export_render_target image on the game thread, which is
+      where Python runs, so a write is never half-way when Python looks; a write the engine repeats later lands on
+      the slot name, not on the frozen file.)
+    - Until publish() starts, a failure writes no target. Once it has started, a target that cannot be written
+      raises `error` naming the targets written, the one that failed and those not attempted. Nothing is rolled back.
+    - overwrite=False: FileExistsError naming every existing target before anything is created (a target whose state
+      cannot be read counts as existing); publish() refuses the whole batch, writing nothing, when a target is
+      present at its final recheck; and each image is written without replacing (_publish_new), so a target created
+      after that recheck is refused, not replaced. Where that is not possible (no hard links on POSIX) the image is
+      not written.
+    - Clean-up removes the call's files and the stage folder only. When a HighResShot asked for in it had not
+      arrived (late=True slot, not frozen) or a file in it is still open, the folder is kept and removed later by
+      _watch_stage. A .vibeue-stage-* folder can be left behind (a shot that lands after the watch ended, Slate
+      stopping first, a file still open after _LATE_TEMP_S, a file the call did not name, or a folder that was
+      replaced); nothing else can be.
+    Not covered: other processes writing inside the stage folder.
+    """
+
+    def __init__(self, targets, overwrite: bool = True, who: str = "vibeue", error=RuntimeError):
+        if not isinstance(overwrite, bool):     # "false" or 0 must not quietly mean replace (or keep)
+            raise TypeError("{}: overwrite must be True or False, not {!r}; nothing was captured or written".format(
+                who, overwrite))
+        for target in targets:
+            _check_target(target, who)
+        self.targets = [os.path.abspath(t) for t in targets]
+        self._keys = [os.path.normcase(t) for t in self.targets]
+        if len(set(self._keys)) != len(self._keys):
+            raise ValueError("{}: the same file is given twice: {}".format(who, self.targets))
+        if len({os.path.dirname(k) for k in self._keys}) != 1:
+            raise ValueError("{}: the images of one call go to one folder".format(who))   # one stage folder, renames
+        self.overwrite, self.who, self.error = overwrite, who, error
+        self.dir = self._identity = None
+        self._slots, self._frozen, self._pending = {}, {}, set()
+        if not self.overwrite:
+            existing = [t for t in self.targets if not _absent(t)]
+            if existing:
+                raise FileExistsError("{}: overwrite=False, and these files already exist: {}. Nothing was captured "
+                                      "or written.".format(who, ", ".join(existing)))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+        return False
+
+    def _index(self, target) -> int:
+        return self._keys.index(os.path.normcase(os.path.abspath(target)))
+
+    def _names(self) -> list:
+        return [name for index in self._slots for name in ("{}{}".format(index, _SLOT_EXT), "{}.frozen".format(index))]
+
+    def _owned(self) -> None:
+        _require_stage(self.dir, self._identity)
+
+    def _check_owned(self) -> None:
+        try:
+            self._owned()
+        except _StageLost:
+            raise self.error("{}: {} is gone or is no longer the folder this call made; nothing was written".format(
+                self.who, self.dir))
+
+    def slot(self, target, late: bool = False) -> str:
+        """Where target's image is to be written: <stage folder>/<index>.vibeue-tmp, a name that does not exist yet.
+        late=True: HighResShot is asked to write it and may do so after the call has ended."""
+        index = self._index(target)
+        if self.dir is None:
+            self.dir, self._identity = _make_stage(os.path.dirname(self.targets[0]))
+        else:
+            self._check_owned()
+        path = os.path.join(self.dir, "{}{}".format(index, _SLOT_EXT))
+        self._slots[index] = path
+        if late:
+            self._pending.add(os.path.basename(path))
+        return path
+
+    def freeze(self, target, size=None):
+        """Move target's image from its slot to a name nobody was given, cut off anything after IEND, and check it:
+        a complete PNG (_png_complete) of `size` when given. Returns (width, height); raises `error` otherwise."""
+        index = self._index(target)
+        target, slot = self.targets[index], self._slots[index]
+        frozen = os.path.join(self.dir, "{}.frozen".format(index))
+        self._check_owned()
+        try:
+            _retry_while_locked(os.rename, slot, frozen, check=self._owned)
+        except _StageLost as exc:
+            raise self.error("{}: {}; nothing was written".format(self.who, exc)) from exc
+        except FileNotFoundError as exc:
+            raise self.error("{}: no image was written for {}; the file there was left as it was".format(
+                self.who, target)) from exc
+        except OSError as exc:
+            raise self.error("{}: the image for {} could not be moved inside {} ({}); the file there was left as it "
+                             "was".format(self.who, target, self.dir, exc)) from exc
+        self._pending.discard(os.path.basename(slot))
+        _png_trim(frozen)
+        got = _png_complete(frozen)
+        if got is None:
+            raise self.error("{}: the image for {} is not a complete PNG; the file there was left as it was".format(
+                self.who, target))
+        if size is not None and got != (int(size[0]), int(size[1])):
+            raise self.error("{}: the image for {} is {}x{}, expected {}x{}; the file there was left as it was".format(
+                self.who, target, got[0], got[1], int(size[0]), int(size[1])))
+        self._frozen[index] = frozen
+        return got
+
+    def publish(self) -> list:
+        """Move every frozen image onto its target, in target order; returns the targets written."""
+        order = sorted(self._frozen)
+        self._check_owned()
+        if not self.overwrite:
+            existing = [self.targets[i] for i in order if not _absent(self.targets[i])]
+            if existing:
+                raise self.error("{}: overwrite=False, and these files appeared while it ran: {}; nothing was "
+                                 "written.".format(self.who, ", ".join(existing)))
+        move = _replace_file if self.overwrite else _publish_new
+        written = []
+        for position, index in enumerate(order):
+            target = self.targets[index]
+            try:
+                move(self._frozen[index], target, check=self._owned)     # rechecked before every attempt
+            except OSError as exc:
+                raise self.error("{}: could not write {} ({}); written: {}; not attempted: {}. Files not written keep "
+                                 "what they had.".format(self.who, target, exc, ", ".join(written) or "none",
+                                                         ", ".join(self.targets[i] for i in order[position + 1:])
+                                                         or "none")) from exc
+            written.append(target)
+        return written
+
+    def close(self) -> None:
+        """Remove the call's files in the stage folder and the folder (_clear_stage). Never raises: it runs while
+        another error may be on its way out."""
+        path, self.dir = self.dir, None
+        if path is None:
+            return
+        names = self._names()
+        try:
+            if not self._pending and _clear_stage(path, self._identity, names, self.who) is not False:
+                return
+            if _slate_running():
+                _watch_stage(path, self._identity, names, self._pending, self.who)
+                return
+        except Exception as exc:
+            unreal.log_warning("{}: could not watch {}: {}".format(self.who, path, exc))
+        if _clear_stage(path, self._identity, names, self.who) is False:
+            unreal.log_warning("{}: could not remove {}".format(self.who, path))
 
 
 def _cvar_float(name):
@@ -4131,9 +5015,12 @@ class PoseCamera(object):
 
 
 async def _highres_shot(world, path, width, height, timeout_s=30.0):
-    """HighResShot <w>x<h> to an exact file; waits until the PNG is complete. Returns (w, h)."""
-    if os.path.exists(path):
-        os.remove(path)
+    """HighResShot <w>x<h> to an exact file that must not exist yet (an _ImageStage slot); waits until the PNG is
+    complete. Returns (w, h). With filename= the engine writes exactly that name (no numbered suffix; an extension
+    is added only to a name without one: UnrealClient.cpp, FScreenshotRequest::RequestScreenshot), so a file already
+    there would be taken for the finished shot: it is refused."""
+    if os.path.lexists(path):
+        raise ValueError("vibeue._highres_shot: {} already exists; give a new name (an _ImageStage slot)".format(path))
     folder = os.path.dirname(path)
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -4167,8 +5054,9 @@ async def _buffer_capture(world, parsed, mode, path, width, height):
     if not data:
         raise PoseCaptureError("vibeue: Capture({}) came back empty: {}".format(
             mode, result.get("warnings") if isinstance(result, dict) else result))
-    with open(path, "wb") as handle:
-        handle.write(base64.b64decode(data))
+    image = _decode_base64(data, "vibeue: Capture({})".format(mode), PoseCaptureError)
+    with open(path, "xb") as handle:       # a new file (an _ImageStage slot), never one that exists
+        handle.write(image)
     return _png_size(path)
 
 
@@ -4209,7 +5097,7 @@ def _pose_capture_plan(names, buffers, folder) -> list:
 
 async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = True,
                         settle: float = 2.0, buffers=(), *, screen_percentage: Optional[float] = 100.0,
-                        run_up_frames: Optional[int] = 8, world=None) -> list:
+                        run_up_frames: Optional[int] = 8, world=None, overwrite: bool = True) -> list:
     """Capture the running PIE game from named camera poses at a fixed size; returns the PNG paths.
 
         async with vibeue.pie_session(1280, 720):
@@ -4237,6 +5125,16 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
     every platform, Linux included, so "Ridge" and "ridge" conflict everywhere and a set of names that
     works on one machine works on all. `buffers` is read once (a generator is fine) and every pose gets
     every mode; a bare string is refused (write buffers=("BaseColor",)).
+
+    Files already at those paths are replaced only when the whole run has succeeded: every shot and buffer is
+    written in a private folder beside them and checked (a complete PNG of exactly `size`), and all are moved onto
+    their paths after the last capture and after the camera and settings below were put back (best effort, as
+    before: what could not be put back is logged as a warning and does not stop the run). A failure or cancellation
+    before then writes none of them, so every old file is as it was and no new one appears; a failure while they are
+    being moved raises PoseCaptureError naming those written, the one that failed and those not attempted.
+    overwrite=False refuses with FileExistsError naming every path that exists, before the camera, a console
+    variable or the folder is touched; a path present at the final recheck, just before the first file is moved,
+    refuses the whole batch, and no file is ever replaced.
 
     hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
     never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
@@ -4266,43 +5164,43 @@ async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = T
                          "string {!r}".format(buffers, buffers))
     buffers = tuple(str(mode) for mode in (buffers or ()))     # read once: a generator serves every pose
     plan = _pose_capture_plan([n for n, _ in parsed_all], buffers, folder)   # refuses shared files up front
+    stage = _ImageStage([path for shot, extra in plan for path in [shot] + [p for _, p in extra]],
+                        overwrite, "vibeue.capture_poses", PoseCaptureError)   # overwrite=False: refuses existing files
     if world is None:
         world = game_world()
     if world is None or not _pie_running():
         raise PoseCaptureError("vibeue.capture_poses: PIE is not running. Start it first, e.g. "
                                "`async with vibeue.pie_session(1280, 720):`")
-    folder = os.path.abspath(folder)
-    os.makedirs(folder, exist_ok=True)
-
     gate = GateSession(throttle=False)
     camera = PoseCamera(world, hide_ui=hide_ui)
     cvars = _CvarBracket(world)
     paths = []
-    try:
-        gate.enter()
-        camera.open()
-        if screen_percentage is not None:
-            cvars.set("r.ScreenPercentage", float(screen_percentage))
-        if run_up_frames is not None:
-            cvars.set("r.HighResScreenshotDelay", int(run_up_frames), read=_cvar_int)
-        for (name, pose), (shot, extra) in zip(items, plan):
-            parsed = camera.set_pose(name, pose)
-            await asyncio.sleep(max(0.0, float(settle)))
-            got = await _highres_shot(world, shot, width, height)
-            if got != (width, height):
-                raise PoseCaptureError("vibeue: {} is {}x{}, expected {}x{}".format(
-                    shot, got[0], got[1], width, height))
-            paths.append(shot)
-            for mode, buffer_path in extra:
-                await _buffer_capture(world, parsed, mode, buffer_path, width, height)
-                paths.append(buffer_path)
-        return paths
-    finally:
-        notes = cvars.restore(world if game_world() is not None else None)
-        notes += camera.close()
-        gate.exit()
-        for note in notes:
-            unreal.log_warning("vibeue.capture_poses: " + note)
+    with stage:     # a run that stops early: every target keeps what it had, the private folder goes
+        try:
+            gate.enter()
+            camera.open()
+            if screen_percentage is not None:
+                cvars.set("r.ScreenPercentage", float(screen_percentage))
+            if run_up_frames is not None:
+                cvars.set("r.HighResScreenshotDelay", int(run_up_frames), read=_cvar_int)
+            for (name, pose), (shot, extra) in zip(items, plan):
+                parsed = camera.set_pose(name, pose)
+                await asyncio.sleep(max(0.0, float(settle)))
+                await _highres_shot(world, stage.slot(shot, late=True), width, height)
+                stage.freeze(shot, (width, height))
+                paths.append(shot)
+                for mode, buffer_path in extra:
+                    await _buffer_capture(world, parsed, mode, stage.slot(buffer_path), width, height)
+                    stage.freeze(buffer_path, (width, height))
+                    paths.append(buffer_path)
+        finally:
+            notes = cvars.restore(world if game_world() is not None else None)
+            notes += camera.close()
+            gate.exit()
+            for note in notes:
+                unreal.log_warning("vibeue.capture_poses: " + note)
+        stage.publish()     # only now, after the camera and settings, are files written
+    return paths
 
 
 # contact_sheet's ceiling: the editor's own cap on a render target's side (TextureRenderTarget2D::
@@ -4320,8 +5218,8 @@ def _sheet_world():
     return world if world is not None else game_world()
 
 
-def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None,
-                  tile_width: int = 640, background=(0.16, 0.16, 0.16), label_height: int = 34) -> str:
+def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None, tile_width: int = 640,
+                  background=(0.16, 0.16, 0.16), label_height: int = 34, overwrite: bool = True) -> str:
     """Tile PNG/JPG images into one labelled PNG and return its path.
 
         vibeue.contact_sheet(paths, "C:/Proj/Saved/Shots/sheet.png")                  # labels = file names
@@ -4338,6 +5236,11 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     taller than 16384 px, the render target size the editor allows and desktop GPUs support; a sheet
     near that size needs several GB of memory. The target's gamma is set without editor change notification, so the open
     map is not marked dirty and a sheet over 2048 px keeps its full size.
+
+    A sheet already at `out` is replaced only by a complete PNG of the sheet's size, after the render target was
+    released; an export that fails raises RuntimeError and leaves it as it was. An `out` that names a folder (it ends
+    in a separator, or a folder is there) is refused with IsADirectoryError, and overwrite=False refuses with
+    FileExistsError when `out` exists, both before any image is loaded.
     """
     paths = [os.path.abspath(p) for p in paths]
     if not paths:
@@ -4350,9 +5253,11 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     labels = [str(label) for label in labels]
     if len(labels) != len(paths):
         raise ValueError("contact_sheet: {} labels for {} images".format(len(labels), len(paths)))
+    _check_target(out, "contact_sheet")       # before ".png" is added: "sheets/" stays a folder
     out = os.path.abspath(out)
     if not out.lower().endswith(".png"):
         out += ".png"
+    stage = _ImageStage([out], overwrite, "contact_sheet")    # overwrite=False: refuses an existing sheet
     world = _sheet_world()
     if world is None:
         raise RuntimeError("contact_sheet: no editor world to draw with")
@@ -4391,19 +5296,16 @@ def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None
     # Without notification: the target lives in the open map's package, and the editor's change
     # notification marks that map dirty and, over 2048 px a side, asks "Are you sure?" (unattended:
     # no), then shrinks the target to 2048, which cut off the columns and rows past it.
-    try:
-        target.set_editor_property("target_gamma", 2.2, unreal.PropertyAccessChangeNotifyMode.NEVER)
-        _draw_sheet(world, target, textures, labels, columns, tile_w, tile_h, cell_h, gap)
-        folder, name = os.path.split(out)
-        os.makedirs(folder, exist_ok=True)
-        if os.path.exists(out):
-            os.remove(out)
-        unreal.RenderingLibrary.export_render_target(world, target, folder, name)
-    finally:
-        unreal.RenderingLibrary.release_render_target2d(target)
-    _png_trim(out)
-    if _png_size(out) is None:
-        raise RuntimeError("contact_sheet: export_render_target wrote no PNG to {}".format(out))
+    with stage:
+        try:
+            target.set_editor_property("target_gamma", 2.2, unreal.PropertyAccessChangeNotifyMode.NEVER)
+            _draw_sheet(world, target, textures, labels, columns, tile_w, tile_h, cell_h, gap)
+            slot = stage.slot(out)
+            unreal.RenderingLibrary.export_render_target(world, target, os.path.dirname(slot), os.path.basename(slot))
+        finally:
+            unreal.RenderingLibrary.release_render_target2d(target)
+        stage.freeze(out, (sheet_w, sheet_h))     # export_render_target's junk after IEND is cut off here
+        stage.publish()
     return out
 
 

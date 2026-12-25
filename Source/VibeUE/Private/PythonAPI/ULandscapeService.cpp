@@ -690,6 +690,26 @@ namespace
 		}
 		return FString();
 	}
+
+	/** Most components per World Partition streaming proxy per axis (up to 16 x 16 = 256 per proxy) the editor
+	 *  creates: the New Landscape tool's range (LandscapeEditorObject.h, WorldPartitionGridSize ClampMin=1,
+	 *  ClampMax=16) and LandscapeEditorSubsystem's refusal. The engine's ChangeGridSize does not validate the
+	 *  grid-size range. */
+	constexpr int32 MaxWorldPartitionGridSize = 16;
+
+	/** Empty when CreateLandscape accepts this grid size: the service's 0 (one landscape actor, no grid; not an
+	 *  engine grid size) or the editor's 1 to MaxWorldPartitionGridSize components per proxy per axis. */
+	FString WorldPartitionGridSizeError(int32 WorldPartitionGridSize)
+	{
+		if (WorldPartitionGridSize < 0 || WorldPartitionGridSize > MaxWorldPartitionGridSize)
+		{
+			return FString::Printf(TEXT("WorldPartitionGridSize %d is out of range. Use 0 for one landscape actor, ")
+				TEXT("or 1 to %d components per streaming proxy per axis (up to %d per proxy) in a World Partition ")
+				TEXT("level. Nothing was created."),
+				WorldPartitionGridSize, MaxWorldPartitionGridSize, MaxWorldPartitionGridSize * MaxWorldPartitionGridSize);
+		}
+		return FString();
+	}
 }
 
 void ULandscapeService::PopulateLandscapeInfo(ALandscapeProxy* Landscape, FLandscapeInfo_Custom& OutInfo)
@@ -816,6 +836,14 @@ FLandscapeCreateResult ULandscapeService::CreateLandscape(
 	if (!World)
 	{
 		Result.ErrorMessage = TEXT("No editor world available");
+		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::CreateLandscape: %s"), *Result.ErrorMessage);
+		return Result;
+	}
+
+	// A negative size used to make one actor and a size above the editor's range was passed to ChangeGridSize.
+	Result.ErrorMessage = WorldPartitionGridSizeError(WorldPartitionGridSize);
+	if (!Result.ErrorMessage.IsEmpty())
+	{
 		UE_LOG(LogTemp, Error, TEXT("ULandscapeService::CreateLandscape: %s"), *Result.ErrorMessage);
 		return Result;
 	}
@@ -6107,14 +6135,22 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 	// that was never split still has a grid size of 1. IsGridBased is CreateLandscape's own test for a grid, and
 	// rules out the level-streaming proxies of a world without World Partition.
 	int32 NewGridSizeComponents = 0;
+	int32 RequestedGridSizeComponents = 0;
+	int32 OldGridSizeQuads = 0;
 	UWorld* LandscapeWorld = Landscape->GetWorld();
 	ULandscapeSubsystem* LandscapeSubsystem =
 		LandscapeWorld ? LandscapeWorld->GetSubsystem<ULandscapeSubsystem>() : nullptr;
 	if (Info->GetSortedStreamingProxies().Num() > 0 && Landscape->GetGridSize() > 0 && NewComponentSizeQuads > 0
 		&& LandscapeSubsystem && LandscapeSubsystem->IsGridBased())
 	{
-		NewGridSizeComponents = FMath::Max(1, FMath::RoundToInt(
-			static_cast<float>(Landscape->GetGridSize()) / static_cast<float>(NewComponentSizeQuads)));
+		// Best effort: cells of about the old size, at least 1 and at most the editor's 16 components per proxy
+		// per axis (CreateLandscape refuses more). A smaller component size can ask for more (17 from 120-quad
+		// cells at 7 quads per component); the cells are then smaller than before, and a warning says so once the
+		// new landscape exists.
+		OldGridSizeQuads = static_cast<int32>(Landscape->GetGridSize());
+		RequestedGridSizeComponents = FMath::RoundToInt(
+			static_cast<float>(OldGridSizeQuads) / static_cast<float>(NewComponentSizeQuads));
+		NewGridSizeComponents = FMath::Clamp(RequestedGridSizeComponents, 1, MaxWorldPartitionGridSize);
 
 		// CreateLandscape spawns in the editor's current level; splitting a landscape there needs that level to be
 		// partitioned (the engine asserts otherwise).
@@ -6126,6 +6162,16 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 			UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::ResizeLandscape: %s"), *FinalResult.ErrorMessage);
 			return FinalResult;
 		}
+	}
+
+	// CreateLandscape below refuses a grid size outside its range; check it with the same helper now, before the
+	// old landscape is deleted.
+	FinalResult.ErrorMessage = WorldPartitionGridSizeError(NewGridSizeComponents);
+	if (!FinalResult.ErrorMessage.IsEmpty())
+	{
+		FinalResult.ErrorMessage += TEXT(" The landscape was not changed.");
+		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::ResizeLandscape: %s"), *FinalResult.ErrorMessage);
+		return FinalResult;
 	}
 
 	UE_LOG(LogTemp, Log, TEXT("ULandscapeService::ResizeLandscape: Resizing '%s' from %dx%d to %dx%d vertices"),
@@ -6178,6 +6224,16 @@ FLandscapeCreateResult ULandscapeService::ResizeLandscape(
 	{
 		FinalResult.ErrorMessage = FString::Printf(TEXT("Failed to create new landscape: %s"), *CreateResult.ErrorMessage);
 		return FinalResult;
+	}
+
+	// Logged only now that the new landscape exists: a refusal above leaves the old grid and logs no clamp.
+	if (NewGridSizeComponents < RequestedGridSizeComponents)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ULandscapeService::ResizeLandscape: '%s' World Partition grid clamped: %d ")
+			TEXT("components per proxy per axis (%d-quad cells at %d quads per component) is above the limit of ")
+			TEXT("%d; using %d (%d-quad cells)."),
+			*LandscapeNameOrLabel, RequestedGridSizeComponents, OldGridSizeQuads, NewComponentSizeQuads,
+			MaxWorldPartitionGridSize, NewGridSizeComponents, NewGridSizeComponents * NewComponentSizeQuads);
 	}
 
 	FString NewLabel = CreateResult.ActorLabel;
