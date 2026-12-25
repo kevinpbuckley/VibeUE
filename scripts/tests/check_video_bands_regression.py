@@ -274,6 +274,21 @@ class VideoClipTest(unittest.TestCase):
 
 
 class RefusalTest(unittest.TestCase):
+    def test_only_local_recordings(self):
+        with mock.patch.object(cvb.subprocess, "Popen") as start:
+            for path in ("https://example.invalid/clip.mp4", "pipe:0", "//host/share/video.mp4"):
+                with self.subTest(path), self.assertRaisesRegex(cvb.VideoBandCheckError, "local recording"):
+                    cvb.check_video_bands(path)
+            start.assert_not_called()
+
+    def test_eof_before_exit_waits_for_status(self):
+        proc = mock.Mock(stdout=io.BytesIO(), stderr=io.BytesIO())
+        proc.poll.side_effect = lambda: 0 if proc.wait.called else None
+        proc.wait.return_value = 0
+        with mock.patch.object(cvb.subprocess, "Popen", return_value=proc):
+            self.assertEqual(cvb._run_tool(["decoder"], "test", 5, bytes), (0, ""))
+        proc.kill.assert_not_called()
+
     def test_missing_ffmpeg_is_a_clear_error(self):
         with self.assertRaises(cvb.FfmpegNotFoundError) as ctx:
             cvb.check_video_bands("clip.mp4", ffmpeg="no-such-ffmpeg-binary")
@@ -425,6 +440,14 @@ class FakeToolTest(unittest.TestCase):
     def assert_reaped(self, procs):
         self.assertTrue(procs)
         self.assertEqual([p.returncode is None for p in procs], [False] * len(procs))
+
+    def test_probe_and_decoder_use_absolute_file_inputs(self):
+        report, _, procs = self.run_fake("ok")
+        self.assertIsInstance(report, dict, report)
+        self.assertEqual(len(procs), 2)
+        for proc in procs:
+            self.assertEqual(proc.args[proc.args.index("-protocol_whitelist") + 1], "file")
+            self.assertIn(os.path.abspath("fake.mp4"), proc.args)
 
     def test_stderr_flood_does_not_block_decoding(self):
         report, seconds, procs = self.run_fake("flood")

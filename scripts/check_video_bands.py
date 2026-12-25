@@ -214,6 +214,9 @@ def _run_tool(cmd: list[str], label: str, timeout: float, on_stdout: Callable[[b
             if not chunk:
                 break
             on_stdout(chunk)
+        # EOF can precede process exit. Keep the timeout armed while the tool
+        # flushes diagnostics and returns its real status.
+        proc.wait()
     finally:
         timer.cancel()
         if proc.poll() is None:
@@ -233,7 +236,8 @@ def _probe_count(probe: list[str], path: str, timeout: float) -> tuple[int, str]
                          ("packets", ["-count_packets", "-show_entries", "stream=nb_read_packets"])):
         out = bytearray()
         code, err = _run_tool([*probe, "-v", "error", "-select_streams", "v:0", *args,
-                               "-of", "default=noprint_wrappers=1:nokey=1", path],
+                               "-of", "default=noprint_wrappers=1:nokey=1",
+                               "-protocol_whitelist", "file", os.path.abspath(path)],
                               f"{path}: ffprobe", timeout,
                               lambda b: out.extend(b[:4096 - len(out)]))
         if code != 0:
@@ -253,7 +257,7 @@ def check_video_bands(path: str, *, ffmpeg: str | None = None, ffprobe: str | No
                       letterbox_tolerance: int = LETTERBOX_TOLERANCE,
                       analysis_size: tuple[int, int] = ANALYSIS_SIZE,
                       timeout: float = TIMEOUT) -> dict[str, Any]:
-    """Check every frame of `path` for near-black edge bands. Reads the file; writes nothing.
+    """Check every frame of a local recording for near-black edge bands. Reads the file; writes nothing.
 
     Returns a JSON-ready dict:
       frames         frames decoded (every frame, in order; frame numbers below are 0-based)
@@ -285,9 +289,15 @@ def check_video_bands(path: str, *, ffmpeg: str | None = None, ffprobe: str | No
         raise ValueError("letterbox_tolerance must be >= 0")
     if not 0 < float(timeout) < float("inf"):
         raise ValueError("timeout must be a positive number of seconds")
+    # The input is a recording, never a URL or a tool option. Restrict nested
+    # protocols too, since demuxers can otherwise follow network references.
+    path = os.fspath(path)
+    if path.replace("\\", "/").startswith("//") or ":" in os.path.splitdrive(path)[1]:
+        raise VideoBandCheckError("expected a local recording file")
     exe, probe = _resolve_tools(ffmpeg, ffprobe)
     expected, source = _probe_count(probe, path, float(timeout))
-    cmd = [*exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-i", path,
+    cmd = [*exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+           "-protocol_whitelist", "file", "-i", os.path.abspath(path),
            "-map", "0:v:0", "-vf", f"scale={width}:{height}:flags=area:out_range=full,format=gray",
            "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
     frame_bytes = width * height
