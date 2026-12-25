@@ -51,7 +51,45 @@ print(f"Single space: {info.single_physical_space}")
 | RVT Shows Black | Missing `bUsedWithVirtualTexturing = true` | Set property on material |
 | RVT Shows Black | RVT output node not connected | Connect matching pins |
 | RVT Shows Black | No RVT Volume actor in level | Create volume via `create_rvt_volume` |
+| Mesh excluded from main pass | `EXCLUSIVE` + hiding volume, or `NEVER` (needs no volume) | `ALWAYS` (below) |
 | RVT Shows Blurry | TileCount/TileSize too low | Increase values |
 | RVT Shows Blurry | Volume bounds don't match landscape | Recreate volume |
 | Performance Regression | `bContinuousUpdate` enabled unnecessarily | Disable unless material changes per-frame |
 | Performance Regression | Volume much larger than landscape | Resize to match |
+
+### Meshes That Write to an RVT: "Draw in Main Pass"
+
+A mesh assigned to an RVT (a road strip, a decal mesh: `runtime_virtual_textures`) also has **Draw in Main Pass**,
+`virtual_texture_render_pass_type`. This controls **main-pass exclusion** (whether the mesh draws in the main view),
+not RVT output. It defaults to `EXCLUSIVE` ("From Virtual Texture"): the mesh draws in the main view until an RVT
+volume has **Hide Primitives** on (`virtual_texture_component.hide_primitives`; off by default, and
+`create_rvt_volume` leaves it off). Then `EXCLUSIVE` excludes the mesh from the main pass. `NEVER` always excludes
+it from the main pass, even with **no** hiding volume present. `ALWAYS` keeps the mesh in the main view whatever
+the volume does.
+
+In editor views, a **selected** primitive or the `VirtualTexturePrimitives` show flag bypasses main-pass hiding
+(`FPrimitiveSceneProxy`, `PrimitiveSceneProxy.cpp:1562`).
+
+```python
+import unreal
+
+smc = actor.static_mesh_component   # the mesh component that writes the RVT
+smc.set_editor_property("runtime_virtual_textures", [rvt])
+smc.set_editor_property("virtual_texture_render_pass_type", unreal.RuntimeVirtualTextureMainPassType.ALWAYS)
+```
+
+Measured in a rendered UE 5.9 editor with `r.VirtualTextures=True`: the centre pixel of a top-down `SCS_BASE_COLOR`
+capture of an unselected red plane that has an RVT assigned and an RVT output node in its material (main-pass
+exclusion only; RVT output was not measured):
+
+| Draw in Main Pass | No RVT volume | Volume, Hide Primitives off | Volume, Hide Primitives on |
+|-------------------|---------------|-----------------------------|----------------------------|
+| `NEVER` (needs no volume) | not drawn | not drawn | not drawn |
+| `EXCLUSIVE` (default) | drawn | drawn | **not drawn** |
+| `ALWAYS` | drawn | drawn | drawn |
+
+A control plane with no RVT assigned and `EXCLUSIVE` drew in all three states (no volume, volume with Hide
+Primitives off, volume with Hide Primitives on): without an RVT the pass type is ignored and the mesh always draws
+(`PrimitiveSceneProxy.cpp:322-323,542-548`). The engine rule for main-pass exclusion is
+`FPrimitiveSceneProxy::DrawInRuntimeVirtualTextureOnly` (`PrimitiveSceneProxy.cpp:1329-1344`), gated in editor views
+at `PrimitiveSceneProxy.cpp:1562`.
