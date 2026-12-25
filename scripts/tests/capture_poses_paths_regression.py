@@ -4,8 +4,10 @@
 
 Loads Content/Python/vibeue.py against a stand-in `unreal` module. Part 1 calls the pure path planner
 (vibeue._pose_capture_plan) with nothing replaced. Part 2 runs capture_poses itself with the camera, the gate, the
-console-variable bracket and the two image writers replaced by recorders that write small marker files, so every
-check is on real paths and real files in a temporary folder. Prints one line per check and exits 1 on any failure.
+console-variable bracket and the two image writers replaced by recorders that write small PNG files carrying a
+marker, so every check is on real paths and real files in a temporary folder. (capture_poses hands the writers a new
+name in a private folder beside each target and moves the checked image onto the target at the end; the recorders
+log the file id of what they wrote, which the move keeps.) Prints one line per check and exits 1 on any failure.
 (capture_poses_regression.py is the rendering test and needs an editor; this one covers what needs none.)
 
 Cases:
@@ -33,6 +35,9 @@ import tempfile
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from capture_fixtures import marker, png  # noqa: E402
+
 VIBEUE_PY = os.path.normpath(os.path.join(HERE, "..", "..", "Content", "Python", "vibeue.py"))
 
 _RESULTS = {"passed": [], "failed": []}
@@ -98,6 +103,11 @@ class _Recorder(object):
     def writes(self):
         return [e for e in self.events if e[0] in ("shot", "buffer")]
 
+    def written_names(self, folder):
+        """The file name in folder each write ended up as (a move keeps the file id the writer logged)."""
+        ids = {os.stat(os.path.join(folder, name)).st_ino: name for name in os.listdir(folder)}
+        return [ids.get(e[-1]) for e in self.writes()]
+
 
 def _install_fakes(vibeue, recorder, pie=True):
     """Replace everything in capture_poses that needs a running game. The path and collision logic is untouched."""
@@ -137,18 +147,16 @@ def _install_fakes(vibeue, recorder, pie=True):
             return []
 
     async def shot(world, path, width, height, timeout_s=30.0):
-        # As the real one does: an older file at the path is removed first, then the new image is written.
-        if os.path.exists(path):
-            os.remove(path)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write("shot")
-        recorder.events.append(("shot", os.path.basename(path)))
+        # As the real one does: a complete PNG of the requested size at the new name it is given.
+        with open(path, "xb") as handle:
+            handle.write(png(width, height, "shot"))
+        recorder.events.append(("shot", os.stat(path).st_ino))
         return (width, height)
 
     async def buffer(world, parsed, mode, path, width, height):
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write("buffer " + mode)
-        recorder.events.append(("buffer", mode, os.path.basename(path)))
+        with open(path, "xb") as handle:
+            handle.write(png(width, height, "buffer " + mode))
+        recorder.events.append(("buffer", mode, os.stat(path).st_ino))
         return (width, height)
 
     world = object()
@@ -218,10 +226,10 @@ async def capture_cases(vibeue, root):
     names = ["summit.png", "summit_BaseColor.png", "summit_WorldNormal.png",
              "creek.png", "creek_BaseColor.png", "creek_WorldNormal.png"]
     _check("3 capture: returned paths, in order", [os.path.join(folder, n) for n in names], paths)
-    _check("3 capture: writers ran in that order", names, [e[-1] for e in recorder.writes()])
+    _check("3 capture: writers ran in that order", names, recorder.written_names(folder))
     _check("3 capture: one file per returned path", sorted(names), sorted(os.listdir(folder)))
     _check("3 capture: each buffer file holds its own mode", ["buffer BaseColor", "buffer WorldNormal"],
-           [open(os.path.join(folder, n), encoding="utf-8").read() for n in names[4:]])
+           [marker(os.path.join(folder, n)) for n in names[4:]])
     _check("3 capture: camera opened once and closed once", (1, 1),
            (recorder.events.count(("open",)), recorder.events.count(("close",))))
     as_dict = await vibeue.capture_poses({"summit": POSE}, os.path.join(root, "dict"), size=(64, 36), settle=0)

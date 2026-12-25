@@ -736,7 +736,7 @@ was scheduled ("reason" says why). A second call while a quit is pending answers
 ### capture_scene_warm
 
 ```python
-async def capture_scene_warm(location, rotation, path: str, width: int = 1280, height: int = 720, *, fov: float = 90.0, warmup_frames: int = 16, ev100: Optional[float] = None, timeout_s: float = 30.0, world=None) -> dict
+async def capture_scene_warm(location, rotation, path: str, width: int = 1280, height: int = 720, *, fov: float = 90.0, warmup_frames: int = 16, ev100: Optional[float] = None, timeout_s: float = 30.0, world=None, overwrite: bool = True) -> dict
 ```
 
 ```text
@@ -750,6 +750,12 @@ view state, awaits warmup_frames rendered frames (the editor ticks while it awai
 last one to path (PNG) and removes the actor. ev100 sets a fixed manual exposure instead of the
 automatic one, with capture_scene's meaning: the exposure target in EV100, so HIGHER is DARKER and
 negative brightens, about one stop per unit (a daylit scene: about -5).
+
+A file already at path is replaced only when the whole call has succeeded: the image is a complete PNG of
+width x height, the render target was read back, and the actor was removed (destroy_actor returned True; it
+returns False while PIE runs). Otherwise RuntimeError, and the file at path is as it was. A path that names a
+folder (it ends in a separator, or a folder is there) is refused with IsADirectoryError. overwrite=False refuses
+with FileExistsError, before anything is spawned or written, when path exists.
 
 Returns {"path", "width", "height", "frames", "seconds", "mean_luma"} (mean_luma 0..255 over a pixel
 sample: a quick check that the shot is not black). Await it: `r = await vibeue.capture_scene_warm(...)`.
@@ -1556,7 +1562,7 @@ on exit; do not keep PIE objects in a module past the block.
 ### capture_game
 
 ```python
-async def capture_game(path: str, max_res: Optional[int] = None, world=None) -> str
+async def capture_game(path: str, max_res: Optional[int] = None, world=None, *, overwrite: bool = True) -> str
 ```
 
 ```text
@@ -1567,8 +1573,13 @@ every widget over the viewport) and writes the decoded image to `path` (folders 
 world defaults to game_world(); pass one of pie_worlds()["clients"] for a client window.
 max_res caps the longest edge; None uses the viewport's own longest edge (a 1:1 shot; the tool's
 default would be 1024), capped by the toolset's configured maximum. Raises RuntimeError when
-there is no game world or the capture comes back empty. Return the path, not the image, from
-your script, then open the PNG with your file-reading tool.
+there is no game world or the capture comes back empty, not base64, or not a complete PNG; a file already at
+`path` is then as it was (the image is written to a private folder beside it and moved onto it only once it is
+complete; its size is not checked: the tool chooses it). A `path` that names a folder (it ends in a separator,
+or a folder is there) is refused with IsADirectoryError, and overwrite=False refuses with FileExistsError when
+`path` exists, both before capturing. The file goes where `path` pointed when the call started, even if the
+working folder changes meanwhile; `path` is returned as given. Return the path, not the image, from your script,
+then open the PNG with your file-reading tool.
 
     path = await vibeue.capture_game("C:/Proj/Saved/Shots/hud.png")
 ```
@@ -1637,7 +1648,7 @@ def close(self) -> list
 ### capture_poses
 
 ```python
-async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = True, settle: float = 2.0, buffers=(), *, screen_percentage: Optional[float] = 100.0, run_up_frames: Optional[int] = 8, world=None) -> list
+async def capture_poses(poses, folder: str, size=(1920, 1080), hide_ui: bool = True, settle: float = 2.0, buffers=(), *, screen_percentage: Optional[float] = 100.0, run_up_frames: Optional[int] = 8, world=None, overwrite: bool = True) -> list
 ```
 
 ```text
@@ -1669,6 +1680,16 @@ every platform, Linux included, so "Ridge" and "ridge" conflict everywhere and a
 works on one machine works on all. `buffers` is read once (a generator is fine) and every pose gets
 every mode; a bare string is refused (write buffers=("BaseColor",)).
 
+Files already at those paths are replaced only when the whole run has succeeded: every shot and buffer is
+written in a private folder beside them and checked (a complete PNG of exactly `size`), and all are moved onto
+their paths after the last capture and after the camera and settings below were put back (best effort, as
+before: what could not be put back is logged as a warning and does not stop the run). A failure or cancellation
+before then writes none of them, so every old file is as it was and no new one appears; a failure while they are
+being moved raises PoseCaptureError naming those written, the one that failed and those not attempted.
+overwrite=False refuses with FileExistsError naming every path that exists, before the camera, a console
+variable or the folder is touched; a path present at the final recheck, just before the first file is moved,
+refuses the whole batch, and no file is ever replaced.
+
 hide_ui hides the player's AHUD (bShowHUD) and the on-screen debug messages for the run. UMG is
 never in these images: HighResShot draws the scene and the HUD canvas, not Slate (use
 capture_game() for a shot with the UI). screen_percentage (default 100) is set for the run so the
@@ -1689,7 +1710,7 @@ roughly a minute while the script keeps running): about twelve poses with settle
 ### contact_sheet
 
 ```python
-def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None, tile_width: int = 640, background=(0.16, 0.16, 0.16), label_height: int = 34) -> str
+def contact_sheet(paths, out: str, labels=None, *, columns: Optional[int] = None, tile_width: int = 640, background=(0.16, 0.16, 0.16), label_height: int = 34, overwrite: bool = True) -> str
 ```
 
 ```text
@@ -1709,6 +1730,11 @@ a label count that does not match, and (after loading only the first image) for 
 taller than 16384 px, the render target size the editor allows and desktop GPUs support; a sheet
 near that size needs several GB of memory. The target's gamma is set without editor change notification, so the open
 map is not marked dirty and a sheet over 2048 px keeps its full size.
+
+A sheet already at `out` is replaced only by a complete PNG of the sheet's size, after the render target was
+released; an export that fails raises RuntimeError and leaves it as it was. An `out` that names a folder (it ends
+in a separator, or a folder is there) is refused with IsADirectoryError, and overwrite=False refuses with
+FileExistsError when `out` exists, both before any image is loaded.
 ```
 
 ### MeasureAB
