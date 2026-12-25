@@ -110,6 +110,32 @@ s = unreal.FabPreviewService.pack_sheet("/Game/<PackRoot>/<Pack>", "StaticMesh,S
 - Never press a "Missing plugins: Enable and restart" notification for a pack from an unattended agent; record
   it instead.
 
+## What installs, and what an install writes (UE 5.9.0)
+
+Checked offline in a blank project (no sign-in; each call refused before it reached Fab), and in the engine
+source where marked.
+
+- **Installable formats**: `unreal-engine`, `glb`, `gltf`, `fbx`, `converted-files`, `metahuman`; exact
+  lower case. Anything else is refused before a download, e.g. `texture-set` (Megascans surfaces and atlases) or
+  `GLTF`: "assetFormat must be unreal-engine, glb, gltf, fbx, converted-files or metahuman, ...". So an
+  agent cannot install a texture-only listing; that needs a person (the Fab tab or fab.com).
+- **Copy the install option from a search row.** `SearchFabMyLibrary` and `SearchFabListings` rows carry
+  `installOptions` (only the installable formats, with `engineVersion` / `distributionMethod`);
+  `GetFabListingDetails` has only the `assetFormats` codes (source: `FabToolsetJson.cpp`). Refused before any
+  download (source only, `FabToolset.cpp`; not run offline): `unreal-engine` without `engineVersion`, a
+  `fileId` with `unreal-engine`, a malformed `fileId` or one not belonging to this format.
+- **Call it through `call_tool`.** `unreal.FabToolset` has no Python method for the tools
+  (`install_fab_listing` does not exist): use `await call_tool("FabToolset.FabToolset.InstallFabListing", ...)`.
+- **Not in a commandlet.** A `--commandlet` run skips the Fab plugin's editor start-up (no Fab browser and no
+  sign-in set-up, source: `FabModule.cpp`; its log has no `LogFab: Plugin initialized`). The toolset is still
+  registered there and refuses bad arguments the same way, but search and install need a full editor with a
+  signed-in account.
+- **A Megascans import also saves parent materials** (source: `QuixelImportWorkflow.cpp`, not run here): when
+  `Content/Fab/Materials` does not exist, the import first copies Fab's parent materials there and saves them
+  (`AdvancedCopyPackages` with force-autosave), then records them in the Megascans settings config. The asset
+  itself goes to `/Game/Fab/Megascans/<type>/<name>_<id>/<tier>`. Check for `Content/Fab/Materials` before an
+  import that must write nothing else.
+
 ## Rules
 
 - Before generating or building an asset, look for one: the project, then the owner's library, then free
