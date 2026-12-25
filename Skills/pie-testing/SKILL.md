@@ -826,6 +826,11 @@ unreal.PerformanceService.set_background_throttling(True)    # after
 - `slomo 0.1` stretches a 2 s timer to 20 s of wall time so a transient state survives between calls; restore `slomo 1` after. PIE time restarts each run.
 - Never leave an automation test run queued before starting PIE — it wakes on PIE activity and tears the session down. That includes a run started with `AutomationTestToolset.RunTests`: `StopTests` it (and confirm with `GetTestStatus`) before you drive your own PIE session.
 - Don't hand-roll waits with `time.sleep()` or your own post-tick callback. Inside one script, loop on `await asyncio.sleep(0.1)` with a deadline. Across calls, `vibeue.wait_for(pred, timeout_s)` and `vibeue.wait_for_players(n)` poll between calls against a wall-clock deadline (PIE world time restarts each session), and `vibeue.cancel_all_waits()` purges their handles. `with vibeue.gate_session(clients=3, net_mode="ListenServer"):` turns background throttling off, sets the PIE settings and restores both afterwards. See the `vibeue` skill.
+- **Look trials: copy volume settings before editing them.** `volume.get_editor_property("settings")` (any
+  struct property) returns a view into the actor: setting a field on it changes the editor's PostProcessVolume,
+  also during PIE, the change stays after `StopPIE`, and the volume's package is not marked dirty, so nothing
+  shows it. Take `s = volume.get_editor_property("settings").copy()`, edit `s`, and give it to the PIE camera or
+  the PIE copy of the volume.
 - Script globals do NOT persist across `execute_python` calls (each call has a fresh namespace): repeat your imports in every script, keep state that must span calls in a module of your own (it must do nothing at import), and release PIE object references held there before `StopPIE`. Prefer one script with top-level `await` over state spread across calls.
 
 ## Reference pages
