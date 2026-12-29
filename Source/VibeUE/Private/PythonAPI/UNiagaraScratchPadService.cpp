@@ -14,11 +14,14 @@
 #include "NiagaraCommon.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraEmitterHandle.h"
+#include "NiagaraModule.h"
 #include "NiagaraScratchPadContainer.h"
 #include "NiagaraScript.h"
 #include "NiagaraScriptSourceBase.h"
+#include "NiagaraShared.h"
 #include "NiagaraSystem.h"
 #include "NiagaraTypes.h"
+#include "ShaderCompilerCore.h"
 
 // Niagara data interfaces (for typed pins / module inputs)
 #include "NiagaraDataInterfaceArrayFloat.h"
@@ -1278,6 +1281,22 @@ namespace
 		return true;
 	}
 
+	// True when a GPU shader that should exist does not, although nothing is waiting to compile: a failed compile can
+	// leave no messages at all (seen on the per-script path, which queues two identical jobs). A missing shader is
+	// expected when shader compiling is off, the translation failed (reported as such) or the platform skips it.
+	bool IsGpuShaderMissing(const UNiagaraSystem& System, const UNiagaraScript& Script, const FNiagaraShaderScript& Shader)
+	{
+#if WITH_EDITORONLY_DATA
+		const FNiagaraVMExecutableData& VMData = Script.GetVMExecutableData();
+		return AllowShaderCompiling() && !System.HasOutstandingCompilationRequests()
+			&& VMData.LastCompileStatus != ENiagaraScriptCompileStatus::NCS_Error
+			&& !VMData.LastHlslTranslationGPU.IsEmpty() && Script.ShouldCompile(Shader.GetShaderPlatform())
+			&& !Script.DidScriptCompilationSucceed(/*bGPUScript=*/true);
+#else
+		return false;
+#endif
+	}
+
 	// Collect the real Niagara compiler diagnostics from every script in the system.
 	void CollectCompileMessages(UNiagaraSystem* System, bool bErrorsOnly, TArray<FString>& OutMessages)
 	{
@@ -1287,7 +1306,8 @@ namespace
 		for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
 		{
 			const FVersionedNiagaraEmitterData* EmitterData = Handle.GetEmitterData();
-			if (!EmitterData) continue;
+			// The system compile leaves disabled emitters out, so anything they still hold is not about this system.
+			if (!EmitterData || !Handle.GetIsEnabled()) continue;
 			TArray<UNiagaraScript*> EmitterScripts;
 			EmitterData->GetScripts(EmitterScripts, /*bCompilableOnly=*/true);
 			for (UNiagaraScript* Script : EmitterScripts)
@@ -1303,9 +1323,18 @@ namespace
 
 #if WITH_EDITORONLY_DATA
 			const FNiagaraVMExecutableData& VMData = Script->GetVMExecutableData();
-			if (VMData.LastCompileStatus == ENiagaraScriptCompileStatus::NCS_Error && !VMData.ErrorMsg.IsEmpty())
+			if (VMData.LastCompileStatus == ENiagaraScriptCompileStatus::NCS_Error)
 			{
-				OutMessages.Add(FString::Printf(TEXT("Error: [%s/%s] %s"), *Entry.Key, *Script->GetName(), *VMData.ErrorMsg));
+				if (!VMData.ErrorMsg.IsEmpty())
+				{
+					OutMessages.Add(FString::Printf(TEXT("Error: [%s/%s] %s"), *Entry.Key, *Script->GetName(), *VMData.ErrorMsg));
+				}
+				else if (!VMData.LastCompileEvents.ContainsByPredicate([](const FNiagaraCompileEvent& Event)
+					{ return Event.Severity == FNiagaraCompileEventSeverity::Error; }))
+				{
+					OutMessages.Add(FString::Printf(TEXT("Error: [%s/%s] compile failed without a compiler message"),
+						*Entry.Key, *Script->GetName()));
+				}
 			}
 			for (const FNiagaraCompileEvent& Event : VMData.LastCompileEvents)
 			{
@@ -1320,6 +1349,34 @@ namespace
 					*Entry.Key, *Script->GetName(),
 					*Event.Message,
 					Event.NodeGuid.IsValid() ? *FString::Printf(TEXT(" (node %s)"), *Event.NodeGuid.ToString()) : TEXT("")));
+			}
+
+			// GPU sim HLSL can pass the Niagara translator and still fail in the shader compiler, whose messages
+			// are on the compute script's shader resource, not in the VM data. Read them only once that compile has
+			// finished, and split them as the Niagara editor does: "err0r" marks an error. GetScripts lists the
+			// compute script only for GPU sim emitters, so a CPU emitter's leftover messages are never read.
+			const FNiagaraShaderScript* Shader = Script->GetRenderThreadScript();
+			if (Script->GetUsage() != ENiagaraScriptUsage::ParticleGPUComputeScript
+				|| !Shader || Script->IsScriptCompilationPending(/*bGPUScript=*/true))
+			{
+				continue;
+			}
+			bool bHasShaderError = false;
+			for (const FString& ShaderMessage : Shader->GetCompileErrors())
+			{
+				const bool bIsError = ShaderMessage.Contains(TEXT("err0r"));
+				bHasShaderError |= bIsError;
+				if (bIsError || !bErrorsOnly)
+				{
+					OutMessages.AddUnique(FString::Printf(TEXT("%s: [%s/%s] %s"),
+						bIsError ? TEXT("Error") : TEXT("Warning"), *Entry.Key, *Script->GetName(), *ShaderMessage));
+				}
+			}
+
+			if (!bHasShaderError && IsGpuShaderMissing(*System, *Script, *Shader))
+			{
+				OutMessages.Add(FString::Printf(TEXT("Error: [%s/%s] the GPU shader did not compile; see the output log"),
+					*Entry.Key, *Script->GetName()));
 			}
 #endif
 		}
@@ -1363,7 +1420,21 @@ bool UNiagaraScratchPadService::ApplyChanges(const FString& SystemPath)
 
 	System->MarkPackageDirty();
 	System->RequestCompile(false);
-	System->WaitForCompilationComplete();
+	// Repeat until nothing is pending: a forced retry queues new shaders while the GPU wait runs, and the shader
+	// manager finishes them in 10 s slices. Each round blocks on what it finds, so a slow compile does not use
+	// rounds up; the limit only ends a compile that keeps coming back.
+	INiagaraModule& NiagaraModule = FModuleManager::GetModuleChecked<INiagaraModule>(TEXT("Niagara"));
+	bool bStillCompiling = true;
+	for (int32 Round = 0; Round < 10 && bStillCompiling; ++Round)
+	{
+		System->WaitForCompilationComplete();
+		// The wait above covers GPU shaders only when Niagara compiles them with the system. Otherwise
+		// (fx.Niagara.GpuScriptsCompiledBySystem=0, or a compilation mode other than async tasks) they sit in a queue
+		// the editor drains on its next tick, and waiting for a shader that is still queued returns at once.
+		NiagaraModule.ProcessShaderCompilationQueue();
+		System->WaitForCompilationComplete(/*bIncludingGPUShaders=*/true);
+		bStillCompiling = System->HasOutstandingCompilationRequests(/*bIncludingGPUShaders=*/true);
+	}
 
 	// Surface the real compiler diagnostics instead of a bare true/false — a compile
 	// with errors is a failure the caller must see (issues #432, #352). Save only after a
@@ -1378,6 +1449,21 @@ bool UNiagaraScratchPadService::ApplyChanges(const FString& SystemPath)
 			UE_LOG(LogTemp, Error, TEXT("ApplyChanges: %s"), *Msg);
 		}
 		return false;
+	}
+	if (bStillCompiling)
+	{
+		UE_LOG(LogTemp, Error, TEXT("ApplyChanges: '%s' is still compiling, so it was not saved. Call apply_changes again."),
+			*SystemPath);
+		return false;
+	}
+	if (!AllowShaderCompiling() && System->GetEmitterHandles().ContainsByPredicate([](const FNiagaraEmitterHandle& Handle)
+		{
+			const FVersionedNiagaraEmitterData* EmitterData = Handle.GetEmitterData();
+			return Handle.GetIsEnabled() && EmitterData && EmitterData->SimTarget == ENiagaraSimTarget::GPUComputeSim;
+		}))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ApplyChanges: shader compiling is off, so the GPU shaders of '%s' were not checked."),
+			*SystemPath);
 	}
 
 	UEditorAssetLibrary::SaveLoadedAsset(System);

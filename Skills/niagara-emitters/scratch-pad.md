@@ -130,7 +130,8 @@ if not ok:
   unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)` (check `ok`).
 - Epic's `NiagaraToolsets.NiagaraToolset_System.GetSystemCompileState(system)` returns the
   aggregate status plus per-script compile info and compile events (the actual Niagara translator
-  messages, with severity). Call it after any failed compile instead of bisecting the graph.
+  messages, with severity). Call it after any failed compile instead of bisecting the graph. It does not list
+  GPU shader errors (GPU sim HLSL); read those with `unreal.NiagaraScratchPadService.get_compile_messages(S)`.
 - GPU-only data interfaces on a CPU emitter (below) are the most common cause — fix with
   Epic `NiagaraToolsets.SetEmitterData` to set the emitter's sim target to GPU, which recompiles the system.
 
