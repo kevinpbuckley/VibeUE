@@ -1284,13 +1284,16 @@ namespace
 	// True when a GPU shader that should exist does not, although nothing is waiting to compile: a failed compile can
 	// leave no messages at all (seen on the per-script path, which queues two identical jobs). A missing shader is
 	// expected when shader compiling is off, the translation failed (reported as such) or the platform skips it.
-	bool IsGpuShaderMissing(const UNiagaraSystem& System, const UNiagaraScript& Script, const FNiagaraShaderScript& Shader)
+	bool IsGpuShaderMissing(const UNiagaraSystem& System, const UNiagaraScript& Script)
 	{
 #if WITH_EDITORONLY_DATA
 		const FNiagaraVMExecutableData& VMData = Script.GetVMExecutableData();
+		// The platform Niagara compiles for. Not the shader resource's: it has none until a compile reaches it, which
+		// never happens for a shader the platform skips.
+		const EShaderPlatform Platform = GShaderPlatformForFeatureLevel[UNiagaraScript::GetPreviewFeatureLevel()];
 		return AllowShaderCompiling() && !System.HasOutstandingCompilationRequests()
 			&& VMData.LastCompileStatus != ENiagaraScriptCompileStatus::NCS_Error
-			&& !VMData.LastHlslTranslationGPU.IsEmpty() && Script.ShouldCompile(Shader.GetShaderPlatform())
+			&& !VMData.LastHlslTranslationGPU.IsEmpty() && Platform < SP_NumPlatforms && Script.ShouldCompile(Platform)
 			&& !Script.DidScriptCompilationSucceed(/*bGPUScript=*/true);
 #else
 		return false;
@@ -1373,7 +1376,7 @@ namespace
 				}
 			}
 
-			if (!bHasShaderError && IsGpuShaderMissing(*System, *Script, *Shader))
+			if (!bHasShaderError && IsGpuShaderMissing(*System, *Script))
 			{
 				OutMessages.Add(FString::Printf(TEXT("Error: [%s/%s] the GPU shader did not compile; see the output log"),
 					*Entry.Key, *Script->GetName()));
